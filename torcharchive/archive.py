@@ -2122,8 +2122,12 @@ class ArchiveReader(Mapping):
             native_order = sys.byteorder != "little"
             empty = torch.empty
             position = None
-            for name in selected:
-                info = entries[name]
+            items = (
+                entries.items()
+                if selected is self
+                else ((name, entries[name]) for name in selected)
+            )
+            for name, info in items:
                 if info.nbytes > limit:
                     raise ArchiveError(
                         f"Tensor {info.name!r} exceeds the materialization limit of {limit} bytes"
