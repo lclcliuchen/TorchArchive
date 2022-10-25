@@ -1,0 +1,37 @@
+[project]
+name = "tensorizer"
+dynamic = ["version"]
+license = "MIT"
+license-files = ["LICENSE"]
+description = "Indexed, local PyTorch tensor archives with streaming integrity verification."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "CoreWeave" }]
+dependencies = ["torch>=2.0", "numpy>=1.22"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+tensorizer = "tensorizer.cli:main"
+
+[project.urls]
+Repository = "https://github.com/coreweave/tensorizer"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["tensorizer"]
+
+[tool.setuptools.dynamic.version]
+attr = "tensorizer._version.__version__"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

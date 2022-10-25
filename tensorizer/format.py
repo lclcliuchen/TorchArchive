@@ -1,0 +1,244 @@
+"""The bounded, versioned index and framing for Tensorizer v2 archives."""
+
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+import math
+import struct
+
+MAGIC = b"TZAR2\r\n\x1a"
+INDEX_MAGIC = b"TZIDX2\r\n"
+HEADER = struct.Struct("<8sI")
+FOOTER = struct.Struct("<8sQQ32s")
+MAX_INDEX_BYTES = 32 << 20
+MAX_OFFSET = (1 << 63) - 1
+CODECS = ("raw", "zlib")
+
+# (bytes per element, bytes per independently byte-ordered lane)
+DTYPES = {
+    "bool": (1, 1),
+    "uint8": (1, 1),
+    "int8": (1, 1),
+    "uint16": (2, 2),
+    "int16": (2, 2),
+    "uint32": (4, 4),
+    "int32": (4, 4),
+    "uint64": (8, 8),
+    "int64": (8, 8),
+    "float16": (2, 2),
+    "bfloat16": (2, 2),
+    "float32": (4, 4),
+    "float64": (8, 8),
+    "complex32": (4, 2),
+    "complex64": (8, 4),
+    "complex128": (16, 8),
+    "float8_e4m3fn": (1, 1),
+    "float8_e5m2": (1, 1),
+    "float8_e4m3fnuz": (1, 1),
+    "float8_e5m2fnuz": (1, 1),
+}
+
+
+class ArchiveError(ValueError):
+    """An unsupported, truncated, or inconsistent archive."""
+
+
+class IntegrityError(ArchiveError):
+    """An archive or tensor differs from its recorded SHA-256 digest."""
+
+
+@dataclass(frozen=True, slots=True)
+class TensorInfo:
+    name: str
+    dtype: str
+    shape: tuple[int, ...]
+    offset: int
+    stored_nbytes: int
+    nbytes: int
+    codec: str
+    sha256: str
+
+
+def _integer(value, label):
+    if type(value) is not int or not 0 <= value <= MAX_OFFSET:
+        raise ArchiveError(f"{label} must be a nonnegative 64-bit file integer")
+    return value
+
+
+def tensor_nbytes(dtype, shape):
+    if not isinstance(dtype, str) or dtype not in DTYPES:
+        raise ArchiveError(f"Unsupported tensor dtype {dtype!r}")
+    if not isinstance(shape, (list, tuple)) or len(shape) > 64:
+        raise ArchiveError("Tensor shape must contain at most 64 dimensions")
+    for dimension in shape:
+        _integer(dimension, "Tensor dimension")
+    return _integer(math.prod(shape) * DTYPES[dtype][0], "Tensor byte length")
+
+
+def check_name(name):
+    if not isinstance(name, str) or not name or "\0" in name:
+        raise ArchiveError(
+            "Tensor names must be nonempty strings without NUL characters"
+        )
+    return name
+
+
+def _no_duplicate_fields(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ArchiveError(f"Duplicate index field {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(value):
+    raise ArchiveError(f"Nonfinite index number {value!r}")
+
+
+def _finite_float(value):
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        _reject_constant(value)
+    return parsed
+
+
+def state_metadata(value):
+    """Validate JSON-compatible per-module PyTorch state dictionary metadata."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or any(
+        not isinstance(name, str) or not isinstance(record, dict)
+        for name, record in value.items()
+    ):
+        raise ArchiveError("State metadata must map module names to dictionaries")
+    return value
+
+
+def _metadata_keys(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ArchiveError("State metadata keys must be strings")
+            _metadata_keys(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _metadata_keys(item)
+
+
+def encode_index(entries, metadata):
+    try:
+        _metadata_keys(metadata)
+        # JSON's encoder escapes non-ASCII names, including lone surrogates.
+        index = json.dumps(
+            {
+                "entries": [asdict(entry) for entry in entries],
+                "state_metadata": state_metadata(metadata),
+            },
+            ensure_ascii=True,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("ascii")
+    except (TypeError, ValueError, RecursionError) as error:
+        raise ArchiveError("State metadata must be JSON serializable") from error
+    if len(index) > MAX_INDEX_BYTES:
+        raise ArchiveError("Archive index exceeds the 32 MiB format limit")
+    return index
+
+
+def decode_index(index, offset):
+    try:
+        data = json.loads(
+            index.decode("utf-8"),
+            object_pairs_hook=_no_duplicate_fields,
+            parse_constant=_reject_constant,
+            parse_float=_finite_float,
+        )
+    except (UnicodeError, ValueError, RecursionError) as error:
+        raise ArchiveError(f"Invalid archive index: {error}") from error
+    if not isinstance(data, dict) or data.keys() != {"entries", "state_metadata"}:
+        raise ArchiveError("Archive index must contain entries and state metadata")
+    if not isinstance(data["entries"], list):
+        raise ArchiveError("Archive entries must be a list")
+    entries = {}
+    previous_end = HEADER.size
+    for record in data["entries"]:
+        if not isinstance(record, dict) or record.keys() != {
+            "name",
+            "dtype",
+            "shape",
+            "offset",
+            "stored_nbytes",
+            "nbytes",
+            "codec",
+            "sha256",
+        }:
+            raise ArchiveError("Invalid tensor index record")
+        name = check_name(record["name"])
+        if name in entries:
+            raise ArchiveError(f"Duplicate tensor name {name!r}")
+        dtype, shape = record["dtype"], record["shape"]
+        if not isinstance(shape, list):
+            raise ArchiveError(f"Invalid tensor shape for {name!r}")
+        length = tensor_nbytes(dtype, shape)
+        start = _integer(record["offset"], "Tensor offset")
+        stored = _integer(record["stored_nbytes"], "Stored tensor length")
+        nbytes = _integer(record["nbytes"], "Tensor length")
+        if nbytes != length:
+            raise ArchiveError(f"Tensor byte length disagrees with shape for {name!r}")
+        codec = record["codec"]
+        if (
+            codec not in CODECS
+            or (codec == "raw" and stored != length)
+            or (codec == "zlib" and not stored)
+        ):
+            raise ArchiveError(f"Invalid tensor codec or stored length for {name!r}")
+        if start != previous_end or stored > offset - start:
+            raise ArchiveError(
+                f"Tensor payload is outside its expected byte range for {name!r}"
+            )
+        digest = record["sha256"]
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(digit not in "0123456789abcdef" for digit in digest)
+        ):
+            raise ArchiveError(f"Invalid tensor digest for {name!r}")
+        entries[name] = TensorInfo(
+            name, dtype, tuple(shape), start, stored, length, codec, digest
+        )
+        previous_end = start + stored
+    if previous_end != offset:
+        raise ArchiveError("Tensor payload does not fill the archive data region")
+    return entries, state_metadata(data["state_metadata"])
+
+
+def read_index(file):
+    file.seek(0, 2)
+    size = file.tell()
+    if size < HEADER.size + FOOTER.size:
+        raise ArchiveError("Archive is too short for a Tensorizer v2 header and footer")
+    file.seek(0)
+    header = file.read(HEADER.size)
+    if len(header) != HEADER.size:
+        raise ArchiveError("Truncated Tensorizer v2 header")
+    magic, flags = HEADER.unpack(header)
+    if magic != MAGIC or flags:
+        raise ArchiveError("Expected a Tensorizer v2 archive with supported flags")
+    file.seek(size - FOOTER.size)
+    footer = file.read(FOOTER.size)
+    if len(footer) != FOOTER.size:
+        raise ArchiveError("Truncated Tensorizer v2 footer")
+    magic, offset, length, digest = FOOTER.unpack(footer)
+    if magic != INDEX_MAGIC:
+        raise ArchiveError("Invalid Tensorizer v2 footer")
+    if not 0 < length <= MAX_INDEX_BYTES or not HEADER.size <= offset <= MAX_OFFSET:
+        raise ArchiveError("Invalid archive index size or offset")
+    if offset + length != size - FOOTER.size:
+        raise ArchiveError("Archive index does not end at the footer")
+    file.seek(offset)
+    index = file.read(length)
+    if len(index) != length or hashlib.sha256(index).digest() != digest:
+        raise IntegrityError("Archive index SHA-256 verification failed")
+    return decode_index(index, offset)
