@@ -1,10 +1,10 @@
 """The bounded, versioned index and framing for Tensorizer v2 archives."""
 
-from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
 import struct
+from dataclasses import asdict, dataclass
 
 MAGIC = b"TZAR2\r\n\x1a"
 INDEX_MAGIC = b"TZIDX2\r\n"

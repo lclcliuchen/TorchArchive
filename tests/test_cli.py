@@ -1,11 +1,12 @@
 import json
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 import torch
 
+from tensorizer import ArchiveReader, save_state_dict
 from tensorizer.cli import main
 
 
@@ -42,6 +43,20 @@ def test_cli_does_not_replace_input_or_leave_partial_output(tmp_path, capsys):
     assert "materialized dense" in capsys.readouterr().err
     assert not destination.exists()
     assert list(tmp_path.iterdir()) == [source]
+
+
+def test_cli_repack_selects_and_transcodes(tmp_path):
+    source = tmp_path / "source.tza"
+    destination = tmp_path / "destination.tza"
+    weights = torch.zeros(128)
+    save_state_dict({"weights": weights, "unused": torch.ones(1)}, source)
+
+    main(["repack", str(source), str(destination), "weights", "--compression", "zlib"])
+
+    with ArchiveReader(destination) as result:
+        assert list(result) == ["weights"]
+        assert result.info("weights").codec == "zlib"
+        torch.testing.assert_close(result["weights"], weights)
 
 
 def test_module_command_entrypoint():

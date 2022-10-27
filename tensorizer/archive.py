@@ -1,30 +1,30 @@
 """Tensorizer v2 file ownership, streaming payload I/O, and PyTorch conversion."""
 
-from collections import OrderedDict
-from collections.abc import Mapping
 import contextlib
 import copy
 import hashlib
 import operator
 import os
-from pathlib import Path
 import sys
 import tempfile
 import threading
 import zlib
+from collections import OrderedDict
+from collections.abc import Mapping
+from pathlib import Path
 
 import torch
 
 from .format import (
-    ArchiveError,
     CODECS,
     DTYPES,
     FOOTER,
     HEADER,
     INDEX_MAGIC,
-    IntegrityError,
     MAGIC,
     MAX_OFFSET,
+    ArchiveError,
+    IntegrityError,
     TensorInfo,
     check_name,
     encode_index,
@@ -87,6 +87,13 @@ def _write(file, data):
         raise OSError("Short write while saving Tensorizer archive")
 
 
+def _separate_paths(source, destination):
+    if source.resolve() == destination.resolve():
+        raise ValueError("Input and output must be separate files")
+    if source.exists() and destination.exists() and source.samefile(destination):
+        raise ValueError("Input and output must be separate files")
+
+
 def _little_endian_chunks(tensor, lane_bytes):
     raw = tensor.reshape(-1).view(torch.uint8).numpy()
     with memoryview(raw) as data:
@@ -100,6 +107,36 @@ def _little_endian_chunks(tensor, lane_bytes):
                     yield np.frombuffer(
                         chunk, dtype=f"u{lane_bytes}"
                     ).byteswap().tobytes()
+
+
+def _check_restore_storage(targets, entries):
+    spans = []
+    for name, target in targets.items():
+        info = entries[name]
+        if info.nbytes:
+            start = target.data_ptr()
+            if not start:
+                raise ArchiveError(f"Module tensor {name!r} has no writable storage")
+            spans.append((start, start + info.nbytes, name))
+
+    previous = None
+    for span in sorted(spans):
+        start, end, name = span
+        if previous is not None and start < previous[1]:
+            previous_start, previous_end, previous_name = previous
+            info, previous_info = entries[name], entries[previous_name]
+            if (
+                start != previous_start
+                or end != previous_end
+                or info.dtype != previous_info.dtype
+                or info.shape != previous_info.shape
+                or targets[name].stride() != targets[previous_name].stride()
+                or info.sha256 != previous_info.sha256
+            ):
+                raise ArchiveError(
+                    f"Module tensors {previous_name!r} and {name!r} have conflicting shared storage"
+                )
+        previous = span
 
 
 class ArchiveWriter:
@@ -120,14 +157,16 @@ class ArchiveWriter:
             self.abort()
             raise
 
-    def add(self, name, tensor):
-        """Append one logical tensor. Returns its immutable index entry."""
-        file = self._output.file
-        if file.closed:
+    def _check_entry(self, name):
+        if self._output.file.closed:
             raise ValueError("Archive writer is closed")
         check_name(name)
         if name in self._entries:
             raise ArchiveError(f"Duplicate tensor name {name!r}")
+
+    def add(self, name, tensor):
+        """Append one logical tensor. Returns its immutable index entry."""
+        self._check_entry(name)
         if (
             not isinstance(tensor, torch.Tensor)
             or torch.nn.parameter.is_lazy(tensor)
@@ -141,14 +180,22 @@ class ArchiveWriter:
         shape = tuple(tensor.shape)
         nbytes = tensor_nbytes(dtype, shape)
         tensor = tensor.detach().to("cpu").resolve_conj().resolve_neg().contiguous()
+        chunks = _little_endian_chunks(tensor, DTYPES[dtype][1])
+        return self._append(name, dtype, shape, nbytes, chunks)
+
+    def _append(self, name, dtype, shape, nbytes, chunks, *, expected_sha256=None):
+        file = self._output.file
         codec = self._compression if nbytes else "raw"
         compress = zlib.compressobj() if codec == "zlib" else None
         offset = file.tell()
         digest = hashlib.sha256()
         try:
-            for chunk in _little_endian_chunks(tensor, DTYPES[dtype][1]):
+            for chunk in chunks:
                 digest.update(chunk)
                 _write(file, chunk if compress is None else compress.compress(chunk))
+            sha256 = digest.hexdigest()
+            if expected_sha256 is not None and sha256 != expected_sha256:
+                raise IntegrityError(f"Tensor {name!r} SHA-256 verification failed")
             if compress is not None:
                 _write(file, compress.flush())
             stored_nbytes = file.tell() - offset
@@ -164,7 +211,7 @@ class ArchiveWriter:
                 stored_nbytes,
                 nbytes,
                 codec,
-                digest.hexdigest(),
+                sha256,
             )
             self._entries[name] = info
             return info
@@ -320,13 +367,16 @@ class ArchiveReader(Mapping):
         if digest is not None and digest.hexdigest() != info.sha256:
             raise IntegrityError(f"Tensor {name!r} SHA-256 verification failed")
 
+    def _check_materialization_limit(self, info):
+        if info.nbytes > self._max_tensor_bytes:
+            raise ArchiveError(
+                f"Tensor {info.name!r} exceeds the materialization limit of {self._max_tensor_bytes} bytes"
+            )
+
     def read(self, name, *, verify=True):
         """Materialize a named tensor on CPU."""
         info = self.info(name)
-        if info.nbytes > self._max_tensor_bytes:
-            raise ArchiveError(
-                f"Tensor {name!r} exceeds the materialization limit of {self._max_tensor_bytes} bytes"
-            )
+        self._check_materialization_limit(info)
         dtype = getattr(torch, info.dtype, None)
         if not isinstance(dtype, torch.dtype):
             raise ArchiveError(
@@ -367,6 +417,68 @@ class ArchiveReader(Mapping):
             result._metadata = self.state_metadata
         return result
 
+    def _restore_targets(self, module):
+        if not isinstance(module, torch.nn.Module):
+            raise TypeError("Expected an initialized torch.nn.Module")
+        targets = module.state_dict(keep_vars=True)
+        missing = sorted(targets.keys() - self._entries.keys())
+        unexpected = sorted(self._entries.keys() - targets.keys())
+        if missing or unexpected:
+            raise ArchiveError(
+                f"Module state keys differ: missing {missing!r}, unexpected {unexpected!r}"
+            )
+        if self._metadata is not None and self._metadata != getattr(
+            targets, "_metadata", None
+        ):
+            raise ArchiveError(
+                "Archive metadata differs from the module state metadata"
+            )
+
+        registered = dict(module.named_parameters(remove_duplicate=False))
+        registered.update(module.named_buffers(remove_duplicate=False))
+        for name, info in self._entries.items():
+            target = targets[name]
+            if (
+                not isinstance(target, torch.Tensor)
+                or target is not registered.get(name)
+                or torch.nn.parameter.is_lazy(target)
+                or target.device.type != "cpu"
+                or target.layout != torch.strided
+                or target.is_quantized
+                or target.is_nested
+                or target.is_conj()
+                or target.is_neg()
+                or (target.is_inference() and not torch.is_inference_mode_enabled())
+            ):
+                raise ArchiveError(
+                    f"Module tensor {name!r} must be a writable registered dense CPU tensor"
+                )
+            if not (
+                target.is_contiguous()
+                or target.is_contiguous(memory_format=torch.channels_last)
+                or target.is_contiguous(memory_format=torch.channels_last_3d)
+            ):
+                raise ArchiveError(
+                    f"Module tensor {name!r} must have a contiguous memory format"
+                )
+            dtype = str(target.dtype).removeprefix("torch.")
+            if tuple(target.shape) != info.shape or dtype != info.dtype:
+                raise ArchiveError(
+                    f"Module tensor {name!r} has shape {tuple(target.shape)} and dtype {dtype}, "
+                    f"expected shape {info.shape} and dtype {info.dtype}"
+                )
+            self._check_materialization_limit(info)
+        _check_restore_storage(targets, self._entries)
+        return targets
+
+    def restore_module(self, module):
+        """Verify and copy all archived state into an existing CPU module in place."""
+        targets = self._restore_targets(module)
+        self.verify()
+        with torch.no_grad():
+            for name in self:
+                targets[name].copy_(self.read(name))
+
     def close(self):
         with self._lock:
             self._file.close()
@@ -395,3 +507,29 @@ def load_state_dict(path, *, max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES):
     """Load all tensors from a local archive onto CPU."""
     with ArchiveReader(path, max_tensor_bytes=max_tensor_bytes) as reader:
         return reader.load_state_dict()
+
+
+def repack_archive(source, destination, *, names=None, compression="raw"):
+    """Copy selected tensors to a new local archive without materializing them."""
+    source = Path(source)
+    destination = Path(destination)
+    _separate_paths(source, destination)
+    if isinstance(names, str):
+        names = (names,)
+    with (
+        ArchiveReader(source) as reader,
+        ArchiveWriter(
+            destination, compression=compression, state_metadata=reader.state_metadata
+        ) as writer,
+    ):
+        for name in reader if names is None else names:
+            info = reader.info(name)
+            writer._check_entry(name)
+            writer._append(
+                name,
+                info.dtype,
+                info.shape,
+                info.nbytes,
+                reader.iter_bytes(name, verify=False),
+                expected_sha256=info.sha256,
+            )

@@ -1,9 +1,10 @@
-from collections import OrderedDict
 import hashlib
 import json
 import os
 import struct
+import weakref
 import zlib
+from collections import OrderedDict
 
 import pytest
 import torch
@@ -14,6 +15,7 @@ from tensorizer import (
     ArchiveWriter,
     IntegrityError,
     load_state_dict,
+    repack_archive,
     save_state_dict,
 )
 from tensorizer.format import FOOTER, HEADER, INDEX_MAGIC
@@ -34,6 +36,130 @@ def test_module_state_dict_round_trip_keeps_module_metadata(tmp_path, compressio
     destination.load_state_dict(restored)
     for name, original in state.items():
         torch.testing.assert_close(destination.state_dict()[name], original)
+
+
+def test_direct_restore_keeps_parameters_tied_weights_and_one_tensor_in_memory(
+    tmp_path, monkeypatch
+):
+    def make_module():
+        model = torch.nn.Sequential(
+            torch.nn.BatchNorm2d(3), torch.nn.Conv2d(3, 4, 2)
+        ).to(memory_format=torch.channels_last)
+        model.register_parameter("shared_weight", model[1].weight)
+        model.register_buffer("temporary", torch.zeros(1), persistent=False)
+        return model
+
+    source = make_module()
+    destination = make_module()
+    with torch.no_grad():
+        source[0].running_mean.fill_(3)
+        source[1].weight.fill_(4)
+        destination.temporary.fill_(5)
+    path = tmp_path / "direct.tza"
+    save_state_dict(source.state_dict(), path, compression="zlib")
+    original = destination.state_dict(keep_vars=True)
+    real_read = ArchiveReader.read
+    previous = None
+
+    def track_materialization(reader, name, **options):
+        nonlocal previous
+        assert previous is None or previous() is None
+        value = real_read(reader, name, **options)
+        previous = weakref.ref(value)
+        return value
+
+    monkeypatch.setattr(ArchiveReader, "read", track_materialization)
+    with ArchiveReader(path) as archive:
+        archive.restore_module(destination)
+
+    assert destination.shared_weight is destination[1].weight
+    assert destination[1].weight.is_contiguous(memory_format=torch.channels_last)
+    assert destination.temporary.item() == 5
+    for name, actual in destination.state_dict(keep_vars=True).items():
+        assert actual is original[name]
+        torch.testing.assert_close(actual, source.state_dict()[name])
+
+
+@pytest.mark.parametrize(
+    ("mismatch", "message"),
+    [
+        ("missing", "missing.*second"),
+        ("unexpected", "unexpected.*other"),
+        ("shape", "expected shape"),
+        ("dtype", "expected shape"),
+        ("metadata", "state metadata"),
+        ("limit", "materialization limit"),
+        ("meta", "dense CPU tensor"),
+        ("strided", "contiguous memory format"),
+    ],
+)
+def test_direct_restore_preflight_leaves_earlier_targets_unchanged(
+    tmp_path, mismatch, message
+):
+    module = torch.nn.Module()
+    module.register_buffer("first", torch.zeros(1, dtype=torch.uint8))
+    module.register_buffer("second", torch.zeros((2, 3)))
+    state = OrderedDict(
+        first=torch.ones(1, dtype=torch.uint8), second=torch.ones((2, 3))
+    )
+    if mismatch == "missing":
+        del state["second"]
+    elif mismatch == "unexpected":
+        state["other"] = state["second"]
+    elif mismatch == "shape":
+        state["second"] = torch.ones((3, 2))
+    elif mismatch == "dtype":
+        state["second"] = state["second"].to(torch.int64)
+    elif mismatch == "metadata":
+        state._metadata = {"": {"version": 999}}
+    elif mismatch == "meta":
+        module.second = torch.empty((2, 3), device="meta")
+    elif mismatch == "strided":
+        module.second = torch.zeros((3, 2)).T
+    path = tmp_path / "preflight.tza"
+    save_state_dict(state, path)
+    options = {"max_tensor_bytes": 4} if mismatch == "limit" else {}
+
+    with ArchiveReader(path, **options) as archive:
+        with pytest.raises(ArchiveError, match=message):
+            archive.restore_module(module)
+    assert module.first.item() == 0
+    if mismatch != "meta":
+        assert torch.count_nonzero(module.second).item() == 0
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_direct_restore_rejects_conflicting_shared_storage(tmp_path, offset):
+    storage = torch.zeros(4)
+    module = torch.nn.Module()
+    module.register_buffer("first", storage[:3])
+    module.register_buffer("second", storage[offset : offset + 3])
+    path = tmp_path / "aliases.tza"
+    save_state_dict({"first": torch.ones(3), "second": torch.full((3,), 2.0)}, path)
+
+    with ArchiveReader(path) as archive:
+        with pytest.raises(ArchiveError, match="conflicting shared storage"):
+            archive.restore_module(module)
+    assert torch.count_nonzero(storage).item() == 0
+
+
+def test_direct_restore_verifies_later_corruption_before_copying(tmp_path):
+    module = torch.nn.Module()
+    module.register_buffer("first", torch.zeros(1))
+    module.register_buffer("second", torch.zeros(1))
+    path = tmp_path / "corrupt.tza"
+    save_state_dict({"first": torch.ones(1), "second": torch.ones(1)}, path)
+    with ArchiveReader(path) as archive:
+        offset = archive.info("second").offset
+    with path.open("r+b") as file:
+        file.seek(offset)
+        file.write(b"\x01")
+
+    with ArchiveReader(path) as archive:
+        with pytest.raises(IntegrityError, match="Tensor 'second' SHA-256"):
+            archive.restore_module(module)
+    assert module.first.item() == 0
+    assert module.second.item() == 0
 
 
 @pytest.mark.parametrize(
@@ -94,6 +220,80 @@ def test_streaming_compression_handles_long_payloads_with_limited_chunks(tmp_pat
             archive["a"]
     with ArchiveReader(path) as archive:
         torch.testing.assert_close(archive["a"], source)
+
+
+@pytest.mark.parametrize(
+    ("input_codec", "output_codec"), [("raw", "zlib"), ("zlib", "raw")]
+)
+def test_repack_selected_tensors_without_materializing(
+    tmp_path, monkeypatch, input_codec, output_codec
+):
+    source = tmp_path / "source.tza"
+    destination = tmp_path / "destination.tza"
+    payload = torch.zeros((2 << 20) + 1, dtype=torch.uint8)
+    empty = torch.empty((2, 0), dtype=torch.bfloat16)
+    state = OrderedDict(large=payload, empty=empty, omitted=torch.tensor(42))
+    state._metadata = {"": {"version": 2}}
+    save_state_dict(state, source, compression=input_codec)
+
+    def materialize(*args, **kwargs):
+        pytest.fail("Repacking must not materialize tensors")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ArchiveReader, "read", materialize)
+        repack_archive(
+            source,
+            destination,
+            names=(name for name in ("empty", "large")),
+            compression=output_codec,
+        )
+
+    with ArchiveReader(destination) as result:
+        assert list(result) == ["empty", "large"]
+        assert result.info("large").codec == output_codec
+        assert result.state_metadata == state._metadata
+        result.verify()
+        torch.testing.assert_close(result["large"], payload)
+        torch.testing.assert_close(result["empty"], empty)
+
+
+def test_repack_checks_selected_payloads_and_preserves_existing_output(tmp_path):
+    source = tmp_path / "source.tza"
+    destination = tmp_path / "destination.tza"
+    save_state_dict({"good": torch.arange(3), "bad": torch.tensor([0])}, source)
+    with ArchiveReader(source) as archive:
+        offset = archive.info("bad").offset
+    with source.open("r+b") as file:
+        file.seek(offset)
+        file.write(b"\x01")
+
+    repack_archive(source, destination, names="good")
+    previous = destination.read_bytes()
+    assert list(load_state_dict(destination)) == ["good"]
+
+    with pytest.raises(IntegrityError, match="Tensor 'bad' SHA-256"):
+        repack_archive(source, destination)
+    assert destination.read_bytes() == previous
+    assert sorted(tmp_path.iterdir()) == [destination, source]
+
+
+def test_repack_rejects_aliased_paths_and_aborts_invalid_selections(tmp_path):
+    source = tmp_path / "source.tza"
+    alias = tmp_path / "same-file.tza"
+    destination = tmp_path / "destination.tza"
+    save_state_dict({"keep": torch.arange(3)}, source)
+    alias.hardlink_to(source)
+    before = source.read_bytes()
+
+    with pytest.raises(ValueError, match="separate files"):
+        repack_archive(source, alias)
+    with pytest.raises(KeyError, match="missing"):
+        repack_archive(source, destination, names=["keep", "missing"])
+    with pytest.raises(ArchiveError, match="Duplicate tensor name"):
+        repack_archive(source, destination, names=["keep", "keep"])
+
+    assert source.read_bytes() == before
+    assert sorted(tmp_path.iterdir()) == [alias, source]
 
 
 def _rewrite_index(path, mutate):

@@ -1,8 +1,8 @@
 # Tensorizer
 
-Tensorizer v2 stores PyTorch tensors in an indexed local archive. Read one tensor
-by name, stream its raw bytes, or verify the whole file with bounded I/O.
-The v2 archive format ships in the 3.0 package series.
+Tensorizer stores PyTorch tensors in an indexed local archive. Read one tensor by
+name, stream its raw bytes, or verify the whole file with bounded I/O. The
+Tensorizer 3.0 package series uses version 2 of the archive format (`.tza`).
 
 ## Install
 
@@ -38,6 +38,27 @@ subclasses, and device placement are outside the format. Loaded tensors are
 contiguous CPU tensors. A model that requires a specific device should move
 there after loading.
 
+### Restore directly into a CPU model
+
+An initialized CPU model can receive the archive directly. This uses at most
+one materialized tensor at a time, subject to the reader's `max_tensor_bytes`
+limit, and keeps existing parameters, buffers, and tied weights in place.
+
+```python
+with ArchiveReader("model.tza") as archive:
+    archive.restore_module(restored)
+```
+
+Direct restore requires matching keys, shapes, dtypes, and any stored module
+metadata. It accepts dense tensors in contiguous or channels-last memory formats.
+Tied destinations must have the same archived payloads. Partially overlapping
+destinations are rejected. Validation and payload verification complete before
+copying begins. Keep the module and source file stable during restore. An I/O,
+integrity, or allocation failure during copying can leave earlier tensors updated.
+
+For module load hooks, migration, dtype conversion, or moving to another device,
+load a state dictionary and use PyTorch's module loading API.
+
 Use `ArchiveWriter.add` to append one tensor at a time without creating a full
 state dictionary. The writer stages output beside its destination and publishes
 it atomically when the context exits successfully. Pass `compression="zlib"`
@@ -49,12 +70,29 @@ payload bytes. Consume the iterator to completion to verify its digest.
 The reader limits individual tensor materialization to 8 GiB by default.
 Pass `max_tensor_bytes` to change that limit.
 
+## Repack an archive
+
+`repack_archive` selects tensors or changes their compression without allocating
+a complete tensor. It streams and verifies each selected payload, preserves module
+metadata, and replaces the destination atomically after all checks pass.
+
+```python
+from tensorizer import repack_archive
+
+repack_archive("model.tza", "weights.tza", names=["weight"], compression="zlib")
+```
+
+Omit `names` to copy every tensor in index order. An explicit selection determines
+the output order and verifies only selected payloads. The destination must be
+separate from the source.
+
 ## Command line
 
 ```sh
 tensorizer pack model.pt model.tza --compression zlib
 tensorizer list model.tza --json
 tensorizer verify model.tza
+tensorizer repack model.tza weights.tza weight --compression zlib
 tensorizer unpack model.tza weights.pt weight bias
 ```
 
@@ -78,8 +116,10 @@ separately.
 | Index | UTF-8 JSON with `entries` and optional module metadata in `state_metadata` |
 | Footer | 8-byte magic `TZIDX2\r\n`, little-endian 64-bit index offset and length, then a 32-byte index digest |
 
-The pre-v2 Git archive preserves the previous checkpoint format, encryption,
-and HTTP/S3/Redis backends. The v2 reader handles local v2 archives.
+The previous Tensorizer 2.x package supports its earlier checkpoint format,
+encryption, and HTTP/S3/Redis backends. Its implementation is preserved in the
+pre-3.0 Git archive. To migrate a Tensorizer 2.x checkpoint, export its tensors
+with 2.x, then save the resulting state dictionary as a `.tza` archive with 3.0.
 
 ## Tests
 

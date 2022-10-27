@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- Repack local archives with an optional tensor selection and raw or zlib
+  compression while verifying payloads without materializing complete tensors.
+- Restore an archive directly into preallocated CPU module parameters and buffers
+  after checking tensor compatibility, shared storage, and payload integrity.
+
 ## [2.12.1] - 2026-04-21
 
 ### Fixed

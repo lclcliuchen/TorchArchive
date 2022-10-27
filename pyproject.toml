@@ -7,6 +7,7 @@ description = "Indexed, local PyTorch tensor archives with streaming integrity v
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "CoreWeave" }]
+maintainers = [{ name = "lclcliuchen" }]
 dependencies = ["torch>=2.0", "numpy>=1.22"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -21,7 +22,8 @@ test = ["pytest>=7"]
 tensorizer = "tensorizer.cli:main"
 
 [project.urls]
-Repository = "https://github.com/coreweave/tensorizer"
+Repository = "https://github.com/lclcliuchen/tensorizer"
+"Original project" = "https://github.com/coreweave/tensorizer"
 
 [build-system]
 requires = ["setuptools>=77"]

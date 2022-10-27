@@ -1,23 +1,22 @@
 """Pack, inspect, and verify local tensor archives."""
 
 import argparse
-from dataclasses import asdict
 import json
-from pathlib import Path
 import pickle
+from dataclasses import asdict
+from pathlib import Path
 
 import torch
 
 from ._version import __version__
-from .archive import ArchiveReader, _AtomicFile, save_state_dict
+from .archive import (
+    ArchiveReader,
+    _AtomicFile,
+    _separate_paths,
+    repack_archive,
+    save_state_dict,
+)
 from .format import CODECS
-
-
-def _separate_paths(source, destination):
-    if source.resolve() == destination.resolve():
-        raise ValueError("Input and output must be separate files")
-    if source.exists() and destination.exists() and source.samefile(destination):
-        raise ValueError("Input and output must be separate files")
 
 
 def _pack(args):
@@ -50,6 +49,15 @@ def _unpack(args):
     with _AtomicFile(args.destination) as output:
         torch.save(state, output.file)
         output.commit()
+
+
+def _repack(args):
+    repack_archive(
+        args.source,
+        args.destination,
+        names=args.names or None,
+        compression=args.compression,
+    )
 
 
 def main(argv=None):
@@ -86,6 +94,15 @@ def main(argv=None):
     unpack.add_argument("destination", type=Path)
     unpack.add_argument("names", nargs="*")
     unpack.set_defaults(run=_unpack)
+
+    repack = commands.add_parser(
+        "repack", help="copy and verify a selection without materializing tensors"
+    )
+    repack.add_argument("source", type=Path)
+    repack.add_argument("destination", type=Path)
+    repack.add_argument("names", nargs="*")
+    repack.add_argument("--compression", choices=CODECS, default="raw")
+    repack.set_defaults(run=_repack)
 
     args = parser.parse_args(argv)
     try:
