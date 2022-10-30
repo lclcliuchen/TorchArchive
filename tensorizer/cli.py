@@ -1,4 +1,4 @@
-"""Pack, inspect, and verify local tensor archives."""
+"""Pack, inspect, and verify tensor archives."""
 
 import argparse
 import json
@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 
+from ._http import DEFAULT_HTTP_TIMEOUT
 from ._version import __version__
 from .archive import (
     ArchiveReader,
@@ -26,7 +27,7 @@ def _pack(args):
 
 
 def _list(args):
-    with ArchiveReader(args.archive) as reader:
+    with ArchiveReader(args.archive, http=args.http, timeout=args.timeout) as reader:
         if args.json:
             print(json.dumps([asdict(reader.info(name)) for name in reader]))
             return
@@ -36,15 +37,16 @@ def _list(args):
 
 
 def _verify(args):
-    with ArchiveReader(args.archive) as reader:
+    with ArchiveReader(args.archive, http=args.http, timeout=args.timeout) as reader:
         reader.verify(args.names or None)
         count = len(args.names) if args.names else len(reader)
     print(f"Verified {count} tensor(s)")
 
 
 def _unpack(args):
-    _separate_paths(args.archive, args.destination)
-    with ArchiveReader(args.archive) as reader:
+    if not args.http:
+        _separate_paths(Path(args.archive), args.destination)
+    with ArchiveReader(args.archive, http=args.http, timeout=args.timeout) as reader:
         state = reader.load_state_dict(args.names or None)
     with _AtomicFile(args.destination) as output:
         torch.save(state, output.file)
@@ -57,6 +59,22 @@ def _repack(args):
         args.destination,
         names=args.names or None,
         compression=args.compression,
+        http=args.http,
+        timeout=args.timeout,
+    )
+
+
+def _archive_input(parser, name="archive"):
+    parser.add_argument(name)
+    parser.add_argument(
+        "--http", action="store_true", help="read the archive from an HTTP(S) URL"
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_HTTP_TIMEOUT,
+        metavar="SECONDS",
+        help="timeout for HTTP socket operations (default: %(default)s)",
     )
 
 
@@ -76,7 +94,7 @@ def main(argv=None):
     listing = commands.add_parser(
         "list", help="inspect the index without reading tensors"
     )
-    listing.add_argument("archive", type=Path)
+    _archive_input(listing)
     listing.add_argument(
         "--json", action="store_true", help="emit the index entries as JSON"
     )
@@ -85,12 +103,12 @@ def main(argv=None):
     verify = commands.add_parser(
         "verify", help="check tensor integrity without materializing tensors"
     )
-    verify.add_argument("archive", type=Path)
+    _archive_input(verify)
     verify.add_argument("names", nargs="*")
     verify.set_defaults(run=_verify)
 
     unpack = commands.add_parser("unpack", help="export a PyTorch state dictionary")
-    unpack.add_argument("archive", type=Path)
+    _archive_input(unpack)
     unpack.add_argument("destination", type=Path)
     unpack.add_argument("names", nargs="*")
     unpack.set_defaults(run=_unpack)
@@ -98,7 +116,7 @@ def main(argv=None):
     repack = commands.add_parser(
         "repack", help="copy and verify a selection without materializing tensors"
     )
-    repack.add_argument("source", type=Path)
+    _archive_input(repack, "source")
     repack.add_argument("destination", type=Path)
     repack.add_argument("names", nargs="*")
     repack.add_argument("--compression", choices=CODECS, default="raw")

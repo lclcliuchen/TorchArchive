@@ -1,0 +1,308 @@
+import json
+import re
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+import torch
+
+from tensorizer import (
+    ArchiveError,
+    ArchiveReader,
+    IntegrityError,
+    load_state_dict,
+    save_state_dict,
+)
+from tensorizer._http import MAX_RANGE_BYTES
+from tensorizer.cli import main
+from tensorizer.format import FOOTER, HEADER
+
+
+class RangeHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        bounds = re.fullmatch(r"bytes=([0-9]+)-([0-9]+)", self.headers.get("Range", ""))
+        if bounds is None:
+            self.send_error(400)
+            return
+        start, end = map(int, bounds.groups())
+        match = self.headers.get("If-Match")
+        self.server.requests.append(
+            (start, end, match, self.path, self.headers.get("Accept-Encoding"))
+        )
+
+        if self.server.check_match and match not in (None, self.server.etag):
+            self.send_response(412)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        payload = self.server.archive[start : end + 1]
+        headers = [
+            ("Content-Range", f"bytes {start}-{end}/{len(self.server.archive)}"),
+            ("Content-Length", str(len(payload))),
+            ("ETag", self.server.etag),
+        ]
+        status, headers, payload = self.server.reply(206, headers, payload)
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+            if name == "Connection" and value == "close":
+                self.close_connection = True
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+@pytest.fixture
+def endpoint(tmp_path):
+    source = tmp_path / "source.tza"
+    save_state_dict({"weight": torch.arange(4)}, source)
+    with ThreadingHTTPServer(("127.0.0.1", 0), RangeHandler) as server:
+        server.archive = source.read_bytes()
+        server.etag = '"archive-v1"'
+        server.requests = []
+        server.reply = lambda status, headers, payload: (status, headers, payload)
+        server.check_match = True
+        server.url = f"http://127.0.0.1:{server.server_port}/archive.tza?channel=cpu"
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}
+        )
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_http_open_reads_metadata_and_named_payloads_with_bounded_ranges(
+    tmp_path, endpoint
+):
+    source = tmp_path / "large.tza"
+    weight = torch.arange(4)
+    save_state_dict(
+        {
+            "weight": weight,
+            "large": torch.zeros(2 * MAX_RANGE_BYTES + 7, dtype=torch.uint8),
+        },
+        source,
+    )
+    endpoint.archive = source.read_bytes()
+    footer_start = len(endpoint.archive) - FOOTER.size
+    _, index_start, index_length, _ = FOOTER.unpack_from(endpoint.archive, footer_start)
+
+    with ArchiveReader(endpoint.url, http=True) as remote:
+        assert list(remote) == ["weight", "large"]
+        assert [(start, end) for start, end, *_ in endpoint.requests] == [
+            (0, 0),
+            (0, HEADER.size - 1),
+            (footer_start, len(endpoint.archive) - 1),
+            (index_start, index_start + index_length - 1),
+        ]
+        torch.testing.assert_close(remote["weight"], weight)
+        assert endpoint.requests[-1][:2] == (HEADER.size, HEADER.size + 31)
+        assert len(endpoint.requests) == 5
+        remote.verify("large")
+
+    assert endpoint.requests[0][2] is None
+    assert all(match == endpoint.etag for _, _, match, _, _ in endpoint.requests[1:])
+    assert all(
+        end - start + 1 <= MAX_RANGE_BYTES
+        and path == "/archive.tza?channel=cpu"
+        and encoding == "identity"
+        for start, end, _, path, encoding in endpoint.requests
+    )
+    assert [end - start + 1 for start, end, *_ in endpoint.requests[5:]] == [
+        MAX_RANGE_BYTES,
+        MAX_RANGE_BYTES,
+        7,
+    ]
+
+
+def test_large_index_is_read_in_bounded_ranges(tmp_path, endpoint):
+    source = tmp_path / "large-index.tza"
+    metadata = {"": {"document": "a" * (MAX_RANGE_BYTES + 7)}}
+    state = torch.nn.Linear(1, 1, bias=False).state_dict()
+    state._metadata = metadata
+    save_state_dict(state, source)
+    endpoint.archive = source.read_bytes()
+
+    with ArchiveReader(endpoint.url, http=True) as remote:
+        assert remote.state_metadata == metadata
+    assert len(endpoint.requests) == 5
+    assert endpoint.requests[3][1] - endpoint.requests[3][0] + 1 == MAX_RANGE_BYTES
+    assert endpoint.requests[4][0] == endpoint.requests[3][1] + 1
+
+
+def test_http_requires_opt_in_and_supports_cli_read_operations(
+    tmp_path, endpoint, capsys
+):
+    with pytest.raises(FileNotFoundError):
+        ArchiveReader(endpoint.url)
+    assert not endpoint.requests
+
+    main(["list", endpoint.url, "--http", "--json"])
+    assert json.loads(capsys.readouterr().out)[0]["name"] == "weight"
+    main(["verify", endpoint.url, "weight", "--http", "--timeout", "2"])
+    assert "Verified 1 tensor" in capsys.readouterr().out
+
+    checkpoint = tmp_path / "http.pt"
+    main(["unpack", endpoint.url, str(checkpoint), "--http"])
+    torch.testing.assert_close(
+        torch.load(checkpoint, weights_only=True)["weight"], torch.arange(4)
+    )
+
+    repacked = tmp_path / "http.tza"
+    main(
+        [
+            "repack",
+            endpoint.url,
+            str(repacked),
+            "weight",
+            "--http",
+            "--compression",
+            "zlib",
+        ]
+    )
+    with ArchiveReader(repacked) as reader:
+        assert reader.info("weight").codec == "zlib"
+    torch.testing.assert_close(
+        load_state_dict(endpoint.url, http=True)["weight"], torch.arange(4)
+    )
+
+
+@pytest.mark.parametrize("check_match", [True, False])
+def test_http_pins_snapshot_and_recovers_only_if_it_is_available(endpoint, check_match):
+    endpoint.check_match = check_match
+    original_etag = endpoint.etag
+    with ArchiveReader(endpoint.url, http=True) as remote:
+        endpoint.etag = '"archive-v2"'
+        with pytest.raises(IntegrityError, match="changed since"):
+            remote.read("weight")
+        assert endpoint.requests[-1][2] == original_etag
+        endpoint.etag = original_etag
+        torch.testing.assert_close(remote.read("weight"), torch.arange(4))
+
+
+def test_http_checks_snapshot_length_even_with_same_etag(endpoint):
+    with ArchiveReader(endpoint.url, http=True) as remote:
+        endpoint.archive += b"x"
+        with pytest.raises(IntegrityError, match="changed since"):
+            remote.read("weight")
+
+
+@pytest.mark.parametrize(
+    ("mode", "message"),
+    [
+        ("ignored", "status 200"),
+        ("redirect", "status 302"),
+        ("weak", "strong ETag"),
+        ("missing_etag", "strong ETag"),
+        ("duplicate_etag", "duplicate ETag"),
+        ("bounds", "Content-Range does not match"),
+        ("unknown_total", "complete Content-Range"),
+        ("invalid_length", "Content-Length does not match"),
+        ("encoding", "identity content encoding"),
+        ("short_body", "body length"),
+        ("ambiguous_framing", "unsupported transfer framing"),
+    ],
+)
+def test_http_rejects_invalid_responses_without_falling_back(endpoint, mode, message):
+    def reply(status, headers, payload):
+        edited = dict(headers)
+        edited["Connection"] = "close"
+        if mode == "ignored":
+            status = 200
+            edited["Content-Length"] = str(1 << 40)
+        elif mode == "redirect":
+            status = 302
+            edited["Location"] = endpoint.url
+        elif mode == "weak":
+            edited["ETag"] = 'W/"archive-v1"'
+        elif mode == "missing_etag":
+            del edited["ETag"]
+        elif mode == "duplicate_etag":
+            return status, [*edited.items(), ("ETag", '"other"')], payload
+        elif mode == "bounds":
+            edited["Content-Range"] = "bytes 1-1/100"
+        elif mode == "unknown_total":
+            edited["Content-Range"] = "bytes 0-0/*"
+        elif mode == "invalid_length":
+            edited["Content-Length"] = "2"
+        elif mode == "encoding":
+            edited["Content-Encoding"] = "gzip"
+        elif mode == "short_body":
+            payload = b""
+        elif mode == "ambiguous_framing":
+            edited["Transfer-Encoding"] = "chunked"
+        return status, edited.items(), payload
+
+    endpoint.reply = reply
+    with pytest.raises(ArchiveError, match=message):
+        ArchiveReader(endpoint.url, http=True)
+    assert len(endpoint.requests) == 1
+
+
+def test_http_reads_valid_chunked_ranges_and_rejects_an_excess_body(endpoint):
+    def reply(status, headers, payload):
+        edited = dict(headers)
+        del edited["Content-Length"]
+        edited["Transfer-Encoding"] = "chunked"
+        if excess:
+            payload += b"x"
+        size = f"{len(payload):x}\r\n".encode("ascii")
+        return status, edited.items(), size + payload + b"\r\n0\r\n\r\n"
+
+    endpoint.reply = reply
+    excess = False
+    with ArchiveReader(endpoint.url, http=True) as remote:
+        torch.testing.assert_close(remote["weight"], torch.arange(4))
+        excess = True
+        with pytest.raises(ArchiveError, match="body length"):
+            remote.read("weight")
+
+
+def test_http_uses_the_same_index_and_payload_integrity_checks(endpoint):
+    footer_start = len(endpoint.archive) - FOOTER.size
+    _, index_start, _, _ = FOOTER.unpack_from(endpoint.archive, footer_start)
+    original = bytearray(endpoint.archive)
+    changed = original.copy()
+    changed[index_start] ^= 1
+    endpoint.archive = bytes(changed)
+    with pytest.raises(IntegrityError, match="index SHA-256"):
+        ArchiveReader(endpoint.url, http=True)
+
+    original[HEADER.size] ^= 1
+    endpoint.archive = bytes(original)
+    with ArchiveReader(endpoint.url, http=True) as remote:
+        with pytest.raises(IntegrityError, match="Tensor 'weight' SHA-256"):
+            remote.verify()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file:///tmp/test.tza",
+        "http:///archive.tza",
+        "https://user:pass@example.org/archive.tza",
+        "http://example.org/archive.tza#fragment",
+        "http://example.org/archive name.tza",
+    ],
+)
+def test_http_rejects_incompatible_urls_without_connecting(url):
+    with pytest.raises(ValueError, match=r"HTTP\(S\) archive URL"):
+        ArchiveReader(url, http=True)
+
+
+@pytest.mark.parametrize("timeout", [True, 0, -1, float("inf"), float("nan"), 10**400])
+def test_http_rejects_invalid_timeouts_without_connecting(endpoint, timeout):
+    with pytest.raises(ValueError, match="positive finite number"):
+        ArchiveReader(endpoint.url, http=True, timeout=timeout)
+    assert not endpoint.requests

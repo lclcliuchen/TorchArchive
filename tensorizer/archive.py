@@ -1,4 +1,4 @@
-"""Tensorizer v2 file ownership, streaming payload I/O, and PyTorch conversion."""
+"""Tensorizer v2 archive ownership, streaming payload I/O, and PyTorch conversion."""
 
 import contextlib
 import copy
@@ -15,6 +15,7 @@ from pathlib import Path
 
 import torch
 
+from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile
 from .format import (
     CODECS,
     DTYPES,
@@ -262,13 +263,22 @@ class ArchiveWriter:
 
 
 class ArchiveReader(Mapping):
-    """A seekable local archive with streaming verification and named tensor access."""
+    """A seekable archive with streaming verification and named tensor access."""
 
-    def __init__(self, path, *, max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES):
+    def __init__(
+        self,
+        path,
+        *,
+        max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
+        http=False,
+        timeout=DEFAULT_HTTP_TIMEOUT,
+    ):
         self._max_tensor_bytes = _positive_integer(
             max_tensor_bytes, "Tensor byte limit"
         )
-        self._file = Path(path).open("rb")
+        self._file = (
+            HTTPRangeFile(path, timeout=timeout) if http else Path(path).open("rb")
+        )
         self._lock = threading.Lock()
         try:
             self._entries, self._metadata = read_index(self._file)
@@ -503,21 +513,37 @@ def save_state_dict(state_dict, path, *, compression="raw"):
             writer.add(name, tensor)
 
 
-def load_state_dict(path, *, max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES):
-    """Load all tensors from a local archive onto CPU."""
-    with ArchiveReader(path, max_tensor_bytes=max_tensor_bytes) as reader:
+def load_state_dict(
+    path,
+    *,
+    max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
+    http=False,
+    timeout=DEFAULT_HTTP_TIMEOUT,
+):
+    """Load all tensors from an archive onto CPU."""
+    with ArchiveReader(
+        path, max_tensor_bytes=max_tensor_bytes, http=http, timeout=timeout
+    ) as reader:
         return reader.load_state_dict()
 
 
-def repack_archive(source, destination, *, names=None, compression="raw"):
+def repack_archive(
+    source,
+    destination,
+    *,
+    names=None,
+    compression="raw",
+    http=False,
+    timeout=DEFAULT_HTTP_TIMEOUT,
+):
     """Copy selected tensors to a new local archive without materializing them."""
-    source = Path(source)
     destination = Path(destination)
-    _separate_paths(source, destination)
+    if not http:
+        _separate_paths(Path(source), destination)
     if isinstance(names, str):
         names = (names,)
     with (
-        ArchiveReader(source) as reader,
+        ArchiveReader(source, http=http, timeout=timeout) as reader,
         ArchiveWriter(
             destination, compression=compression, state_metadata=reader.state_metadata
         ) as writer,

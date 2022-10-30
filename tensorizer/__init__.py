@@ -1,4 +1,4 @@
-"""Local, indexed PyTorch tensor archives."""
+"""Indexed PyTorch tensor archives."""
 
 from ._version import __version__
 from .archive import (

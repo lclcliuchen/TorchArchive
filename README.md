@@ -1,8 +1,9 @@
 # Tensorizer
 
-Tensorizer stores PyTorch tensors in an indexed local archive. Read one tensor by
-name, stream its raw bytes, or verify the whole file with bounded I/O. The
-Tensorizer 3.0 package series uses version 2 of the archive format (`.tza`).
+Tensorizer stores PyTorch tensors in an indexed archive. Read one tensor by name
+from a local file or HTTP endpoint, stream its raw bytes, or verify the whole
+archive with bounded I/O. The Tensorizer 3.0 package series uses version 2 of
+the archive format (`.tza`).
 
 ## Install
 
@@ -100,6 +101,34 @@ tensorizer unpack model.tza weights.pt weight bias
 PyTorch's weights-only loader. `unpack` can accept tensor names to export a
 subset. The same commands are available through `python -m tensorizer`.
 
+## Read an archive over HTTP
+
+Pass `http=True` with a direct HTTP or HTTPS URL to read just the index and the
+requested payloads. The endpoint must return `206 Partial Content` for byte
+ranges and provide a strong `ETag`. The reader pins the first response's ETag
+and object length, then validates both on later responses. Each request reads at
+most 1 MiB. Use a stable object URL that supports identity encoding and the
+`If-Match` precondition. Supply the final URL because the reader rejects
+redirects and responses that ignore range requests. HTTPS uses standard
+certificate verification.
+
+```python
+from tensorizer import ArchiveReader
+
+with ArchiveReader("https://storage.example/model.tza", http=True, timeout=10) as archive:
+    weight = archive["weight"]
+```
+
+```sh
+tensorizer list https://storage.example/model.tza --http
+tensorizer verify https://storage.example/model.tza weight --http --timeout 10
+tensorizer repack https://storage.example/model.tza weights.tza weight --http
+```
+
+`list`, `verify`, `unpack`, and `repack` accept `--http`. The timeout
+applies to individual socket operations and defaults to 30 seconds. Writes
+remain local.
+
 ## Archive format
 
 The file starts with a versioned header, then stores contiguous tensor payloads
@@ -117,9 +146,10 @@ separately.
 | Footer | 8-byte magic `TZIDX2\r\n`, little-endian 64-bit index offset and length, then a 32-byte index digest |
 
 The previous Tensorizer 2.x package supports its earlier checkpoint format,
-encryption, and HTTP/S3/Redis backends. Its implementation is preserved in the
-pre-3.0 Git archive. To migrate a Tensorizer 2.x checkpoint, export its tensors
-with 2.x, then save the resulting state dictionary as a `.tza` archive with 3.0.
+encryption, and native S3 and Redis backends. Its implementation is preserved
+in the pre-3.0 Git archive. To migrate a Tensorizer 2.x checkpoint, export its
+tensors with 2.x, then save the resulting state dictionary as a `.tza` archive
+with 3.0.
 
 ## Tests
 

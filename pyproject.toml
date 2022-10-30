@@ -3,7 +3,7 @@ name = "tensorizer"
 dynamic = ["version"]
 license = "MIT"
 license-files = ["LICENSE"]
-description = "Indexed, local PyTorch tensor archives with streaming integrity verification."
+description = "Indexed PyTorch tensor archives with verified local and HTTP range reads."
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "CoreWeave" }]

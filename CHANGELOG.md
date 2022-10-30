@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compression while verifying payloads without materializing complete tensors.
 - Restore an archive directly into preallocated CPU module parameters and buffers
   after checking tensor compatibility, shared storage, and payload integrity.
+- Read archives over HTTP(S) with opt-in bounded byte ranges pinned to a strong
+  ETag. The CLI exposes this for inspection, verification, export, and repacking.
 
 ## [2.12.1] - 2026-04-21
 
