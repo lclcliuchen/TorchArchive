@@ -1,0 +1,182 @@
+"""Read S3 archives through the SDK without mixing object representations."""
+
+import re
+from contextlib import closing
+from urllib.parse import parse_qsl, unquote, urlsplit
+
+from ._ranges import (
+    DEFAULT_RANGE_TIMEOUT,
+    RangeFile,
+    check_timeout,
+    content_range,
+    strong_etag,
+)
+from .format import MAX_OFFSET, ArchiveError, IntegrityError
+
+_BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
+_BAD_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
+
+
+def _object_parameters(uri):
+    if (
+        not isinstance(uri, str)
+        or any(not 33 <= ord(char) <= 126 for char in uri)
+        or "#" in uri
+        or _BAD_ESCAPE.search(uri)
+    ):
+        raise ValueError("Expected a percent-encoded S3 archive URI")
+    parsed = urlsplit(uri)
+    if parsed.scheme != "s3" or _BUCKET.fullmatch(parsed.netloc) is None:
+        raise ValueError("Expected an S3 archive URI with a bucket name")
+    try:
+        key = unquote(parsed.path[1:], errors="strict")
+        query = parse_qsl(
+            parsed.query,
+            strict_parsing=True,
+            keep_blank_values=True,
+            errors="strict",
+            max_num_fields=1,
+        )
+    except ValueError:
+        raise ValueError("Invalid encoding or parameters in S3 archive URI") from None
+    if not key or any(ord(char) < 32 for char in key):
+        raise ValueError("S3 archive URI requires a valid object key")
+    parameters = {"Bucket": parsed.netloc, "Key": key}
+    if query:
+        [(name, version)] = query
+        if (
+            name != "versionId"
+            or not version
+            or any(ord(char) < 32 for char in version)
+        ):
+            raise ValueError("S3 archive URI only supports a nonempty versionId query")
+        parameters["VersionId"] = version
+    return parameters
+
+
+class S3RangeFile(RangeFile):
+    """A read-only cursor over conditionally fetched S3 object ranges."""
+
+    def __init__(self, uri, *, timeout=DEFAULT_RANGE_TIMEOUT, client=None):
+        self._parameters = _object_parameters(uri)
+        check_timeout(timeout, "S3")
+        try:
+            import boto3
+            from botocore.config import Config
+            from botocore.exceptions import BotoCoreError, ClientError
+        except ImportError:
+            raise ArchiveError(
+                "S3 transport requires the tensorizer[s3] extra"
+            ) from None
+
+        self._sdk_error = BotoCoreError
+        self._client_error = ClientError
+        self._owns_client = client is None
+        try:
+            self._client = (
+                boto3.client(
+                    "s3",
+                    config=Config(
+                        connect_timeout=timeout,
+                        read_timeout=timeout,
+                        retries={"mode": "standard", "total_max_attempts": 3},
+                    ),
+                )
+                if client is None
+                else client
+            )
+        except (BotoCoreError, ClientError) as error:
+            raise ArchiveError(
+                f"S3 client initialization failed ({type(error).__name__})"
+            ) from None
+
+        try:
+            metadata = self._request("head_object")
+            self._check_status(metadata, 200)
+            self._etag = strong_etag(metadata.get("ETag"), "S3 object metadata")
+            size = metadata.get("ContentLength")
+            if type(size) is not int or not 0 <= size <= MAX_OFFSET:
+                raise ArchiveError("S3 object metadata has an invalid length")
+            self._version = self._parameters.get("VersionId") or metadata.get(
+                "VersionId"
+            )
+            self._check_version(metadata)
+        except BaseException:
+            if self._owns_client:
+                self._client.close()
+            raise
+        super().__init__(size)
+
+    def _request(self, operation, **options):
+        try:
+            return getattr(self._client, operation)(**self._parameters, **options)
+        except self._client_error as error:
+            status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            code = error.response.get("Error", {}).get("Code")
+            if operation == "get_object" and (
+                status in {404, 412}
+                or code in {"NoSuchKey", "NoSuchVersion", "PreconditionFailed"}
+            ):
+                raise IntegrityError("S3 archive changed since it was opened") from None
+            detail = f" (HTTP {status})" if type(status) is int else ""
+            raise ArchiveError(f"S3 {operation} request failed{detail}") from None
+        except self._sdk_error as error:
+            raise ArchiveError(
+                f"S3 {operation} request failed ({type(error).__name__})"
+            ) from None
+
+    @staticmethod
+    def _check_status(response, expected):
+        status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        if status != expected:
+            raise ArchiveError(f"S3 archive requires an HTTP {expected} response")
+
+    def _check_version(self, response):
+        if self._version is not None and response.get("VersionId") != self._version:
+            raise IntegrityError(
+                "S3 archive response does not match the recorded object version"
+            )
+
+    def _read_range(self, start, end):
+        response = self._request(
+            "get_object", Range=f"bytes={start}-{end}", IfMatch=self._etag
+        )
+        body = response.get("Body")
+        if body is None:
+            raise ArchiveError("S3 range response has no body")
+        with closing(body):
+            self._check_status(response, 206)
+            total = content_range(response.get("ContentRange"), start, end, "S3")
+            if response.get("ETag") != self._etag or total != self._size:
+                raise IntegrityError("S3 archive changed since it was opened")
+            self._check_version(response)
+            encoding = response.get("ContentEncoding")
+            if encoding is not None and (
+                not isinstance(encoding, str) or encoding.lower() != "identity"
+            ):
+                raise ArchiveError(
+                    "S3 archive range response requires identity encoding"
+                )
+            size = end - start + 1
+            length = response.get("ContentLength")
+            if type(length) is not int or length != size:
+                raise ArchiveError(
+                    "S3 response length does not match the requested byte range"
+                )
+            try:
+                data = body.read(size + 1)
+            except (OSError, self._sdk_error) as error:
+                raise ArchiveError(
+                    f"S3 range body could not be read ({type(error).__name__})"
+                ) from None
+            if len(data) != size:
+                raise ArchiveError(
+                    "S3 range body length does not match the requested byte range"
+                )
+            return data
+
+    def close(self):
+        if not self.closed:
+            super().close()
+            if self._owns_client:
+                self._client.close()

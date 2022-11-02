@@ -7,6 +7,8 @@ import struct
 from dataclasses import asdict, dataclass
 
 MAGIC = b"TZAR2\r\n\x1a"
+ENCRYPTED_MAGIC = b"TZE1\r\n\x1a\n"
+KEY_BYTES = 32
 INDEX_MAGIC = b"TZIDX2\r\n"
 HEADER = struct.Struct("<8sI")
 FOOTER = struct.Struct("<8sQQ32s")
@@ -44,7 +46,7 @@ class ArchiveError(ValueError):
 
 
 class IntegrityError(ArchiveError):
-    """An archive or tensor differs from its recorded SHA-256 digest."""
+    """An archive or tensor failed authentication or digest verification."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +226,8 @@ def read_index(file):
     if len(header) != HEADER.size:
         raise ArchiveError("Truncated Tensorizer v2 header")
     magic, flags = HEADER.unpack(header)
+    if magic == ENCRYPTED_MAGIC:
+        raise ArchiveError("Encrypted archive requires an encryption key")
     if magic != MAGIC or flags:
         raise ArchiveError("Expected a Tensorizer v2 archive with supported flags")
     file.seek(size - FOOTER.size)

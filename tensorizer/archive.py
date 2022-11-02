@@ -16,6 +16,8 @@ from pathlib import Path
 import torch
 
 from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile
+from ._ranges import MAX_RANGE_BYTES, RangeFile
+from ._s3 import S3RangeFile
 from .format import (
     CODECS,
     DTYPES,
@@ -35,6 +37,18 @@ from .format import (
 
 CHUNK_BYTES = 1 << 20
 DEFAULT_MAX_TENSOR_BYTES = 8 << 30
+
+
+def _encrypted_archive():
+    try:
+        from . import _aead
+    except ModuleNotFoundError as error:
+        if error.name != "cryptography":
+            raise
+        raise ArchiveError(
+            "Encrypted archives require the tensorizer[encryption] extra"
+        ) from None
+    return _aead
 
 
 def _positive_integer(value, label):
@@ -143,7 +157,9 @@ def _check_restore_storage(targets, entries):
 class ArchiveWriter:
     """Write named dense tensors to an atomically published local archive."""
 
-    def __init__(self, path, *, compression="raw", state_metadata=None):
+    def __init__(
+        self, path, *, compression="raw", state_metadata=None, encryption_key=None
+    ):
         if compression not in CODECS:
             raise ValueError(f"Compression must be one of {CODECS}")
         # Validate before opening even an empty archive destination.
@@ -152,14 +168,19 @@ class ArchiveWriter:
         self._compression = compression
         self._entries = {}
         self._output = _AtomicFile(path)
+        self._file = self._output.file
         try:
-            _write(self._output.file, HEADER.pack(MAGIC, 0))
+            if encryption_key is not None:
+                self._file = _encrypted_archive().EncryptedWriter(
+                    self._file, encryption_key
+                )
+            _write(self._file, HEADER.pack(MAGIC, 0))
         except BaseException:
             self.abort()
             raise
 
     def _check_entry(self, name):
-        if self._output.file.closed:
+        if self._file.closed:
             raise ValueError("Archive writer is closed")
         check_name(name)
         if name in self._entries:
@@ -185,7 +206,7 @@ class ArchiveWriter:
         return self._append(name, dtype, shape, nbytes, chunks)
 
     def _append(self, name, dtype, shape, nbytes, chunks, *, expected_sha256=None):
-        file = self._output.file
+        file = self._file
         codec = self._compression if nbytes else "raw"
         compress = zlib.compressobj() if codec == "zlib" else None
         offset = file.tell()
@@ -224,7 +245,7 @@ class ArchiveWriter:
         """Publish the complete archive, replacing its output path atomically."""
         if self._output.committed:
             return
-        file = self._output.file
+        file = self._file
         if file.closed:
             raise ValueError("Archive writer was aborted")
         try:
@@ -237,6 +258,9 @@ class ArchiveWriter:
                     INDEX_MAGIC, offset, len(index), hashlib.sha256(index).digest()
                 ),
             )
+            if file is not self._output.file:
+                file.finish()
+                self._file = self._output.file
             self._output.commit()
         except BaseException:
             self.abort()
@@ -246,6 +270,7 @@ class ArchiveWriter:
         """Discard staged writes without modifying a previously published archive."""
         with contextlib.suppress(OSError):
             self._output.close()
+        self._file = self._output.file
 
     def __enter__(self):
         return self
@@ -271,16 +296,30 @@ class ArchiveReader(Mapping):
         *,
         max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
         http=False,
+        s3=False,
+        s3_client=None,
         timeout=DEFAULT_HTTP_TIMEOUT,
+        encryption_key=None,
     ):
+        if http and s3:
+            raise ValueError("Choose either HTTP or S3 archive transport")
+        if s3_client is not None and not s3:
+            raise ValueError("An S3 client requires S3 archive transport")
         self._max_tensor_bytes = _positive_integer(
             max_tensor_bytes, "Tensor byte limit"
         )
-        self._file = (
-            HTTPRangeFile(path, timeout=timeout) if http else Path(path).open("rb")
-        )
-        self._lock = threading.Lock()
+        if s3:
+            self._file = S3RangeFile(path, timeout=timeout, client=s3_client)
+        elif http:
+            self._file = HTTPRangeFile(path, timeout=timeout)
+        else:
+            self._file = Path(path).open("rb")
+        self._lock = threading.RLock()
         try:
+            if encryption_key is not None:
+                self._file = _encrypted_archive().EncryptedReader(
+                    self._file, encryption_key
+                )
             self._entries, self._metadata = read_index(self._file)
         except BaseException:
             self._file.close()
@@ -417,12 +456,37 @@ class ArchiveReader(Mapping):
             for _ in self.iter_bytes(name):
                 pass
 
+    def _remote_batches(self, selected):
+        group = []
+        start = stop = 0
+        for name in selected:
+            info = self.info(name)
+            end = info.offset + info.stored_nbytes
+            if group and (info.offset != stop or end - start > MAX_RANGE_BYTES):
+                yield group, start, stop
+                group = []
+            if not group:
+                start = info.offset
+            group.append(name)
+            stop = end
+        if group:
+            yield group, start, stop
+
     def load_state_dict(self, names=None):
         """Read selected tensors as a PyTorch state dictionary."""
         if isinstance(names, str):
             names = (names,)
         selected = self if names is None else names
-        result = OrderedDict((name, self[name]) for name in selected)
+        if isinstance(self._file, RangeFile):
+            result = OrderedDict()
+            for group, start, stop in self._remote_batches(selected):
+                if len(group) == 1 or start == stop:
+                    result.update((name, self[name]) for name in group)
+                    continue
+                with self._lock, self._file.read_window(start, stop):
+                    result.update((name, self[name]) for name in group)
+        else:
+            result = OrderedDict((name, self[name]) for name in selected)
         if self._metadata is not None:
             result._metadata = self.state_metadata
         return result
@@ -500,7 +564,7 @@ class ArchiveReader(Mapping):
         self.close()
 
 
-def save_state_dict(state_dict, path, *, compression="raw"):
+def save_state_dict(state_dict, path, *, compression="raw", encryption_key=None):
     """Serialize a flat PyTorch state dictionary using a local archive."""
     if not isinstance(state_dict, Mapping):
         raise TypeError("Expected a mapping from tensor names to tensors")
@@ -508,6 +572,7 @@ def save_state_dict(state_dict, path, *, compression="raw"):
         path,
         compression=compression,
         state_metadata=getattr(state_dict, "_metadata", None),
+        encryption_key=encryption_key,
     ) as writer:
         for name, tensor in state_dict.items():
             writer.add(name, tensor)
@@ -518,11 +583,20 @@ def load_state_dict(
     *,
     max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
     http=False,
+    s3=False,
+    s3_client=None,
     timeout=DEFAULT_HTTP_TIMEOUT,
+    encryption_key=None,
 ):
     """Load all tensors from an archive onto CPU."""
     with ArchiveReader(
-        path, max_tensor_bytes=max_tensor_bytes, http=http, timeout=timeout
+        path,
+        max_tensor_bytes=max_tensor_bytes,
+        http=http,
+        s3=s3,
+        s3_client=s3_client,
+        timeout=timeout,
+        encryption_key=encryption_key,
     ) as reader:
         return reader.load_state_dict()
 
@@ -534,18 +608,38 @@ def repack_archive(
     names=None,
     compression="raw",
     http=False,
+    s3=False,
+    s3_client=None,
     timeout=DEFAULT_HTTP_TIMEOUT,
+    source_encryption_key=None,
+    destination_encryption_key=None,
+    plaintext_output=False,
 ):
-    """Copy selected tensors to a new local archive without materializing them."""
+    """Copy tensors through bounded I/O and retain source encryption by default."""
+    if plaintext_output:
+        if destination_encryption_key is not None:
+            raise ValueError("Plaintext output cannot also have an encryption key")
+    elif destination_encryption_key is None:
+        destination_encryption_key = source_encryption_key
     destination = Path(destination)
-    if not http:
+    if not (http or s3):
         _separate_paths(Path(source), destination)
     if isinstance(names, str):
         names = (names,)
     with (
-        ArchiveReader(source, http=http, timeout=timeout) as reader,
+        ArchiveReader(
+            source,
+            http=http,
+            s3=s3,
+            s3_client=s3_client,
+            timeout=timeout,
+            encryption_key=source_encryption_key,
+        ) as reader,
         ArchiveWriter(
-            destination, compression=compression, state_metadata=reader.state_metadata
+            destination,
+            compression=compression,
+            state_metadata=reader.state_metadata,
+            encryption_key=destination_encryption_key,
         ) as writer,
     ):
         for name in reader if names is None else names:

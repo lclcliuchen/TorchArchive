@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after checking tensor compatibility, shared storage, and payload integrity.
 - Read archives over HTTP(S) with opt-in bounded byte ranges pinned to a strong
   ETag. The CLI exposes this for inspection, verification, export, and repacking.
+- Write and read encrypted archives with AES-256-GCM authentication on each
+  block. Encryption protects the index and payload, supports random reads,
+  and composes with HTTP and S3 range retrieval.
+- Read S3 archives with the AWS SDK, conditional byte ranges, and optional
+  explicit version selection. Validate returned metadata before consuming
+  each range. Load adjacent plaintext tensors together in bounded requests.
 
 ## [2.12.1] - 2026-04-21
 

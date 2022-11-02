@@ -2,7 +2,9 @@
 
 import argparse
 import json
+import os
 import pickle
+import secrets
 from dataclasses import asdict
 from pathlib import Path
 
@@ -17,17 +19,56 @@ from .archive import (
     repack_archive,
     save_state_dict,
 )
-from .format import CODECS
+from .format import CODECS, KEY_BYTES
+
+
+def _key_file(path, *, output=None):
+    if path is None:
+        return None
+    if output is not None:
+        _separate_paths(path, output)
+    with path.open("rb") as source:
+        key = source.read(KEY_BYTES + 1)
+    if len(key) != KEY_BYTES:
+        raise ValueError("Key file must contain exactly 32 raw bytes")
+    return key
+
+
+def _keygen(args):
+    key = secrets.token_bytes(KEY_BYTES)
+    descriptor = os.open(args.destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            if output.write(key) != KEY_BYTES:
+                raise OSError("Short write while creating encryption key")
+            output.flush()
+            os.fsync(output.fileno())
+    except BaseException:
+        args.destination.unlink(missing_ok=True)
+        raise
+
+
+def _reader(args, *, output=None):
+    return ArchiveReader(
+        args.archive,
+        http=args.http,
+        s3=args.s3,
+        timeout=args.timeout,
+        encryption_key=_key_file(args.key_file, output=output),
+    )
 
 
 def _pack(args):
     _separate_paths(args.source, args.destination)
+    key = _key_file(args.key_file, output=args.destination)
     state = torch.load(args.source, map_location="cpu", weights_only=True)
-    save_state_dict(state, args.destination, compression=args.compression)
+    save_state_dict(
+        state, args.destination, compression=args.compression, encryption_key=key
+    )
 
 
 def _list(args):
-    with ArchiveReader(args.archive, http=args.http, timeout=args.timeout) as reader:
+    with _reader(args) as reader:
         if args.json:
             print(json.dumps([asdict(reader.info(name)) for name in reader]))
             return
@@ -37,16 +78,16 @@ def _list(args):
 
 
 def _verify(args):
-    with ArchiveReader(args.archive, http=args.http, timeout=args.timeout) as reader:
+    with _reader(args) as reader:
         reader.verify(args.names or None)
         count = len(args.names) if args.names else len(reader)
     print(f"Verified {count} tensor(s)")
 
 
 def _unpack(args):
-    if not args.http:
+    if not (args.http or args.s3):
         _separate_paths(Path(args.archive), args.destination)
-    with ArchiveReader(args.archive, http=args.http, timeout=args.timeout) as reader:
+    with _reader(args, output=args.destination) as reader:
         state = reader.load_state_dict(args.names or None)
     with _AtomicFile(args.destination) as output:
         torch.save(state, output.file)
@@ -60,21 +101,38 @@ def _repack(args):
         names=args.names or None,
         compression=args.compression,
         http=args.http,
+        s3=args.s3,
         timeout=args.timeout,
+        source_encryption_key=_key_file(args.key_file, output=args.destination),
+        destination_encryption_key=_key_file(
+            args.output_key_file, output=args.destination
+        ),
+        plaintext_output=args.plaintext_output,
     )
 
 
 def _archive_input(parser, name="archive"):
     parser.add_argument(name)
-    parser.add_argument(
+    _key_option(parser)
+    transport = parser.add_mutually_exclusive_group()
+    transport.add_argument(
         "--http", action="store_true", help="read the archive from an HTTP(S) URL"
+    )
+    transport.add_argument(
+        "--s3", action="store_true", help="read the archive from an S3 URI"
     )
     parser.add_argument(
         "--timeout",
         type=float,
         default=DEFAULT_HTTP_TIMEOUT,
         metavar="SECONDS",
-        help="timeout for HTTP socket operations (default: %(default)s)",
+        help="timeout for remote socket operations (default: %(default)s)",
+    )
+
+
+def _key_option(parser):
+    parser.add_argument(
+        "--key-file", type=Path, help="file containing a raw 32-byte archive key"
     )
 
 
@@ -85,10 +143,15 @@ def main(argv=None):
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
+    keygen = commands.add_parser("keygen", help="create a random 32-byte key file")
+    keygen.add_argument("destination", type=Path)
+    keygen.set_defaults(run=_keygen)
+
     pack = commands.add_parser("pack", help="convert a PyTorch tensor state dictionary")
     pack.add_argument("source", type=Path)
     pack.add_argument("destination", type=Path)
     pack.add_argument("--compression", choices=CODECS, default="raw")
+    _key_option(pack)
     pack.set_defaults(run=_pack)
 
     listing = commands.add_parser(
@@ -120,6 +183,13 @@ def main(argv=None):
     repack.add_argument("destination", type=Path)
     repack.add_argument("names", nargs="*")
     repack.add_argument("--compression", choices=CODECS, default="raw")
+    encryption_output = repack.add_mutually_exclusive_group()
+    encryption_output.add_argument(
+        "--output-key-file", type=Path, help="key file for the repacked archive"
+    )
+    encryption_output.add_argument(
+        "--plaintext-output", action="store_true", help="write an unencrypted archive"
+    )
     repack.set_defaults(run=_repack)
 
     args = parser.parse_args(argv)

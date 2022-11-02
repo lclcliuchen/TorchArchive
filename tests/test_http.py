@@ -25,7 +25,9 @@ class RangeHandler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        bounds = re.fullmatch(r"bytes=([0-9]+)-([0-9]+)", self.headers.get("Range", ""))
+        bounds = re.fullmatch(
+            r"bytes=([0-9]+)-([0-9]+)", self.headers.get("Range", "")
+        )
         if bounds is None:
             self.send_error(400)
             return
@@ -43,7 +45,10 @@ class RangeHandler(BaseHTTPRequestHandler):
 
         payload = self.server.archive[start : end + 1]
         headers = [
-            ("Content-Range", f"bytes {start}-{end}/{len(self.server.archive)}"),
+            (
+                "Content-Range",
+                f"bytes {start}-{end}/{len(self.server.archive)}",
+            ),
             ("Content-Length", str(len(payload))),
             ("ETag", self.server.etag),
         ]
@@ -68,9 +73,15 @@ def endpoint(tmp_path):
         server.archive = source.read_bytes()
         server.etag = '"archive-v1"'
         server.requests = []
-        server.reply = lambda status, headers, payload: (status, headers, payload)
+        server.reply = lambda status, headers, payload: (
+            status,
+            headers,
+            payload,
+        )
         server.check_match = True
-        server.url = f"http://127.0.0.1:{server.server_port}/archive.tza?channel=cpu"
+        server.url = (
+            f"http://127.0.0.1:{server.server_port}/archive.tza?channel=cpu"
+        )
         thread = threading.Thread(
             target=server.serve_forever, kwargs={"poll_interval": 0.01}
         )
@@ -96,7 +107,9 @@ def test_http_open_reads_metadata_and_named_payloads_with_bounded_ranges(
     )
     endpoint.archive = source.read_bytes()
     footer_start = len(endpoint.archive) - FOOTER.size
-    _, index_start, index_length, _ = FOOTER.unpack_from(endpoint.archive, footer_start)
+    _, index_start, index_length, _ = FOOTER.unpack_from(
+        endpoint.archive, footer_start
+    )
 
     with ArchiveReader(endpoint.url, http=True) as remote:
         assert list(remote) == ["weight", "large"]
@@ -112,7 +125,9 @@ def test_http_open_reads_metadata_and_named_payloads_with_bounded_ranges(
         remote.verify("large")
 
     assert endpoint.requests[0][2] is None
-    assert all(match == endpoint.etag for _, _, match, _, _ in endpoint.requests[1:])
+    assert all(
+        match == endpoint.etag for _, _, match, _, _ in endpoint.requests[1:]
+    )
     assert all(
         end - start + 1 <= MAX_RANGE_BYTES
         and path == "/archive.tza?channel=cpu"
@@ -133,12 +148,43 @@ def test_large_index_is_read_in_bounded_ranges(tmp_path, endpoint):
     state._metadata = metadata
     save_state_dict(state, source)
     endpoint.archive = source.read_bytes()
-
     with ArchiveReader(endpoint.url, http=True) as remote:
         assert remote.state_metadata == metadata
     assert len(endpoint.requests) == 5
-    assert endpoint.requests[3][1] - endpoint.requests[3][0] + 1 == MAX_RANGE_BYTES
+    assert (
+        endpoint.requests[3][1] - endpoint.requests[3][0] + 1 == MAX_RANGE_BYTES
+    )
     assert endpoint.requests[4][0] == endpoint.requests[3][1] + 1
+
+
+def test_encrypted_http_keeps_middle_blocks_out_of_a_selective_read(
+    tmp_path, endpoint
+):
+    frame = pytest.importorskip("tensorizer._aead")
+    path = tmp_path / "encrypted.tze"
+    key = bytes(range(32))
+    state = {
+        "first": torch.arange(4),
+        "middle": torch.zeros(frame.BLOCK_BYTES * 4, dtype=torch.uint8),
+        "last": torch.arange(7),
+    }
+    save_state_dict(state, path, encryption_key=key)
+    endpoint.archive = path.read_bytes()
+    with ArchiveReader(endpoint.url, http=True, encryption_key=key) as reader:
+        torch.testing.assert_close(reader["last"], state["last"])
+        requests = endpoint.requests
+        middle_offset = frame.HEADER.size + 2 * (
+            frame.BLOCK_BYTES + frame.TAG_BYTES
+        )
+        assert not any(
+            start <= middle_offset <= end for start, end, *_ in requests
+        )
+        reader.verify("middle")
+        assert any(start <= middle_offset <= end for start, end, *_ in requests)
+    assert all(
+        end - start + 1 <= MAX_RANGE_BYTES for start, end, *_ in requests
+    )
+    assert all(match == endpoint.etag for _, _, match, _, _ in requests[1:])
 
 
 def test_http_requires_opt_in_and_supports_cli_read_operations(
@@ -179,7 +225,9 @@ def test_http_requires_opt_in_and_supports_cli_read_operations(
 
 
 @pytest.mark.parametrize("check_match", [True, False])
-def test_http_pins_snapshot_and_recovers_only_if_it_is_available(endpoint, check_match):
+def test_http_pins_snapshot_and_recovers_only_if_it_is_available(
+    endpoint, check_match
+):
     endpoint.check_match = check_match
     original_etag = endpoint.etag
     with ArchiveReader(endpoint.url, http=True) as remote:
@@ -214,7 +262,9 @@ def test_http_checks_snapshot_length_even_with_same_etag(endpoint):
         ("ambiguous_framing", "unsupported transfer framing"),
     ],
 )
-def test_http_rejects_invalid_responses_without_falling_back(endpoint, mode, message):
+def test_http_rejects_invalid_responses_without_falling_back(
+    endpoint, mode, message
+):
     def reply(status, headers, payload):
         edited = dict(headers)
         edited["Connection"] = "close"
@@ -301,7 +351,9 @@ def test_http_rejects_incompatible_urls_without_connecting(url):
         ArchiveReader(url, http=True)
 
 
-@pytest.mark.parametrize("timeout", [True, 0, -1, float("inf"), float("nan"), 10**400])
+@pytest.mark.parametrize(
+    "timeout", [True, 0, -1, float("inf"), float("nan"), 10**400]
+)
 def test_http_rejects_invalid_timeouts_without_connecting(endpoint, timeout):
     with pytest.raises(ValueError, match="positive finite number"):
         ArchiveReader(endpoint.url, http=True, timeout=timeout)

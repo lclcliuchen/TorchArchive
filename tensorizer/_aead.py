@@ -1,0 +1,252 @@
+"""Authenticated random-access framing for a Tensorizer v2 byte stream."""
+
+import operator
+import os
+import struct
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from .format import (
+    ENCRYPTED_MAGIC,
+    KEY_BYTES,
+    MAX_OFFSET,
+    ArchiveError,
+    IntegrityError,
+)
+
+BLOCK_BYTES = 256 << 10
+BLOCKS_PER_KEY = 4096
+TAG_BYTES = 16
+HEADER = struct.Struct("<8s32s")
+LENGTH = struct.Struct("<Q")
+FOOTER_BYTES = LENGTH.size + TAG_BYTES
+_FOOTER_NONCE = bytes(12)
+_KDF_CONTEXT = b"tensorizer/tze1/aes256-gcm/"
+
+
+def _physical_size(size):
+    blocks = (size + BLOCK_BYTES - 1) // BLOCK_BYTES
+    return HEADER.size + size + blocks * TAG_BYTES + FOOTER_BYTES
+
+
+def _write(file, data):
+    if file.write(data) != len(data):
+        raise OSError("Short write while saving encrypted archive")
+
+
+class _ArchiveKeys:
+    def __init__(self, master_key, header, salt):
+        if not isinstance(master_key, bytes) or len(master_key) != KEY_BYTES:
+            raise ValueError("Encryption key must be exactly 32 raw bytes")
+        self.master_key = master_key
+        self.header = header
+        self.salt = salt
+        self._group = None
+        self._cipher = None
+
+    def _derive(self, label):
+        return AESGCM(
+            HKDF(
+                algorithm=hashes.SHA256(),
+                length=KEY_BYTES,
+                salt=self.salt,
+                info=_KDF_CONTEXT + label,
+            ).derive(self.master_key)
+        )
+
+    def _block_key(self, index):
+        group = index // BLOCKS_PER_KEY
+        if group != self._group:
+            self._cipher = self._derive(b"block" + LENGTH.pack(group))
+            self._group = group
+        return self._cipher
+
+    def encrypt_block(self, index, data):
+        return self._block_key(index).encrypt(
+            index.to_bytes(12, "little"), data, self.header + LENGTH.pack(index)
+        )
+
+    def decrypt_block(self, index, data):
+        try:
+            return self._block_key(index).decrypt(
+                index.to_bytes(12, "little"),
+                data,
+                self.header + LENGTH.pack(index),
+            )
+        except InvalidTag:
+            raise IntegrityError(
+                "Encrypted archive block authentication failed"
+            ) from None
+
+    def footer(self, size):
+        length = LENGTH.pack(size)
+        tag = self._derive(b"footer").encrypt(
+            _FOOTER_NONCE, b"", self.header + length
+        )
+        return length + tag
+
+    def check_footer(self, footer):
+        length, tag = footer[: LENGTH.size], footer[LENGTH.size :]
+        try:
+            self._derive(b"footer").decrypt(
+                _FOOTER_NONCE, tag, self.header + length
+            )
+        except InvalidTag:
+            raise IntegrityError(
+                "Encrypted archive header or footer authentication failed"
+            ) from None
+        return LENGTH.unpack(length)[0]
+
+
+class EncryptedWriter:
+    """Translate sequential plaintext writes into authenticated blocks."""
+
+    def __init__(self, file, master_key):
+        salt = os.urandom(32)
+        header = HEADER.pack(ENCRYPTED_MAGIC, salt)
+        self._file = file
+        self._keys = _ArchiveKeys(master_key, header, salt)
+        self._pending = bytearray()
+        self._size = 0
+        self._block = 0
+        self._finished = False
+        _write(file, header)
+
+    @property
+    def closed(self):
+        return self._finished or self._file.closed
+
+    def tell(self):
+        return self._size
+
+    def _write_block(self):
+        ciphertext = self._keys.encrypt_block(self._block, bytes(self._pending))
+        _write(self._file, ciphertext)
+        self._block += 1
+        self._pending.clear()
+
+    def write(self, data):
+        if self.closed:
+            raise ValueError("Encrypted archive writer is closed")
+        length = len(data)
+        if _physical_size(self._size + length) > MAX_OFFSET:
+            raise ArchiveError(
+                "Encrypted archive exceeds the signed file offset limit"
+            )
+        with memoryview(data) as view:
+            offset = 0
+            while offset < length:
+                end = min(length, offset + BLOCK_BYTES - len(self._pending))
+                self._pending.extend(view[offset:end])
+                offset = end
+                if len(self._pending) == BLOCK_BYTES:
+                    self._write_block()
+        self._size += length
+        return length
+
+    def finish(self):
+        if self.closed:
+            raise ValueError("Encrypted archive writer is closed")
+        self._finished = True
+        if self._pending:
+            self._write_block()
+        _write(self._file, self._keys.footer(self._size))
+
+
+class EncryptedReader:
+    """A seekable plaintext view over a local or remote ciphertext source."""
+
+    def __init__(self, file, master_key):
+        self._file = file
+        self._position = 0
+        self._cache_index = None
+        self._cache_block = None
+        physical_size = file.seek(0, os.SEEK_END)
+        if not HEADER.size + FOOTER_BYTES <= physical_size <= MAX_OFFSET:
+            raise ArchiveError("Invalid encrypted archive length")
+        header = self._read_exact(0, HEADER.size)
+        magic, salt = HEADER.unpack(header)
+        if magic != ENCRYPTED_MAGIC:
+            raise ArchiveError(
+                "Expected an encrypted Tensorizer archive with a supported version"
+            )
+        self._keys = _ArchiveKeys(master_key, header, salt)
+        footer = self._read_exact(physical_size - FOOTER_BYTES, FOOTER_BYTES)
+        self._size = self._keys.check_footer(footer)
+        if _physical_size(self._size) != physical_size:
+            raise IntegrityError(
+                "Encrypted archive length does not match its footer"
+            )
+
+    def _read_exact(self, offset, size):
+        self._file.seek(offset)
+        data = self._file.read(size)
+        if len(data) != size:
+            raise IntegrityError("Truncated encrypted archive")
+        return data
+
+    @property
+    def closed(self):
+        return self._file.closed
+
+    def _check_open(self):
+        if self.closed:
+            raise ValueError("Encrypted archive reader is closed")
+
+    def tell(self):
+        self._check_open()
+        return self._position
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        self._check_open()
+        offset = operator.index(offset)
+        if whence == os.SEEK_CUR:
+            offset += self._position
+        elif whence == os.SEEK_END:
+            offset += self._size
+        elif whence != os.SEEK_SET:
+            raise ValueError("Invalid encrypted archive seek origin")
+        if not 0 <= offset <= MAX_OFFSET:
+            raise ValueError(
+                "Encrypted archive seek is outside the supported offset range"
+            )
+        self._position = offset
+        return offset
+
+    def _read_block(self, index):
+        if index != self._cache_index:
+            width = min(BLOCK_BYTES, self._size - index * BLOCK_BYTES)
+            offset = HEADER.size + index * (BLOCK_BYTES + TAG_BYTES)
+            data = self._read_exact(offset, width + TAG_BYTES)
+            self._cache_block = self._keys.decrypt_block(index, data)
+            self._cache_index = index
+        return self._cache_block
+
+    def read(self, size):
+        self._check_open()
+        size = operator.index(size)
+        if size < 0:
+            raise ValueError("Encrypted archive reads require a bounded length")
+        offset = self._position
+        stop = min(offset + size, self._size)
+        if stop <= offset:
+            return b""
+        output = bytearray()
+        while offset < stop:
+            index, start = divmod(offset, BLOCK_BYTES)
+            width = min(BLOCK_BYTES - start, stop - offset)
+            output.extend(
+                memoryview(self._read_block(index))[start : start + width]
+            )
+            offset += width
+        self._position = stop
+        return bytes(output)
+
+    def close(self):
+        self._cache_block = None
+        self._cache_index = None
+        self._keys = None
+        self._file.close()
