@@ -5,19 +5,25 @@ from .archive import (
     ArchiveReader,
     ArchiveWriter,
     load_state_dict,
+    publish_redis_archive,
     repack_archive,
     save_state_dict,
 )
 from .format import ArchiveError, IntegrityError, TensorInfo
+from .legacy import LegacyArchiveReader, LegacyTensorInfo, migrate_legacy_archive
 
 __all__ = [
     "ArchiveError",
     "ArchiveReader",
     "ArchiveWriter",
     "IntegrityError",
+    "LegacyArchiveReader",
+    "LegacyTensorInfo",
     "TensorInfo",
     "__version__",
     "load_state_dict",
+    "migrate_legacy_archive",
+    "publish_redis_archive",
     "repack_archive",
     "save_state_dict",
 ]

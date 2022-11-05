@@ -16,6 +16,7 @@ from .archive import (
     ArchiveReader,
     _AtomicFile,
     _separate_paths,
+    publish_redis_archive,
     repack_archive,
     save_state_dict,
 )
@@ -53,6 +54,7 @@ def _reader(args, *, output=None):
         args.archive,
         http=args.http,
         s3=args.s3,
+        redis=args.redis,
         timeout=args.timeout,
         encryption_key=_key_file(args.key_file, output=output),
     )
@@ -85,7 +87,7 @@ def _verify(args):
 
 
 def _unpack(args):
-    if not (args.http or args.s3):
+    if not (args.http or args.s3 or args.redis):
         _separate_paths(Path(args.archive), args.destination)
     with _reader(args, output=args.destination) as reader:
         state = reader.load_state_dict(args.names or None)
@@ -102,6 +104,7 @@ def _repack(args):
         compression=args.compression,
         http=args.http,
         s3=args.s3,
+        redis=args.redis,
         timeout=args.timeout,
         source_encryption_key=_key_file(args.key_file, output=args.destination),
         destination_encryption_key=_key_file(
@@ -121,12 +124,42 @@ def _archive_input(parser, name="archive"):
     transport.add_argument(
         "--s3", action="store_true", help="read the archive from an S3 URI"
     )
+    transport.add_argument(
+        "--redis", action="store_true", help="read the archive from a Redis URI"
+    )
+    _timeout_option(parser)
+
+
+def _timeout_option(parser):
     parser.add_argument(
         "--timeout",
         type=float,
         default=DEFAULT_HTTP_TIMEOUT,
         metavar="SECONDS",
         help="timeout for remote socket operations (default: %(default)s)",
+    )
+
+
+def _publish_redis(args):
+    publish_redis_archive(
+        args.source,
+        args.destination,
+        overwrite=args.overwrite,
+        timeout=args.timeout,
+        encryption_key=_key_file(args.key_file),
+    )
+    print("Published verified Redis archive")
+
+
+def _import_legacy(args):
+    from .legacy import migrate_legacy_archive
+
+    migrate_legacy_archive(
+        args.source,
+        args.destination,
+        names=args.names or None,
+        compression=args.compression,
+        encryption_key=_key_file(args.key_file, output=args.destination),
     )
 
 
@@ -153,6 +186,28 @@ def main(argv=None):
     pack.add_argument("--compression", choices=CODECS, default="raw")
     _key_option(pack)
     pack.set_defaults(run=_pack)
+
+    legacy = commands.add_parser(
+        "import-legacy", help="migrate an upstream plaintext checkpoint"
+    )
+    legacy.add_argument("source", type=Path)
+    legacy.add_argument("destination", type=Path)
+    legacy.add_argument("names", nargs="*")
+    legacy.add_argument("--compression", choices=CODECS, default="raw")
+    _key_option(legacy)
+    legacy.set_defaults(run=_import_legacy)
+
+    publish = commands.add_parser(
+        "publish-redis", help="cache a verified archive in Redis"
+    )
+    publish.add_argument("source", type=Path)
+    publish.add_argument("destination")
+    publish.add_argument(
+        "--overwrite", action="store_true", help="replace an existing archive"
+    )
+    _timeout_option(publish)
+    _key_option(publish)
+    publish.set_defaults(run=_publish_redis)
 
     listing = commands.add_parser(
         "list", help="inspect the index without reading tensors"

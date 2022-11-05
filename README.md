@@ -1,7 +1,7 @@
 # Tensorizer
 
 Tensorizer stores PyTorch tensors in an indexed archive. Read one tensor by name
-from a local file, HTTP endpoint, or S3 bucket. Stream its raw bytes or verify the
+from a local file, HTTP endpoint, S3 bucket, or Redis cache. Stream its raw bytes or verify the
 whole archive with bounded I/O. Tensorizer 3.0 uses the v2 archive format (`.tza`)
 and optional authenticated framing (`.tze`).
 
@@ -199,6 +199,37 @@ tensors together, one bounded request can cover their selected payloads. The
 same option works for `unpack` and `repack`, with local output paths.
 [S3 conditional reads](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-reads.html)
 
+## Cache an archive in Redis
+
+Install `tensorizer[redis]` and use a URI of the form
+`redis://host:port/database/archive`. Percent-encode non-ASCII characters and
+reserved URI characters in the archive name. Use `rediss` for a TLS connection.
+Python callers can pass their own binary-response Redis client as
+`redis_client` for connection configuration and credentials.
+
+```sh
+tensorizer publish-redis model.tza redis://localhost:6379/0/model
+tensorizer verify redis://localhost:6379/0/model --redis
+```
+
+```python
+from tensorizer import ArchiveReader, publish_redis_archive
+
+location = "redis://localhost:6379/0/model"
+publish_redis_archive("model.tza", location, overwrite=True)
+with ArchiveReader(location, redis=True) as archive:
+    weight = archive["weight"]
+```
+
+Publication streams 256 KiB chunks in batches of at most 1 MiB into a temporary
+hash, verifies the staged archive, and atomically moves it to the public name. The default preserves
+an existing archive. Supply `--overwrite` to replace it. Readers pin the
+generation at open time. If a writer replaces it, the reader reports an
+integrity error and a new reader can open the updated archive. Encrypted
+archives remain encrypted in Redis. Supply `--key-file` to verify or read them.
+The Redis client needs the commands used by the bounded reads and publication
+scripts. [Redis scripting](https://redis.io/docs/latest/develop/programmability/eval-intro/)
+
 ## Archive format
 
 The file starts with a versioned header, then stores contiguous tensor payloads
@@ -234,18 +265,46 @@ separately derived key for `tensorizer/tze1/aes256-gcm/footer`.
 [AES-GCM API](https://cryptography.io/en/latest/hazmat/primitives/aead/#cryptography.hazmat.primitives.ciphers.aead.AESGCM)
 · [HKDF specification](https://www.rfc-editor.org/rfc/rfc5869)
 
-The previous Tensorizer 2.x package supports its earlier checkpoint format,
-encryption, and native S3 and Redis backends. Its implementation is preserved
-in the pre-3.0 Git archive. To migrate a Tensorizer 2.x checkpoint, export its
-tensors with 2.x, then save the resulting state dictionary as a `.tza` archive
-with 3.0.
+## Import a Tensorizer 2.x checkpoint
+
+Use `import-legacy` to stream materialized plaintext tensors from the earlier
+CoreWeave format into the current archive. The importer validates the legacy
+directory, tensor headers, payload lengths, SHA-256, and recorded CRC32 before
+publishing the output. Compatibility has been checked against checkpoints
+emitted by Tensorizer 2.12.1 in wire versions 1, 2, and 5. The reader also
+accepts materialized dense records in version 4.
+
+```sh
+tensorizer import-legacy legacy.tensors model.tza --compression zlib
+tensorizer import-legacy legacy.tensors model.tze layer.weight --key-file model.key
+```
+
+```python
+from tensorizer import LegacyArchiveReader, migrate_legacy_archive
+
+with LegacyArchiveReader("legacy.tensors") as source:
+    source.verify(["layer.weight"])
+    weight = source["layer.weight"]
+
+migrate_legacy_archive("legacy.tensors", "model.tza", names=["layer.weight"])
+```
+
+The key option encrypts the new archive. The legacy reader supports flat tensor
+names and module parameter or buffer paths. It normalizes root-module names
+such as `.weight` to standard state-dictionary names such as `weight`.
+Nested container paths, unmaterialized tensors, and legacy encryption require
+export through Tensorizer 2.x. Its legacy Redis key layout also uses a separate
+representation. [CoreWeave Tensorizer 2.x](https://github.com/coreweave/tensorizer/tree/27ecd6d44e7cad112070ce8ab2660a48213a63f0)
 
 ## Tests
 
 ```sh
-python -m pip install -e '.[test,encryption,s3]'
+python -m pip install -e '.[test,encryption,s3,redis]'
 python -m pytest -q
 ```
+
+Redis tests start a disposable server with a Unix socket and persistence
+disabled. Install `redis-server` to run them locally.
 
 Originally developed by [CoreWeave and contributors](https://github.com/coreweave/tensorizer).
 [MIT license](LICENSE)

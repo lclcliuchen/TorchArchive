@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Read S3 archives with the AWS SDK, conditional byte ranges, and optional
   explicit version selection. Validate returned metadata before consuming
   each range. Load adjacent plaintext tensors together in bounded requests.
+- Publish verified archives into Redis through atomic staging, then read
+  bounded ranges pinned to the published generation.
+- Verify and stream materialized plaintext Tensorizer 2.x checkpoints into the
+  current archive format, with optional selection and destination encryption.
 
 ## [2.12.1] - 2026-04-21
 

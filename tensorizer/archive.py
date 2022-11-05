@@ -17,6 +17,7 @@ import torch
 
 from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile
 from ._ranges import MAX_RANGE_BYTES, RangeFile
+from ._redis import open_redis_archive, put_verified_redis_archive
 from ._s3 import S3RangeFile
 from .format import (
     CODECS,
@@ -119,9 +120,11 @@ def _little_endian_chunks(tensor, lane_bytes):
                 else:
                     import numpy as np
 
-                    yield np.frombuffer(
-                        chunk, dtype=f"u{lane_bytes}"
-                    ).byteswap().tobytes()
+                    yield (
+                        np.frombuffer(chunk, dtype=f"u{lane_bytes}")
+                        .byteswap()
+                        .tobytes()
+                    )
 
 
 def _check_restore_storage(targets, entries):
@@ -298,22 +301,39 @@ class ArchiveReader(Mapping):
         http=False,
         s3=False,
         s3_client=None,
+        redis=False,
+        redis_client=None,
         timeout=DEFAULT_HTTP_TIMEOUT,
         encryption_key=None,
     ):
-        if http and s3:
-            raise ValueError("Choose either HTTP or S3 archive transport")
+        if sum((bool(http), bool(s3), bool(redis))) > 1:
+            raise ValueError("Choose one remote archive transport: HTTP, S3, or Redis")
         if s3_client is not None and not s3:
             raise ValueError("An S3 client requires S3 archive transport")
+        if redis_client is not None and not redis:
+            raise ValueError("A Redis client requires Redis archive transport")
         self._max_tensor_bytes = _positive_integer(
             max_tensor_bytes, "Tensor byte limit"
         )
         if s3:
-            self._file = S3RangeFile(path, timeout=timeout, client=s3_client)
+            file = S3RangeFile(path, timeout=timeout, client=s3_client)
         elif http:
-            self._file = HTTPRangeFile(path, timeout=timeout)
+            file = HTTPRangeFile(path, timeout=timeout)
+        elif redis:
+            file = open_redis_archive(path, timeout=timeout, client=redis_client)
         else:
-            self._file = Path(path).open("rb")
+            file = Path(path).open("rb")
+        self._initialize(file, encryption_key)
+
+    @classmethod
+    def _from_stream(cls, file, encryption_key):
+        reader = cls.__new__(cls)
+        reader._max_tensor_bytes = DEFAULT_MAX_TENSOR_BYTES
+        reader._initialize(file, encryption_key)
+        return reader
+
+    def _initialize(self, file, encryption_key):
+        self._file = file
         self._lock = threading.RLock()
         try:
             if encryption_key is not None:
@@ -585,6 +605,8 @@ def load_state_dict(
     http=False,
     s3=False,
     s3_client=None,
+    redis=False,
+    redis_client=None,
     timeout=DEFAULT_HTTP_TIMEOUT,
     encryption_key=None,
 ):
@@ -595,6 +617,8 @@ def load_state_dict(
         http=http,
         s3=s3,
         s3_client=s3_client,
+        redis=redis,
+        redis_client=redis_client,
         timeout=timeout,
         encryption_key=encryption_key,
     ) as reader:
@@ -610,6 +634,8 @@ def repack_archive(
     http=False,
     s3=False,
     s3_client=None,
+    redis=False,
+    redis_client=None,
     timeout=DEFAULT_HTTP_TIMEOUT,
     source_encryption_key=None,
     destination_encryption_key=None,
@@ -622,7 +648,7 @@ def repack_archive(
     elif destination_encryption_key is None:
         destination_encryption_key = source_encryption_key
     destination = Path(destination)
-    if not (http or s3):
+    if not (http or s3 or redis):
         _separate_paths(Path(source), destination)
     if isinstance(names, str):
         names = (names,)
@@ -632,6 +658,8 @@ def repack_archive(
             http=http,
             s3=s3,
             s3_client=s3_client,
+            redis=redis,
+            redis_client=redis_client,
             timeout=timeout,
             encryption_key=source_encryption_key,
         ) as reader,
@@ -653,3 +681,31 @@ def repack_archive(
                 reader.iter_bytes(name, verify=False),
                 expected_sha256=info.sha256,
             )
+
+
+def publish_redis_archive(
+    source,
+    destination,
+    *,
+    overwrite=False,
+    redis_client=None,
+    timeout=DEFAULT_HTTP_TIMEOUT,
+    encryption_key=None,
+):
+    """Stage, verify, and atomically publish a local archive in Redis."""
+    if type(overwrite) is not bool:
+        raise ValueError("Archive overwrite must be a boolean")
+
+    def verify(stream):
+        with ArchiveReader._from_stream(stream, encryption_key) as archive:
+            archive.verify()
+
+    with Path(source).open("rb") as file:
+        put_verified_redis_archive(
+            file,
+            destination,
+            verify,
+            overwrite=overwrite,
+            timeout=timeout,
+            client=redis_client,
+        )
