@@ -37,7 +37,9 @@ def _key_file(path, *, output=None):
 
 def _keygen(args):
     key = secrets.token_bytes(KEY_BYTES)
-    descriptor = os.open(args.destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    descriptor = os.open(
+        args.destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+    )
     try:
         with os.fdopen(descriptor, "wb") as output:
             if output.write(key) != KEY_BYTES:
@@ -65,7 +67,10 @@ def _pack(args):
     key = _key_file(args.key_file, output=args.destination)
     state = torch.load(args.source, map_location="cpu", weights_only=True)
     save_state_dict(
-        state, args.destination, compression=args.compression, encryption_key=key
+        state,
+        args.destination,
+        compression=args.compression,
+        encryption_key=key,
     )
 
 
@@ -76,7 +81,9 @@ def _list(args):
             return
         for name in reader:
             info = reader.info(name)
-            print(f"{name!r}\t{info.dtype}\t{info.shape}\t{info.nbytes}\t{info.codec}")
+            print(
+                f"{name!r}\t{info.dtype}\t{info.shape}\t{info.nbytes}\t{info.codec}"
+            )
 
 
 def _verify(args):
@@ -119,7 +126,9 @@ def _archive_input(parser, name="archive"):
     _key_option(parser)
     transport = parser.add_mutually_exclusive_group()
     transport.add_argument(
-        "--http", action="store_true", help="read the archive from an HTTP(S) URL"
+        "--http",
+        action="store_true",
+        help="read the archive from an HTTP(S) URL",
     )
     transport.add_argument(
         "--s3", action="store_true", help="read the archive from an S3 URI"
@@ -160,12 +169,18 @@ def _import_legacy(args):
         names=args.names or None,
         compression=args.compression,
         encryption_key=_key_file(args.key_file, output=args.destination),
+        source_encryption_key=_key_file(
+            args.source_key_file, output=args.destination
+        ),
+        plaintext_output=args.plaintext_output,
     )
 
 
 def _key_option(parser):
     parser.add_argument(
-        "--key-file", type=Path, help="file containing a raw 32-byte archive key"
+        "--key-file",
+        type=Path,
+        help="file containing a raw 32-byte archive key",
     )
 
 
@@ -176,11 +191,15 @@ def main(argv=None):
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
-    keygen = commands.add_parser("keygen", help="create a random 32-byte key file")
+    keygen = commands.add_parser(
+        "keygen", help="create a random 32-byte key file"
+    )
     keygen.add_argument("destination", type=Path)
     keygen.set_defaults(run=_keygen)
 
-    pack = commands.add_parser("pack", help="convert a PyTorch tensor state dictionary")
+    pack = commands.add_parser(
+        "pack", help="convert a PyTorch tensor state dictionary"
+    )
     pack.add_argument("source", type=Path)
     pack.add_argument("destination", type=Path)
     pack.add_argument("--compression", choices=CODECS, default="raw")
@@ -188,13 +207,26 @@ def main(argv=None):
     pack.set_defaults(run=_pack)
 
     legacy = commands.add_parser(
-        "import-legacy", help="migrate an upstream plaintext checkpoint"
+        "import-legacy", help="migrate an upstream Tensorizer 2.x checkpoint"
     )
     legacy.add_argument("source", type=Path)
     legacy.add_argument("destination", type=Path)
     legacy.add_argument("names", nargs="*")
     legacy.add_argument("--compression", choices=CODECS, default="raw")
-    _key_option(legacy)
+    legacy.add_argument(
+        "--source-key-file",
+        type=Path,
+        help="raw 32-byte key for a legacy v3 source",
+    )
+    legacy_output = legacy.add_mutually_exclusive_group()
+    legacy_output.add_argument(
+        "--key-file", type=Path, help="raw 32-byte key for the destination"
+    )
+    legacy_output.add_argument(
+        "--plaintext-output",
+        action="store_true",
+        help="write an unencrypted archive",
+    )
     legacy.set_defaults(run=_import_legacy)
 
     publish = commands.add_parser(
@@ -225,14 +257,17 @@ def main(argv=None):
     verify.add_argument("names", nargs="*")
     verify.set_defaults(run=_verify)
 
-    unpack = commands.add_parser("unpack", help="export a PyTorch state dictionary")
+    unpack = commands.add_parser(
+        "unpack", help="export a PyTorch state dictionary"
+    )
     _archive_input(unpack)
     unpack.add_argument("destination", type=Path)
     unpack.add_argument("names", nargs="*")
     unpack.set_defaults(run=_unpack)
 
     repack = commands.add_parser(
-        "repack", help="copy and verify a selection without materializing tensors"
+        "repack",
+        help="copy and verify a selection without materializing tensors",
     )
     _archive_input(repack, "source")
     repack.add_argument("destination", type=Path)
@@ -243,7 +278,9 @@ def main(argv=None):
         "--output-key-file", type=Path, help="key file for the repacked archive"
     )
     encryption_output.add_argument(
-        "--plaintext-output", action="store_true", help="write an unencrypted archive"
+        "--plaintext-output",
+        action="store_true",
+        help="write an unencrypted archive",
     )
     repack.set_defaults(run=_repack)
 

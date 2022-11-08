@@ -157,6 +157,28 @@ def test_large_index_is_read_in_bounded_ranges(tmp_path, endpoint):
     assert endpoint.requests[4][0] == endpoint.requests[3][1] + 1
 
 
+def test_http_hydrates_a_meta_module_with_one_small_payload_range(
+    tmp_path, endpoint
+):
+    path = tmp_path / "model.tza"
+    source = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.Linear(3, 2))
+    save_state_dict(source.state_dict(), path)
+    endpoint.archive = path.read_bytes()
+    with torch.device("meta"):
+        destination = torch.nn.Sequential(
+            torch.nn.Linear(4, 3), torch.nn.Linear(3, 2)
+        )
+
+    with ArchiveReader(endpoint.url, http=True) as remote:
+        before = len(endpoint.requests)
+        remote.hydrate_module(destination)
+    assert len(endpoint.requests) == before + 1
+    inputs = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    torch.testing.assert_close(
+        destination(inputs), source(inputs), rtol=0, atol=0
+    )
+
+
 def test_encrypted_http_keeps_middle_blocks_out_of_a_selective_read(
     tmp_path, endpoint
 ):

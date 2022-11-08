@@ -30,7 +30,9 @@ def check_timeout(timeout, source):
 def content_range(value, start, end, source):
     bounds = _CONTENT_RANGE.fullmatch(value) if isinstance(value, str) else None
     if bounds is None:
-        raise ArchiveError(f"{source} range response requires a complete Content-Range")
+        raise ArchiveError(
+            f"{source} range response requires a complete Content-Range"
+        )
     first, last, total = map(int, bounds.groups())
     if (first, last) != (start, end) or not end < total <= MAX_OFFSET:
         raise ArchiveError(
@@ -103,7 +105,10 @@ class RangeFile:
     def read_window(self, start, stop):
         """Hold one checked request for adjacent reads inside a batch."""
         self._check_open()
-        if not 0 <= start < stop <= self._size or stop - start > MAX_RANGE_BYTES:
+        if (
+            not 0 <= start < stop <= self._size
+            or stop - start > MAX_RANGE_BYTES
+        ):
             raise ValueError("Remote read window is outside the bounded range")
         previous = self._window
         self._window = (start, self._read_range(start, stop - 1))

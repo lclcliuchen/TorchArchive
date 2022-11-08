@@ -24,7 +24,9 @@ def test_command_line_pack_inspect_verify_and_unpack(tmp_path, capsys):
     assert "Verified 1 tensor" in capsys.readouterr().out
     main(["unpack", str(archive), str(destination), "model.weight"])
     loaded = torch.load(destination, map_location="cpu", weights_only=True)
-    torch.testing.assert_close(loaded["model.weight"], torch.arange(6).reshape(2, 3))
+    torch.testing.assert_close(
+        loaded["model.weight"], torch.arange(6).reshape(2, 3)
+    )
 
 
 def test_cli_does_not_replace_input_or_leave_partial_output(tmp_path, capsys):
@@ -51,7 +53,16 @@ def test_cli_repack_selects_and_transcodes(tmp_path):
     weights = torch.zeros(128)
     save_state_dict({"weights": weights, "unused": torch.ones(1)}, source)
 
-    main(["repack", str(source), str(destination), "weights", "--compression", "zlib"])
+    main(
+        [
+            "repack",
+            str(source),
+            str(destination),
+            "weights",
+            "--compression",
+            "zlib",
+        ]
+    )
 
     with ArchiveReader(destination) as result:
         assert list(result) == ["weights"]

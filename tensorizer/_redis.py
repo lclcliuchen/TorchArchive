@@ -9,7 +9,12 @@ import struct
 from contextlib import suppress
 from urllib.parse import unquote, urlsplit
 
-from ._ranges import DEFAULT_RANGE_TIMEOUT, MAX_RANGE_BYTES, RangeFile, check_timeout
+from ._ranges import (
+    DEFAULT_RANGE_TIMEOUT,
+    MAX_RANGE_BYTES,
+    RangeFile,
+    check_timeout,
+)
 from .format import MAX_OFFSET, ArchiveError, IntegrityError
 
 _BLOCK_BYTES = 256 << 10
@@ -79,7 +84,9 @@ def _location(uri):
         ):
             raise ValueError
     except ValueError:
-        raise ValueError("Expected redis[s]://host:port/database/archive") from None
+        raise ValueError(
+            "Expected redis[s]://host:port/database/archive"
+        ) from None
 
     # Keep temporary and public keys in the same Redis hash slot.
     slot = hashlib.sha256(name.encode("utf-8")).hexdigest()
@@ -160,7 +167,10 @@ class _RedisRangeFile(RangeFile):
         self._manifest = store.call("hget", key, _FIELD)
         if self._manifest is None:
             raise ArchiveError("Redis archive does not exist")
-        if type(self._manifest) is not bytes or len(self._manifest) != _HEADER.size:
+        if (
+            type(self._manifest) is not bytes
+            or len(self._manifest) != _HEADER.size
+        ):
             raise ArchiveError("Invalid Redis archive manifest")
         magic, size, _ = _HEADER.unpack(self._manifest)
         if magic != _MAGIC or not 0 < size <= MAX_OFFSET:
@@ -200,11 +210,15 @@ def open_redis_archive(uri, *, timeout=DEFAULT_RANGE_TIMEOUT, client=None):
         raise
 
 
-def put_verified_redis_archive(source, uri, verify, *, overwrite, timeout, client):
+def put_verified_redis_archive(
+    source, uri, verify, *, overwrite, timeout, client
+):
     info = os.fstat(source.fileno())
     size = info.st_size
     if not stat.S_ISREG(info.st_mode) or not 0 < size <= MAX_OFFSET:
-        raise ArchiveError("Redis archive publication requires a nonempty regular file")
+        raise ArchiveError(
+            "Redis archive publication requires a nonempty regular file"
+        )
     store = _Store(uri, timeout, client)
     revision = secrets.token_bytes(16)
     manifest = _HEADER.pack(_MAGIC, size, revision)
@@ -218,7 +232,9 @@ def put_verified_redis_archive(source, uri, verify, *, overwrite, timeout, clien
                 length = min(_BLOCK_BYTES, size - index * _BLOCK_BYTES)
                 block = source.read(length)
                 if len(block) != length:
-                    raise IntegrityError("Source archive was truncated while staging")
+                    raise IntegrityError(
+                        "Source archive was truncated while staging"
+                    )
                 fields[f"b:{index}"] = block
             store.stage_fields(staging, fields)
         if source.read(1):
@@ -232,7 +248,13 @@ def put_verified_redis_archive(source, uri, verify, *, overwrite, timeout, clien
 
         try:
             result = store.client.eval(
-                _PUBLISH, 2, staging, store.key, manifest, blocks + 1, int(overwrite)
+                _PUBLISH,
+                2,
+                staging,
+                store.key,
+                manifest,
+                blocks + 1,
+                int(overwrite),
             )
         except store.error:
             result = None
@@ -253,7 +275,9 @@ def put_verified_redis_archive(source, uri, verify, *, overwrite, timeout, clien
             raise IntegrityError(
                 "Verified Redis staging archive is no longer available"
             )
-        raise ArchiveError("Redis archive publication outcome could not be confirmed")
+        raise ArchiveError(
+            "Redis archive publication outcome could not be confirmed"
+        )
     finally:
         with suppress(store.error):
             store.client.unlink(staging)

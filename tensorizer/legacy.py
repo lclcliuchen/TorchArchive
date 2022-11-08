@@ -1,4 +1,4 @@
-"""Read and migrate flat, plaintext CoreWeave Tensorizer 2.x checkpoints."""
+"""Read and migrate flat CoreWeave Tensorizer 2.x checkpoints."""
 
 import hashlib
 import os
@@ -14,6 +14,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from ._legacy_encryption import (
+    ChunkAuthentication,
+    LegacySecretBox,
+    read_authentication_table,
+)
 from .archive import (
     CHUNK_BYTES,
     DEFAULT_MAX_TENSOR_BYTES,
@@ -80,6 +85,7 @@ class _Record:
     header_for_hash: bytes
     crc32: int | None
     big_endian: bool
+    encryption: ChunkAuthentication | None
 
 
 class _Cursor:
@@ -148,7 +154,17 @@ def _dtype(encoded, version):
     return dtype, order == ">"
 
 
-def _parse_header(raw_header, encoded_name, kind, encoded_dtype, shape, width, nbytes):
+def _parse_header(
+    raw_header,
+    encoded_name,
+    kind,
+    encoded_dtype,
+    shape,
+    width,
+    nbytes,
+    *,
+    encrypted,
+):
     header = _Cursor(raw_header, "tensor header")
     declared_size = header.uint(8)
     header.take(2)  # Module ordinal only appears in the tensor header.
@@ -162,44 +178,74 @@ def _parse_header(raw_header, encoded_name, kind, encoded_dtype, shape, width, n
         actual_dtype,
         actual_shape,
     ) != (encoded_name, kind, encoded_dtype, shape):
-        raise ArchiveError("Legacy tensor header disagrees with its index entry")
+        raise ArchiveError(
+            "Legacy tensor header disagrees with its index entry"
+        )
 
     hashes_size = header.uint(2)
     hashes_start = header.position
     hashes = _Cursor(header.take(hashes_size), "tensor hash section")
+    crypt_start = header.position
+    encryption = (
+        read_authentication_table(header.take(header.uint(8)), nbytes)
+        if encrypted
+        else None
+    )
+    length_start = header.position
     stored_length = int.from_bytes(header.take(8), "little", signed=True)
     if header.position != len(raw_header) or stored_length != nbytes:
-        raise ArchiveError("Legacy tensor header has unsupported fields or length")
+        raise ArchiveError(
+            "Legacy tensor header has unsupported fields or length"
+        )
     masked = bytearray(raw_header)
     digests = {}
     for _ in range(hashes.uint(1)):
         tag, length = hashes.uint(1), hashes.uint(1)
         if {0: 4, 1: 32}.get(tag) != length or tag in digests:
-            raise ArchiveError("Legacy tensor has an unsupported or repeated hash")
+            raise ArchiveError(
+                "Legacy tensor has an unsupported or repeated hash"
+            )
         start = hashes_start + hashes.position
         digests[tag] = hashes.take(length)
         masked[start : start + length] = bytes(length)
     if hashes.position != hashes_size or 1 not in digests:
-        raise ArchiveError("Legacy tensor requires a complete SHA-256 hash record")
+        raise ArchiveError(
+            "Legacy tensor requires a complete SHA-256 hash record"
+        )
     crc32 = int.from_bytes(digests[0], "little") if 0 in digests else None
-    return bytes(masked), digests[1].hex(), crc32
+    # Legacy hashes skip the complete encryption table, including its length.
+    header_for_hash = bytes(masked[:crypt_start] + masked[length_start:])
+    return header_for_hash, digests[1].hex(), crc32, encryption
 
 
-def _read_directory(file):
+def _read_directory(file, *, decryption_requested):
     size = file.seek(0, os.SEEK_END)
     file.seek(0)
-    magic, version, flags_bytes, _, reserved, count, index_bytes = _FILE_PREFIX.unpack(
-        _read_exact(file, _FILE_PREFIX.size, "file header")
+    magic, version, flags_bytes, _, reserved, count, index_bytes = (
+        _FILE_PREFIX.unpack(_read_exact(file, _FILE_PREFIX.size, "file header"))
     )
     if magic != _MAGIC:
         raise ArchiveError("Expected a CoreWeave Tensorizer 2.x checkpoint")
     flags = int.from_bytes(flags_bytes, "little")
-    if version == 3 or flags & _ENCRYPTED:
-        raise ArchiveError("Encrypted legacy Tensorizer checkpoints are unsupported")
-    if version not in (1, 2, 4, 5):
-        raise ArchiveError(f"Unsupported legacy Tensorizer format version {version}")
+    if flags & _ENCRYPTED:
+        raise ArchiveError(
+            "Encrypted legacy Tensorizer data must use wire version 3"
+        )
+    if version not in (1, 2, 3, 4, 5):
+        raise ArchiveError(
+            f"Unsupported legacy Tensorizer format version {version}"
+        )
     if flags != (_VERSIONED_INDEX if version == 5 else 0) or any(reserved):
         raise ArchiveError("Unsupported legacy Tensorizer header flags")
+    encrypted = version == 3
+    if encrypted and not decryption_requested:
+        raise ArchiveError(
+            "Encrypted legacy Tensorizer checkpoints require a source key"
+        )
+    if decryption_requested and not encrypted:
+        raise ArchiveError(
+            "Expected an encrypted legacy Tensorizer v3 checkpoint"
+        )
     if (
         not 0 <= index_bytes <= _MAX_INDEX_BYTES
         or not _FILE_PREFIX.size + index_bytes + 8 <= size <= MAX_OFFSET
@@ -228,7 +274,9 @@ def _read_directory(file):
         start, offset, nbytes = (index.uint(8) for _ in range(3))
         expected = tensor_nbytes(dtype, shape)
         if not nbytes and expected:
-            raise ArchiveError(f"Metadata-only legacy tensor {name!r} is unsupported")
+            raise ArchiveError(
+                f"Metadata-only legacy tensor {name!r} is unsupported"
+            )
         if nbytes != expected:
             raise ArchiveError(
                 f"Legacy tensor {name!r} length disagrees with its shape"
@@ -239,9 +287,11 @@ def _read_directory(file):
             or not 0 < header_bytes <= _MAX_HEADER_BYTES
             or offset + nbytes > size - 8
         ):
-            raise ArchiveError(f"Legacy tensor {name!r} has an invalid byte range")
+            raise ArchiveError(
+                f"Legacy tensor {name!r} has an invalid byte range"
+            )
         file.seek(start)
-        masked, digest, crc32 = _parse_header(
+        masked, digest, crc32, authentication = _parse_header(
             _read_exact(file, header_bytes, "tensor header"),
             encoded_name,
             kind,
@@ -249,9 +299,10 @@ def _read_directory(file):
             shape,
             width,
             nbytes,
+            encrypted=encrypted,
         )
         info = LegacyTensorInfo(name, dtype, shape, offset, nbytes, digest)
-        records[name] = _Record(info, masked, crc32, big_endian)
+        records[name] = _Record(info, masked, crc32, big_endian, authentication)
         next_header = offset + nbytes
 
     if index.data[index.position :].strip(b"\0"):
@@ -259,22 +310,55 @@ def _read_directory(file):
             "Legacy index contains nonzero data after its declared records"
         )
     file.seek(next_header)
-    if next_header + 8 != size or _read_exact(file, 8, "terminator") != bytes(8):
-        raise ArchiveError("Legacy tensor data does not end at the file terminator")
+    if next_header + 8 != size or _read_exact(file, 8, "terminator") != bytes(
+        8
+    ):
+        raise ArchiveError(
+            "Legacy tensor data does not end at the file terminator"
+        )
     return version, records
 
 
 class LegacyArchiveReader(Mapping):
     """Read verified flat tensor state from a local CoreWeave Tensorizer archive."""
 
-    def __init__(self, path, *, max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES):
+    def __init__(
+        self,
+        path,
+        *,
+        max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
+        encryption_key=None,
+    ):
         self._max_tensor_bytes = _positive_integer(
             max_tensor_bytes, "Tensor byte limit"
         )
         self._lock = threading.Lock()
         self._file = Path(path).open("rb")
         try:
-            self.format_version, self._records = _read_directory(self._file)
+            self.format_version, self._records = _read_directory(
+                self._file, decryption_requested=encryption_key is not None
+            )
+            self._decryptor = None
+            if encryption_key is not None:
+                self._decryptor = LegacySecretBox(encryption_key)
+                record = next(
+                    (
+                        item
+                        for item in self._records.values()
+                        if item.encryption
+                    ),
+                    None,
+                )
+                if record is None:
+                    raise IntegrityError(
+                        "Legacy encrypted checkpoint has no authenticatable tensor payload"
+                    )
+                self._read_block(
+                    record,
+                    0,
+                    0,
+                    min(record.encryption.block_bytes, record.info.nbytes),
+                )
         except BaseException:
             self._file.close()
             raise
@@ -300,6 +384,17 @@ class LegacyArchiveReader(Mapping):
         """Legacy files have no PyTorch state-dictionary metadata."""
         return None
 
+    def _read_block(self, record, index, start, width):
+        with self._lock:
+            self._file.seek(record.info.offset + start)
+            data = _read_exact(self._file, width, "tensor payload")
+            decryptor = self._decryptor
+        if record.encryption is not None:
+            data = decryptor.decrypt(
+                record.encryption, index, data, record.info.name
+            )
+        return data
+
     def iter_bytes(self, name, *, chunk_bytes=CHUNK_BYTES):
         """Yield canonical little-endian bytes and verify on iterator exhaustion."""
         size = min(CHUNK_BYTES, _positive_integer(chunk_bytes, "Chunk size"))
@@ -309,25 +404,33 @@ class LegacyArchiveReader(Mapping):
             if self._file.closed:
                 raise ValueError("Legacy archive reader is closed")
         digest = hashlib.sha256(record.header_for_hash)
-        crc32 = zlib.crc32(record.header_for_hash) if record.crc32 is not None else None
+        crc32 = (
+            zlib.crc32(record.header_for_hash)
+            if record.crc32 is not None
+            else None
+        )
         lane = DTYPES[info.dtype][1]
         swap = record.big_endian and lane > 1
         stride = max(lane, size - size % lane) if swap else size
-        for start in range(0, info.nbytes, stride):
-            with self._lock:
-                self._file.seek(info.offset + start)
-                data = _read_exact(
-                    self._file, min(stride, info.nbytes - start), "tensor payload"
-                )
+        if record.encryption is not None:
+            stride = record.encryption.block_bytes
+        for index, start in enumerate(range(0, info.nbytes, stride)):
+            data = self._read_block(
+                record, index, start, min(stride, info.nbytes - start)
+            )
             digest.update(data)
             if crc32 is not None:
                 crc32 = zlib.crc32(data, crc32)
             if swap:
-                data = np.frombuffer(data, dtype=f"u{lane}").byteswap().tobytes()
+                data = (
+                    np.frombuffer(data, dtype=f"u{lane}").byteswap().tobytes()
+                )
             for position in range(0, len(data), size):
                 yield data[position : position + size]
         if digest.hexdigest() != info.legacy_sha256 or crc32 != record.crc32:
-            raise IntegrityError(f"Legacy tensor {name!r} failed hash verification")
+            raise IntegrityError(
+                f"Legacy tensor {name!r} failed hash verification"
+            )
 
     def read(self, name):
         """Materialize a verified tensor on CPU."""
@@ -344,7 +447,9 @@ class LegacyArchiveReader(Mapping):
         try:
             tensor = torch.empty(info.shape, dtype=dtype, device="cpu")
         except (RuntimeError, OverflowError) as error:
-            raise ArchiveError(f"Cannot allocate legacy tensor {name!r}") from error
+            raise ArchiveError(
+                f"Cannot allocate legacy tensor {name!r}"
+            ) from error
         raw = tensor.reshape(-1).view(torch.uint8).numpy()
         with memoryview(raw) as target:
             offset = 0
@@ -374,6 +479,7 @@ class LegacyArchiveReader(Mapping):
     def close(self):
         with self._lock:
             self._file.close()
+            self._decryptor = None
 
     def __enter__(self):
         return self
@@ -383,15 +489,31 @@ class LegacyArchiveReader(Mapping):
 
 
 def migrate_legacy_archive(
-    source, destination, *, names=None, compression="raw", encryption_key=None
+    source,
+    destination,
+    *,
+    names=None,
+    compression="raw",
+    encryption_key=None,
+    source_encryption_key=None,
+    plaintext_output=False,
 ):
-    """Verify and transcode selected plaintext tensors to the current format."""
+    """Verify selected legacy tensors and preserve encryption unless overridden."""
+    if plaintext_output:
+        if encryption_key is not None:
+            raise ValueError(
+                "Plaintext output cannot also have an encryption key"
+            )
+    elif encryption_key is None:
+        encryption_key = source_encryption_key
     source, destination = Path(source), Path(destination)
     _separate_paths(source, destination)
     if isinstance(names, str):
         names = (names,)
     with (
-        LegacyArchiveReader(source) as reader,
+        LegacyArchiveReader(
+            source, encryption_key=source_encryption_key
+        ) as reader,
         ArchiveWriter(
             destination, compression=compression, encryption_key=encryption_key
         ) as writer,
@@ -400,5 +522,9 @@ def migrate_legacy_archive(
             info = reader.info(name)
             writer._check_entry(name)
             writer._append(
-                name, info.dtype, info.shape, info.nbytes, reader.iter_bytes(name)
+                name,
+                info.dtype,
+                info.shape,
+                info.nbytes,
+                reader.iter_bytes(name),
             )

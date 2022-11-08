@@ -20,7 +20,12 @@ from tensorizer import (
     repack_archive,
     save_state_dict,
 )
-from tensorizer._redis import _BLOCK_BYTES, _PUBLISH, _location, open_redis_archive
+from tensorizer._redis import (
+    _BLOCK_BYTES,
+    _PUBLISH,
+    _location,
+    open_redis_archive,
+)
 from tensorizer.cli import main
 
 redis = pytest.importorskip("redis")
@@ -154,7 +159,9 @@ def test_refresh_never_mixes_archive_generations(client, tmp_path):
     assert not client.keys("tensorizer:*:staging:*")
 
 
-def test_invalid_staged_payload_leaves_the_prior_publication_intact(client, tmp_path):
+def test_invalid_staged_payload_leaves_the_prior_publication_intact(
+    client, tmp_path
+):
     source = tmp_path / "good.tza"
     replacement = tmp_path / "bad.tza"
     save_state_dict({"x": torch.arange(9)}, source)
@@ -164,7 +171,9 @@ def test_invalid_staged_payload_leaves_the_prior_publication_intact(client, tmp_
         corrupt[reader.info("x").offset] ^= 1
     replacement.write_bytes(corrupt)
     with pytest.raises(IntegrityError, match="SHA-256"):
-        publish_redis_archive(replacement, URI, overwrite=True, redis_client=client)
+        publish_redis_archive(
+            replacement, URI, overwrite=True, redis_client=client
+        )
     with ArchiveReader(URI, redis=True, redis_client=client) as reader:
         torch.testing.assert_close(reader["x"], torch.arange(9))
     assert not client.keys("tensorizer:*:staging:*")
@@ -187,7 +196,9 @@ def test_missing_block_reports_corruption_without_advancing_the_reader(
         stream.close()
 
 
-def test_publication_recovers_after_lost_commit_reply(client, tmp_path, monkeypatch):
+def test_publication_recovers_after_lost_commit_reply(
+    client, tmp_path, monkeypatch
+):
     source = tmp_path / "good.tza"
     save_state_dict({"x": torch.arange(3)}, source)
     evaluate = client.eval
@@ -204,11 +215,14 @@ def test_publication_recovers_after_lost_commit_reply(client, tmp_path, monkeypa
     publish_redis_archive(source, URI, redis_client=client)
     assert lost_replies == [1]
     torch.testing.assert_close(
-        load_state_dict(URI, redis=True, redis_client=client)["x"], torch.arange(3)
+        load_state_dict(URI, redis=True, redis_client=client)["x"],
+        torch.arange(3),
     )
 
 
-def test_concurrent_publishers_cannot_overwrite_each_other_by_default(client, tmp_path):
+def test_concurrent_publishers_cannot_overwrite_each_other_by_default(
+    client, tmp_path
+):
     paths = []
     for index in range(2):
         source = tmp_path / f"{index}.tza"
@@ -231,11 +245,15 @@ def test_concurrent_publishers_cannot_overwrite_each_other_by_default(client, tm
     assert not client.keys("tensorizer:*:staging:*")
 
 
-def test_redis_cli_can_cache_verify_and_extract(client, tmp_path, monkeypatch, capsys):
+def test_redis_cli_can_cache_verify_and_extract(
+    client, tmp_path, monkeypatch, capsys
+):
     source = tmp_path / "good.tza"
     result = tmp_path / "result.pt"
     save_state_dict({"x": torch.arange(3)}, source)
-    monkeypatch.setattr("tensorizer._redis._redis_client", lambda **options: client)
+    monkeypatch.setattr(
+        "tensorizer._redis._redis_client", lambda **options: client
+    )
     monkeypatch.setattr(client, "close", lambda: None)
     main(["publish-redis", str(source), URI])
     assert "Published verified Redis archive" in capsys.readouterr().out
@@ -265,7 +283,9 @@ def test_invalid_redis_locations_fail_before_connecting(uri):
 
 
 def test_tls_uri_decodes_credentials_without_mixing_them_into_the_storage_key():
-    key, options = _location("rediss://user:sample%40token@localhost:6380/3/model")
+    key, options = _location(
+        "rediss://user:sample%40token@localhost:6380/3/model"
+    )
     assert key == _location("redis://localhost/0/model")[0]
     assert options == {
         "host": "localhost",

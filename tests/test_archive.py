@@ -22,7 +22,9 @@ from tensorizer.format import FOOTER, HEADER, INDEX_MAGIC
 
 
 @pytest.mark.parametrize("compression", ["raw", "zlib"])
-def test_module_state_dict_round_trip_keeps_module_metadata(tmp_path, compression):
+def test_module_state_dict_round_trip_keeps_module_metadata(
+    tmp_path, compression
+):
     module = torch.nn.Sequential(torch.nn.Linear(4, 2), torch.nn.BatchNorm1d(2))
     state = module.state_dict()
     path = tmp_path / "model.tza"
@@ -32,7 +34,9 @@ def test_module_state_dict_round_trip_keeps_module_metadata(tmp_path, compressio
 
     assert list(restored) == list(state)
     assert restored._metadata == state._metadata
-    destination = torch.nn.Sequential(torch.nn.Linear(4, 2), torch.nn.BatchNorm1d(2))
+    destination = torch.nn.Sequential(
+        torch.nn.Linear(4, 2), torch.nn.BatchNorm1d(2)
+    )
     destination.load_state_dict(restored)
     for name, original in state.items():
         torch.testing.assert_close(destination.state_dict()[name], original)
@@ -73,7 +77,9 @@ def test_direct_restore_keeps_parameters_tied_weights_and_one_tensor_in_memory(
         archive.restore_module(destination)
 
     assert destination.shared_weight is destination[1].weight
-    assert destination[1].weight.is_contiguous(memory_format=torch.channels_last)
+    assert destination[1].weight.is_contiguous(
+        memory_format=torch.channels_last
+    )
     assert destination.temporary.item() == 5
     for name, actual in destination.state_dict(keep_vars=True).items():
         assert actual is original[name]
@@ -135,7 +141,9 @@ def test_direct_restore_rejects_conflicting_shared_storage(tmp_path, offset):
     module.register_buffer("first", storage[:3])
     module.register_buffer("second", storage[offset : offset + 3])
     path = tmp_path / "aliases.tza"
-    save_state_dict({"first": torch.ones(3), "second": torch.full((3,), 2.0)}, path)
+    save_state_dict(
+        {"first": torch.ones(3), "second": torch.full((3,), 2.0)}, path
+    )
 
     with ArchiveReader(path) as archive:
         with pytest.raises(ArchiveError, match="conflicting shared storage"):
@@ -198,12 +206,16 @@ def test_streaming_raw_bytes_interleaves_with_a_random_read(tmp_path):
         assert "b" in archive and "missing" not in archive
         stream = archive.iter_bytes("a", chunk_bytes=1)
         assert next(stream) == b"\x01"
-        torch.testing.assert_close(archive["b"], torch.arange(6, dtype=torch.int32))
+        torch.testing.assert_close(
+            archive["b"], torch.arange(6, dtype=torch.int32)
+        )
         assert b"".join(stream) == b"\x04\x02\x01"
         assert list(archive.load_state_dict("a")) == ["a"]
 
 
-def test_streaming_compression_handles_long_payloads_with_limited_chunks(tmp_path):
+def test_streaming_compression_handles_long_payloads_with_limited_chunks(
+    tmp_path,
+):
     source = torch.zeros(3 << 20, dtype=torch.uint8)
     path = tmp_path / "compressed.tza"
     save_state_dict({"a": source}, path, compression="zlib")
@@ -257,7 +269,9 @@ def test_repack_selected_tensors_without_materializing(
         torch.testing.assert_close(result["empty"], empty)
 
 
-def test_repack_checks_selected_payloads_and_preserves_existing_output(tmp_path):
+def test_repack_checks_selected_payloads_and_preserves_existing_output(
+    tmp_path,
+):
     source = tmp_path / "source.tza"
     destination = tmp_path / "destination.tza"
     save_state_dict({"good": torch.arange(3), "bad": torch.tensor([0])}, source)
@@ -298,7 +312,9 @@ def test_repack_rejects_aliased_paths_and_aborts_invalid_selections(tmp_path):
 
 def _rewrite_index(path, mutate):
     content = path.read_bytes()
-    magic, offset, size, _ = FOOTER.unpack_from(content, len(content) - FOOTER.size)
+    magic, offset, size, _ = FOOTER.unpack_from(
+        content, len(content) - FOOTER.size
+    )
     data = json.loads(content[offset : offset + size])
     mutate(data)
     index = json.dumps(data).encode()
@@ -321,12 +337,18 @@ def _rewrite_index(path, mutate):
             lambda index: index["entries"][0].update(stored_nbytes=100),
             "codec or stored length",
         ),
-        (lambda index: index["entries"][0].update(offset=0), "expected byte range"),
+        (
+            lambda index: index["entries"][0].update(offset=0),
+            "expected byte range",
+        ),
         (
             lambda index: index["entries"][0].update(dtype="object"),
             "Unsupported tensor dtype",
         ),
-        (lambda index: index["entries"][0].update(nbytes=9), "disagrees with shape"),
+        (
+            lambda index: index["entries"][0].update(nbytes=9),
+            "disagrees with shape",
+        ),
     ],
 )
 def test_index_structure_is_checked_before_reading_any_payload(
@@ -366,7 +388,9 @@ def test_truncated_compressed_stream_and_excess_output_are_rejected(tmp_path):
     # Build valid framing around an intentionally inconsistent compressed payload.
     save_state_dict({"entry": torch.tensor([1], dtype=torch.int8)}, path)
     original = path.read_bytes()
-    _, offset, length, _ = FOOTER.unpack_from(original, len(original) - FOOTER.size)
+    _, offset, length, _ = FOOTER.unpack_from(
+        original, len(original) - FOOTER.size
+    )
     index = json.loads(original[offset : offset + length])
     for payload, message in (
         (zlib.compress(b"\x01")[:-1], "Truncated compressed data"),
@@ -392,7 +416,8 @@ def test_atomic_writer_preserves_previous_file_after_invalid_input(tmp_path):
 
     with pytest.raises(ArchiveError, match="materialized dense"):
         save_state_dict(
-            {"valid": torch.zeros(2), "invalid": torch.ones(1, device="meta")}, path
+            {"valid": torch.zeros(2), "invalid": torch.ones(1, device="meta")},
+            path,
         )
     with ArchiveWriter(path) as writer:
         writer.add("discarded", torch.ones(1))
@@ -402,7 +427,9 @@ def test_atomic_writer_preserves_previous_file_after_invalid_input(tmp_path):
     assert list(load_state_dict(path)) == ["existing"]
 
 
-def test_open_reader_keeps_a_consistent_file_snapshot_when_writer_replaces_it(tmp_path):
+def test_open_reader_keeps_a_consistent_file_snapshot_when_writer_replaces_it(
+    tmp_path,
+):
     path = tmp_path / "snapshot.tza"
     save_state_dict({"value": torch.tensor(1)}, path)
     with ArchiveReader(path) as previous:

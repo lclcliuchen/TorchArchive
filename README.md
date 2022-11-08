@@ -71,6 +71,36 @@ payload bytes. Consume the iterator to completion to verify its digest.
 The reader limits individual tensor materialization to 8 GiB by default.
 Pass `max_tensor_bytes` to change that limit.
 
+### Load weights into a fresh meta model
+
+Create a model on PyTorch's [meta device](https://docs.pytorch.org/docs/stable/meta.html)
+to reserve its state without allocating real weights. Hydration fills one final
+allocation per distinct parameter or persistent buffer. It uses the same
+indexed reader for local files and remote archives.
+
+```python
+with torch.device("meta"):
+    deferred = torch.nn.Linear(4, 2)
+
+with ArchiveReader("model.tza") as archive:
+    archive.hydrate_module(deferred, device="cpu")
+```
+
+Use `device` for the default CPU or CUDA device, and `device_map` for overrides
+by exact state key. For example, `device_map={"head.weight": "cuda:1"}` places the
+head and any tied names on CUDA device 1. All explicit choices for a tied group
+must agree. CPU weights receive archive bytes in their final allocation. CUDA
+weights receive bounded transfers from CPU chunks.
+
+Hydration checks names, shapes, dtypes, module metadata, and payload integrity
+before publishing the replacements. Use contiguous registered meta tensors.
+Distinct views that share storage and aliases across parameters and buffers
+are rejected. Parameter ties and `requires_grad` are retained. Nonpersistent
+buffers remain registered and preserve their ties to any hydrated buffer.
+Initialize independent nonpersistent meta buffers separately if the model uses
+them. Hydration replaces parameter objects and skips module load hooks. Create
+optimizers after hydration and keep the module stable throughout the operation.
+
 ## Repack an archive
 
 `repack_archive` selects tensors or changes their compression without allocating
@@ -267,7 +297,7 @@ separately derived key for `tensorizer/tze1/aes256-gcm/footer`.
 
 ## Import a Tensorizer 2.x checkpoint
 
-Use `import-legacy` to stream materialized plaintext tensors from the earlier
+Use `import-legacy` to stream materialized tensors from the earlier
 CoreWeave format into the current archive. The importer validates the legacy
 directory, tensor headers, payload lengths, SHA-256, and recorded CRC32 before
 publishing the output. Compatibility has been checked against checkpoints
@@ -292,14 +322,42 @@ migrate_legacy_archive("legacy.tensors", "model.tza", names=["layer.weight"])
 The key option encrypts the new archive. The legacy reader supports flat tensor
 names and module parameter or buffer paths. It normalizes root-module names
 such as `.weight` to standard state-dictionary names such as `weight`.
-Nested container paths, unmaterialized tensors, and legacy encryption require
-export through Tensorizer 2.x. Its legacy Redis key layout also uses a separate
-representation. [CoreWeave Tensorizer 2.x](https://github.com/coreweave/tensorizer/tree/27ecd6d44e7cad112070ce8ab2660a48213a63f0)
+Nested containers and unmaterialized tensors require export through Tensorizer
+2.x. Its legacy Redis key layout uses a separate representation.
+[CoreWeave Tensorizer 2.x](https://github.com/coreweave/tensorizer/tree/27ecd6d44e7cad112070ce8ab2660a48213a63f0)
+
+### Import an encrypted v3 checkpoint
+
+Install the `legacy-encryption` extra and supply the original 32-byte binary key
+file for a Tensorizer 2.x wire-version-3 archive using the raw-key
+XSalsa20-Poly1305 block format. Each ciphertext block is at most 2 MiB. The
+reader checks the first protected block on open, then verifies every selected
+block and the complete legacy tensor digest during migration.
+
+```sh
+python -m pip install '.[encryption,legacy-encryption]'
+tensorizer import-legacy legacy.tensors model.tze --source-key-file legacy.key
+tensorizer import-legacy legacy.tensors rotated.tze --source-key-file legacy.key --key-file model.key
+```
+
+Use `LegacyArchiveReader(path, encryption_key=key)` for direct reading, or
+`migrate_legacy_archive(source, destination, source_encryption_key=key)` to
+convert. The destination uses the current encrypted format and retains the
+source key unless you supply a destination key. Use `--plaintext-output` or
+`plaintext_output=True` to export an unencrypted archive. That path needs only
+the `legacy-encryption` extra.
+
+Legacy authentication covers the payload blocks. The legacy directory and
+tensor descriptors use unkeyed hashes, so obtain the checkpoint and its
+reference digest from a trusted source. Passphrase-derived archives, other
+legacy encryption modes, and encrypted wire versions 4 and 5 require export
+through Tensorizer 2.x. The reader requires an authenticated, nonempty payload
+to validate an input key. [Legacy encryption specification](https://github.com/coreweave/tensorizer/blob/27ecd6d44e7cad112070ce8ab2660a48213a63f0/docs/encryption.md)
 
 ## Tests
 
 ```sh
-python -m pip install -e '.[test,encryption,s3,redis]'
+python -m pip install -e '.[test,encryption,legacy-encryption,s3,redis]'
 python -m pytest -q
 ```
 

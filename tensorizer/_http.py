@@ -13,7 +13,9 @@ _CONTENT_LENGTH = re.compile(r"[0-9]{1,19}")
 
 
 def _endpoint(url):
-    if not isinstance(url, str) or any(not 33 <= ord(char) <= 126 for char in url):
+    if not isinstance(url, str) or any(
+        not 33 <= ord(char) <= 126 for char in url
+    ):
         raise ValueError("Expected a percent-encoded HTTP(S) archive URL")
     parsed = urlsplit(url)
     if (
@@ -39,11 +41,17 @@ def _header(response, name):
 def _read_body(response, size):
     content_encoding = _header(response, "Content-Encoding")
     if content_encoding is not None and content_encoding.lower() != "identity":
-        raise ArchiveError("HTTP range responses must use identity content encoding")
+        raise ArchiveError(
+            "HTTP range responses must use identity content encoding"
+        )
     length = _header(response, "Content-Length")
     encoding = _header(response, "Transfer-Encoding")
-    if encoding is not None and (length is not None or encoding.lower() != "chunked"):
-        raise ArchiveError("HTTP range response has unsupported transfer framing")
+    if encoding is not None and (
+        length is not None or encoding.lower() != "chunked"
+    ):
+        raise ArchiveError(
+            "HTTP range response has unsupported transfer framing"
+        )
     if length is not None and (
         _CONTENT_LENGTH.fullmatch(length) is None or int(length) != size
     ):
@@ -69,7 +77,9 @@ class HTTPRangeFile(RangeFile):
             if parsed.scheme == "https"
             else http.client.HTTPConnection
         )
-        self._connection = connection(parsed.hostname, parsed.port, timeout=timeout)
+        self._connection = connection(
+            parsed.hostname, parsed.port, timeout=timeout
+        )
         self._etag = None
         size, self._etag, _ = self._fetch(0, 0)
         super().__init__(size)
@@ -85,7 +95,9 @@ class HTTPRangeFile(RangeFile):
             self._connection.request("GET", self._target, headers=headers)
             with self._connection.getresponse() as response:
                 if response.status == 412 and self._etag is not None:
-                    raise IntegrityError("HTTP archive changed since it was opened")
+                    raise IntegrityError(
+                        "HTTP archive changed since it was opened"
+                    )
                 if response.status != 206:
                     raise ArchiveError(
                         f"HTTP archive endpoint returned status {response.status}; expected 206"
@@ -93,11 +105,15 @@ class HTTPRangeFile(RangeFile):
                 total = content_range(
                     _header(response, "Content-Range"), start, end, "HTTP"
                 )
-                etag = strong_etag(_header(response, "ETag"), "HTTP range response")
+                etag = strong_etag(
+                    _header(response, "ETag"), "HTTP range response"
+                )
                 if self._etag is not None and (
                     etag != self._etag or total != self._size
                 ):
-                    raise IntegrityError("HTTP archive changed since it was opened")
+                    raise IntegrityError(
+                        "HTTP archive changed since it was opened"
+                    )
                 return total, etag, _read_body(response, end - start + 1)
         except BaseException as error:
             self._connection.close()

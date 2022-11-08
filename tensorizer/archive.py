@@ -16,6 +16,7 @@ from pathlib import Path
 import torch
 
 from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile
+from ._module import hydrate_module as _hydrate_module
 from ._ranges import MAX_RANGE_BYTES, RangeFile
 from ._redis import open_redis_archive, put_verified_redis_archive
 from ._s3 import S3RangeFile
@@ -106,7 +107,11 @@ def _write(file, data):
 def _separate_paths(source, destination):
     if source.resolve() == destination.resolve():
         raise ValueError("Input and output must be separate files")
-    if source.exists() and destination.exists() and source.samefile(destination):
+    if (
+        source.exists()
+        and destination.exists()
+        and source.samefile(destination)
+    ):
         raise ValueError("Input and output must be separate files")
 
 
@@ -134,7 +139,9 @@ def _check_restore_storage(targets, entries):
         if info.nbytes:
             start = target.data_ptr()
             if not start:
-                raise ArchiveError(f"Module tensor {name!r} has no writable storage")
+                raise ArchiveError(
+                    f"Module tensor {name!r} has no writable storage"
+                )
             spans.append((start, start + info.nbytes, name))
 
     previous = None
@@ -161,7 +168,12 @@ class ArchiveWriter:
     """Write named dense tensors to an atomically published local archive."""
 
     def __init__(
-        self, path, *, compression="raw", state_metadata=None, encryption_key=None
+        self,
+        path,
+        *,
+        compression="raw",
+        state_metadata=None,
+        encryption_key=None,
     ):
         if compression not in CODECS:
             raise ValueError(f"Compression must be one of {CODECS}")
@@ -200,15 +212,21 @@ class ArchiveWriter:
             or tensor.is_nested
             or tensor.layout != torch.strided
         ):
-            raise ArchiveError(f"{name!r} must be a materialized dense strided tensor")
+            raise ArchiveError(
+                f"{name!r} must be a materialized dense strided tensor"
+            )
         dtype = str(tensor.dtype).removeprefix("torch.")
         shape = tuple(tensor.shape)
         nbytes = tensor_nbytes(dtype, shape)
-        tensor = tensor.detach().to("cpu").resolve_conj().resolve_neg().contiguous()
+        tensor = (
+            tensor.detach().to("cpu").resolve_conj().resolve_neg().contiguous()
+        )
         chunks = _little_endian_chunks(tensor, DTYPES[dtype][1])
         return self._append(name, dtype, shape, nbytes, chunks)
 
-    def _append(self, name, dtype, shape, nbytes, chunks, *, expected_sha256=None):
+    def _append(
+        self, name, dtype, shape, nbytes, chunks, *, expected_sha256=None
+    ):
         file = self._file
         codec = self._compression if nbytes else "raw"
         compress = zlib.compressobj() if codec == "zlib" else None
@@ -217,10 +235,15 @@ class ArchiveWriter:
         try:
             for chunk in chunks:
                 digest.update(chunk)
-                _write(file, chunk if compress is None else compress.compress(chunk))
+                _write(
+                    file,
+                    chunk if compress is None else compress.compress(chunk),
+                )
             sha256 = digest.hexdigest()
             if expected_sha256 is not None and sha256 != expected_sha256:
-                raise IntegrityError(f"Tensor {name!r} SHA-256 verification failed")
+                raise IntegrityError(
+                    f"Tensor {name!r} SHA-256 verification failed"
+                )
             if compress is not None:
                 _write(file, compress.flush())
             stored_nbytes = file.tell() - offset
@@ -258,7 +281,10 @@ class ArchiveWriter:
             _write(
                 file,
                 FOOTER.pack(
-                    INDEX_MAGIC, offset, len(index), hashlib.sha256(index).digest()
+                    INDEX_MAGIC,
+                    offset,
+                    len(index),
+                    hashlib.sha256(index).digest(),
                 ),
             )
             if file is not self._output.file:
@@ -307,7 +333,9 @@ class ArchiveReader(Mapping):
         encryption_key=None,
     ):
         if sum((bool(http), bool(s3), bool(redis))) > 1:
-            raise ValueError("Choose one remote archive transport: HTTP, S3, or Redis")
+            raise ValueError(
+                "Choose one remote archive transport: HTTP, S3, or Redis"
+            )
         if s3_client is not None and not s3:
             raise ValueError("An S3 client requires S3 archive transport")
         if redis_client is not None and not redis:
@@ -320,7 +348,9 @@ class ArchiveReader(Mapping):
         elif http:
             file = HTTPRangeFile(path, timeout=timeout)
         elif redis:
-            file = open_redis_archive(path, timeout=timeout, client=redis_client)
+            file = open_redis_archive(
+                path, timeout=timeout, client=redis_client
+            )
         else:
             file = Path(path).open("rb")
         self._initialize(file, encryption_key)
@@ -492,21 +522,31 @@ class ArchiveReader(Mapping):
         if group:
             yield group, start, stop
 
+    def _visit_payloads(self, names, visit):
+        if not isinstance(self._file, RangeFile):
+            for name in names:
+                visit(name)
+            return
+        for group, start, stop in self._remote_batches(names):
+            if len(group) == 1 or start == stop:
+                for name in group:
+                    visit(name)
+                continue
+            with self._lock, self._file.read_window(start, stop):
+                for name in group:
+                    visit(name)
+
     def load_state_dict(self, names=None):
         """Read selected tensors as a PyTorch state dictionary."""
         if isinstance(names, str):
             names = (names,)
         selected = self if names is None else names
-        if isinstance(self._file, RangeFile):
-            result = OrderedDict()
-            for group, start, stop in self._remote_batches(selected):
-                if len(group) == 1 or start == stop:
-                    result.update((name, self[name]) for name in group)
-                    continue
-                with self._lock, self._file.read_window(start, stop):
-                    result.update((name, self[name]) for name in group)
-        else:
-            result = OrderedDict((name, self[name]) for name in selected)
+        result = OrderedDict()
+
+        def read_tensor(name):
+            result[name] = self[name]
+
+        self._visit_payloads(selected, read_tensor)
         if self._metadata is not None:
             result._metadata = self.state_metadata
         return result
@@ -542,7 +582,10 @@ class ArchiveReader(Mapping):
                 or target.is_nested
                 or target.is_conj()
                 or target.is_neg()
-                or (target.is_inference() and not torch.is_inference_mode_enabled())
+                or (
+                    target.is_inference()
+                    and not torch.is_inference_mode_enabled()
+                )
             ):
                 raise ArchiveError(
                     f"Module tensor {name!r} must be a writable registered dense CPU tensor"
@@ -573,6 +616,12 @@ class ArchiveReader(Mapping):
             for name in self:
                 targets[name].copy_(self.read(name))
 
+    def hydrate_module(self, module, *, device="cpu", device_map=None):
+        """Materialize and publish verified weights for a fresh meta module."""
+        return _hydrate_module(
+            self, module, device=device, device_map=device_map
+        )
+
     def close(self):
         with self._lock:
             self._file.close()
@@ -584,7 +633,9 @@ class ArchiveReader(Mapping):
         self.close()
 
 
-def save_state_dict(state_dict, path, *, compression="raw", encryption_key=None):
+def save_state_dict(
+    state_dict, path, *, compression="raw", encryption_key=None
+):
     """Serialize a flat PyTorch state dictionary using a local archive."""
     if not isinstance(state_dict, Mapping):
         raise TypeError("Expected a mapping from tensor names to tensors")
@@ -644,7 +695,9 @@ def repack_archive(
     """Copy tensors through bounded I/O and retain source encryption by default."""
     if plaintext_output:
         if destination_encryption_key is not None:
-            raise ValueError("Plaintext output cannot also have an encryption key")
+            raise ValueError(
+                "Plaintext output cannot also have an encryption key"
+            )
     elif destination_encryption_key is None:
         destination_encryption_key = source_encryption_key
     destination = Path(destination)

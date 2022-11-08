@@ -64,21 +64,30 @@ def binary_checkpoint(tensors, *, version=1, flags=None):
         if version == 5 and flags & 2:
             index += struct.pack("<I", 5 if tensor.long_shape else 1)
         index += name + bytes([tensor.kind]) + dtype + shape
-        index += struct.pack("<QQQ", offset, offset + len(header), len(tensor.data))
+        index += struct.pack(
+            "<QQQ", offset, offset + len(header), len(tensor.data)
+        )
         body += header + tensor.data
     assert len(index) <= index_size
     return prefix + index + bytes(index_size - len(index)) + body + bytes(8)
 
 
 @pytest.mark.parametrize("compression", ["raw", "zlib"])
-def test_flat_and_module_tensors_migrate_with_selection_and_type(tmp_path, compression):
+def test_flat_and_module_tensors_migrate_with_selection_and_type(
+    tmp_path, compression
+):
     source = tmp_path / "model.tensors"
     destination = tmp_path / "model.tza"
     data = (
-        Tensor(b".weight", b"<f4", (2,), struct.pack("<ff", 1.25, 9.75), kind=0),
+        Tensor(
+            b".weight", b"<f4", (2,), struct.pack("<ff", 1.25, 9.75), kind=0
+        ),
         Tensor(b".flat", b"|b1", (), b"\x01"),
         Tensor(
-            b"bf16", b"<V2\0torch.bfloat16", (2,), struct.pack("<HH", 0x3F80, 0x4000)
+            b"bf16",
+            b"<V2\0torch.bfloat16",
+            (2,),
+            struct.pack("<HH", 0x3F80, 0x4000),
         ),
         Tensor(b"empty", b"<i4", (0, 2), b"", kind=1),
     )
@@ -104,7 +113,10 @@ def test_flat_and_module_tensors_migrate_with_selection_and_type(tmp_path, compr
     with ArchiveReader(destination) as reader:
         assert list(reader) == ["bf16", "weight"]
         assert reader.info("bf16").codec == compression
-        assert reader.info("bf16").sha256 == hashlib.sha256(data[2].data).hexdigest()
+        assert (
+            reader.info("bf16").sha256
+            == hashlib.sha256(data[2].data).hexdigest()
+        )
         reader.verify()
         torch.testing.assert_close(reader["weight"], torch.tensor([1.25, 9.75]))
 
@@ -175,9 +187,9 @@ def test_big_endian_legacy_complex_uses_component_byte_order(tmp_path):
         )
     )
     with LegacyArchiveReader(source) as reader:
-        assert b"".join(reader.iter_bytes("complex", chunk_bytes=1)) == struct.pack(
-            "<ff", 3.5, -1.25
-        )
+        assert b"".join(
+            reader.iter_bytes("complex", chunk_bytes=1)
+        ) == struct.pack("<ff", 3.5, -1.25)
         assert reader["complex"].item() == complex(3.5, -1.25)
 
 
@@ -226,7 +238,9 @@ def test_import_rejects_unsupported_or_inconsistent_inputs(
 )
 def test_import_rejects_malformed_framing(tmp_path, alter, message):
     source = tmp_path / "bad.tensors"
-    raw = bytearray(binary_checkpoint((Tensor(b"weight", b"|u1", (2,), b"xy"),)))
+    raw = bytearray(
+        binary_checkpoint((Tensor(b"weight", b"|u1", (2,), b"xy"),))
+    )
     index_offset = 73
     header_offset = 73 + 1024
     if alter == "truncate":
@@ -249,8 +263,12 @@ def test_import_rejects_malformed_framing(tmp_path, alter, message):
 
 def test_import_checks_recorded_crc32_in_addition_to_sha256(tmp_path):
     source = tmp_path / "crc.tensors"
-    raw = bytearray(binary_checkpoint((Tensor(b"weight", b"|u1", (2,), b"xy"),)))
-    raw[73 + 1024 + 34] ^= 1  # Only the CRC32 value, which is zeroed for SHA-256.
+    raw = bytearray(
+        binary_checkpoint((Tensor(b"weight", b"|u1", (2,), b"xy"),))
+    )
+    raw[
+        73 + 1024 + 34
+    ] ^= 1  # Only the CRC32 value, which is zeroed for SHA-256.
     source.write_bytes(raw)
     with LegacyArchiveReader(source) as reader:
         with pytest.raises(IntegrityError, match="failed hash verification"):

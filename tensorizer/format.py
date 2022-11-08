@@ -113,7 +113,9 @@ def state_metadata(value):
         not isinstance(name, str) or not isinstance(record, dict)
         for name, record in value.items()
     ):
-        raise ArchiveError("State metadata must map module names to dictionaries")
+        raise ArchiveError(
+            "State metadata must map module names to dictionaries"
+        )
     return value
 
 
@@ -143,7 +145,9 @@ def encode_index(entries, metadata):
             sort_keys=True,
         ).encode("ascii")
     except (TypeError, ValueError, RecursionError) as error:
-        raise ArchiveError("State metadata must be JSON serializable") from error
+        raise ArchiveError(
+            "State metadata must be JSON serializable"
+        ) from error
     if len(index) > MAX_INDEX_BYTES:
         raise ArchiveError("Archive index exceeds the 32 MiB format limit")
     return index
@@ -159,8 +163,13 @@ def decode_index(index, offset):
         )
     except (UnicodeError, ValueError, RecursionError) as error:
         raise ArchiveError(f"Invalid archive index: {error}") from error
-    if not isinstance(data, dict) or data.keys() != {"entries", "state_metadata"}:
-        raise ArchiveError("Archive index must contain entries and state metadata")
+    if not isinstance(data, dict) or data.keys() != {
+        "entries",
+        "state_metadata",
+    }:
+        raise ArchiveError(
+            "Archive index must contain entries and state metadata"
+        )
     if not isinstance(data["entries"], list):
         raise ArchiveError("Archive entries must be a list")
     entries = {}
@@ -188,14 +197,18 @@ def decode_index(index, offset):
         stored = _integer(record["stored_nbytes"], "Stored tensor length")
         nbytes = _integer(record["nbytes"], "Tensor length")
         if nbytes != length:
-            raise ArchiveError(f"Tensor byte length disagrees with shape for {name!r}")
+            raise ArchiveError(
+                f"Tensor byte length disagrees with shape for {name!r}"
+            )
         codec = record["codec"]
         if (
             codec not in CODECS
             or (codec == "raw" and stored != length)
             or (codec == "zlib" and not stored)
         ):
-            raise ArchiveError(f"Invalid tensor codec or stored length for {name!r}")
+            raise ArchiveError(
+                f"Invalid tensor codec or stored length for {name!r}"
+            )
         if start != previous_end or stored > offset - start:
             raise ArchiveError(
                 f"Tensor payload is outside its expected byte range for {name!r}"
@@ -212,7 +225,9 @@ def decode_index(index, offset):
         )
         previous_end = start + stored
     if previous_end != offset:
-        raise ArchiveError("Tensor payload does not fill the archive data region")
+        raise ArchiveError(
+            "Tensor payload does not fill the archive data region"
+        )
     return entries, state_metadata(data["state_metadata"])
 
 
@@ -220,7 +235,9 @@ def read_index(file):
     file.seek(0, 2)
     size = file.tell()
     if size < HEADER.size + FOOTER.size:
-        raise ArchiveError("Archive is too short for a Tensorizer v2 header and footer")
+        raise ArchiveError(
+            "Archive is too short for a Tensorizer v2 header and footer"
+        )
     file.seek(0)
     header = file.read(HEADER.size)
     if len(header) != HEADER.size:
@@ -229,7 +246,9 @@ def read_index(file):
     if magic == ENCRYPTED_MAGIC:
         raise ArchiveError("Encrypted archive requires an encryption key")
     if magic != MAGIC or flags:
-        raise ArchiveError("Expected a Tensorizer v2 archive with supported flags")
+        raise ArchiveError(
+            "Expected a Tensorizer v2 archive with supported flags"
+        )
     file.seek(size - FOOTER.size)
     footer = file.read(FOOTER.size)
     if len(footer) != FOOTER.size:
@@ -237,7 +256,10 @@ def read_index(file):
     magic, offset, length, digest = FOOTER.unpack(footer)
     if magic != INDEX_MAGIC:
         raise ArchiveError("Invalid Tensorizer v2 footer")
-    if not 0 < length <= MAX_INDEX_BYTES or not HEADER.size <= offset <= MAX_OFFSET:
+    if (
+        not 0 < length <= MAX_INDEX_BYTES
+        or not HEADER.size <= offset <= MAX_OFFSET
+    ):
         raise ArchiveError("Invalid archive index size or offset")
     if offset + length != size - FOOTER.size:
         raise ArchiveError("Archive index does not end at the footer")

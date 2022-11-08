@@ -10,7 +10,11 @@ from .archive import (
     save_state_dict,
 )
 from .format import ArchiveError, IntegrityError, TensorInfo
-from .legacy import LegacyArchiveReader, LegacyTensorInfo, migrate_legacy_archive
+from .legacy import (
+    LegacyArchiveReader,
+    LegacyTensorInfo,
+    migrate_legacy_archive,
+)
 
 __all__ = [
     "ArchiveError",

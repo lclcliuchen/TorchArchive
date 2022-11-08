@@ -15,13 +15,14 @@ jobs:
       OMP_NUM_THREADS: 1
       MKL_NUM_THREADS: 1
       TENSORIZER_REQUIRE_REDIS: "1"
+      TENSORIZER_REQUIRE_LEGACY_ENCRYPTION: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install local archive package
-        run: python -m pip install -e '.[test,encryption,s3,redis]' ruff==0.16.9
+        run: python -m pip install -e '.[test,encryption,s3,redis,legacy-encryption]' ruff==0.16.9 black==24.3.0 isort==5.13.2
       - name: Install Redis for isolated transport tests
         run: |
           if ! command -v redis-server; then
@@ -29,6 +30,9 @@ jobs:
             sudo apt-get install -y --no-install-recommends redis-server
           fi
       - name: Lint archive and tests
-        run: ruff check --isolated --select E4,E7,E9,F,I,EXE
+        run: |
+          ruff check --isolated --select E4,E7,E9,F,EXE
+          black --preview --line-length 80 --target-version py310 --check tensorizer tests
+          isort --profile black --line-length 80 --src tensorizer --src tests --check-only tensorizer tests
       - name: Run archive and CLI tests
         run: python -m pytest -q

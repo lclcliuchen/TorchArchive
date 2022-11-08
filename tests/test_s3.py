@@ -8,7 +8,12 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import torch
 
-from tensorizer import ArchiveError, ArchiveReader, IntegrityError, save_state_dict
+from tensorizer import (
+    ArchiveError,
+    ArchiveReader,
+    IntegrityError,
+    save_state_dict,
+)
 from tensorizer._ranges import MAX_RANGE_BYTES
 from tensorizer._s3 import S3RangeFile, _object_parameters
 from tensorizer.cli import main
@@ -67,7 +72,9 @@ def _loopback(data):
                 return
             start, end = map(int, requested.removeprefix("bytes=").split("-"))
             self.send_response(206)
-            self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+            self.send_header(
+                "Content-Range", f"bytes {start}-{end}/{len(data)}"
+            )
             self.send_header("Content-Length", str(end - start + 1))
             self.send_header("ETag", _ETAG)
             if version:
@@ -91,7 +98,10 @@ def make_endpoint():
     def open_archive(data):
         server, thread = _loopback(data)
         pairs.append((server, thread))
-        return _client(f"http://127.0.0.1:{server.server_port}"), server.requests
+        return (
+            _client(f"http://127.0.0.1:{server.server_port}"),
+            server.requests,
+        )
 
     yield open_archive
     for server, thread in pairs:
@@ -113,7 +123,9 @@ def test_sdk_reads_versioned_archive_without_materializing_unselected_tensor(
         large_info = reader.info("large")
         for method, _, byte_range, _ in requests:
             if method == "GET":
-                start, end = map(int, byte_range.removeprefix("bytes=").split("-"))
+                start, end = map(
+                    int, byte_range.removeprefix("bytes=").split("-")
+                )
                 assert (
                     end < large_info.offset
                     or start >= large_info.offset + large_info.stored_nbytes
@@ -140,7 +152,9 @@ def test_cli_can_repack_s3_to_a_local_verified_archive(
     client, requests = make_endpoint(local.read_bytes())
     endpoint_url = client.meta.endpoint_url
     client.close()
-    monkeypatch.setattr(boto3, "client", lambda *args, **kwargs: _client(endpoint_url))
+    monkeypatch.setattr(
+        boto3, "client", lambda *args, **kwargs: _client(endpoint_url)
+    )
     main(["list", "--s3", _URI, "--json"])
     assert '"x"' in capsys.readouterr().out
     main(["repack", "--s3", _URI, str(output), "y", "--compression", "zlib"])
@@ -155,14 +169,17 @@ def test_adjacent_remote_tensors_are_batched_without_reading_unselected_neighbor
 ):
     path = tmp_path / "grouped.tza"
     state = {
-        name: torch.arange(5, dtype=torch.int32) for name in ("x", "y", "z", "tail")
+        name: torch.arange(5, dtype=torch.int32)
+        for name in ("x", "y", "z", "tail")
     }
     save_state_dict(state, path)
     client, requests = make_endpoint(path.read_bytes())
     with ArchiveReader(_URI, s3=True, s3_client=client) as reader:
         first = reader.info("x")
         last = reader.info("z")
-        expected = f"bytes={first.offset}-{last.offset + last.stored_nbytes - 1}"
+        expected = (
+            f"bytes={first.offset}-{last.offset + last.stored_nbytes - 1}"
+        )
         before = len(requests)
         selected = reader.load_state_dict(["x", "y", "z"])
         assert list(selected) == ["x", "y", "z"]
@@ -189,7 +206,9 @@ def test_can_decrypt_an_archive_through_the_same_s3_range_reader(
     selected = torch.arange(150, dtype=torch.float32)
     save_state_dict({"x": selected}, path, encryption_key=key)
     client, requests = make_endpoint(path.read_bytes())
-    with ArchiveReader(_URI, s3=True, s3_client=client, encryption_key=key) as reader:
+    with ArchiveReader(
+        _URI, s3=True, s3_client=client, encryption_key=key
+    ) as reader:
         torch.testing.assert_close(reader["x"], selected)
     client.close()
     assert requests[0][0] == "HEAD"
@@ -260,7 +279,12 @@ def test_new_object_version_with_same_etag_cannot_change_the_snapshot():
                 "ContentLength": 3,
                 "ResponseMetadata": {"HTTPStatusCode": 206},
             },
-            {"Bucket": _BUCKET, "Key": _KEY, "IfMatch": _ETAG, "Range": "bytes=0-2"},
+            {
+                "Bucket": _BUCKET,
+                "Key": _KEY,
+                "IfMatch": _ETAG,
+                "Range": "bytes=0-2",
+            },
         )
         source = S3RangeFile(_URI, client=client)
         with pytest.raises(IntegrityError, match="object version"):
@@ -297,7 +321,12 @@ def test_rejects_inconsistent_partial_responses_and_closes_body(patch, message):
         stub.add_response(
             "get_object",
             response,
-            {"Bucket": _BUCKET, "Key": _KEY, "IfMatch": _ETAG, "Range": "bytes=0-2"},
+            {
+                "Bucket": _BUCKET,
+                "Key": _KEY,
+                "IfMatch": _ETAG,
+                "Range": "bytes=0-2",
+            },
         )
         source = S3RangeFile(_URI, client=client)
         with pytest.raises(ArchiveError, match=message):
@@ -324,7 +353,12 @@ def test_rejects_truncated_and_overlong_s3_bodies(payload):
                 "ContentLength": 3,
                 "ResponseMetadata": {"HTTPStatusCode": 206},
             },
-            {"Bucket": _BUCKET, "Key": _KEY, "IfMatch": _ETAG, "Range": "bytes=0-2"},
+            {
+                "Bucket": _BUCKET,
+                "Key": _KEY,
+                "IfMatch": _ETAG,
+                "Range": "bytes=0-2",
+            },
         )
         source = S3RangeFile(_URI, client=client)
         with pytest.raises(ArchiveError, match="body"):

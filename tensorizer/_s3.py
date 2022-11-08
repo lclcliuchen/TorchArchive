@@ -38,7 +38,9 @@ def _object_parameters(uri):
             max_num_fields=1,
         )
     except ValueError:
-        raise ValueError("Invalid encoding or parameters in S3 archive URI") from None
+        raise ValueError(
+            "Invalid encoding or parameters in S3 archive URI"
+        ) from None
     if not key or any(ord(char) < 32 for char in key):
         raise ValueError("S3 archive URI requires a valid object key")
     parameters = {"Bucket": parsed.netloc, "Key": key}
@@ -49,7 +51,9 @@ def _object_parameters(uri):
             or not version
             or any(ord(char) < 32 for char in version)
         ):
-            raise ValueError("S3 archive URI only supports a nonempty versionId query")
+            raise ValueError(
+                "S3 archive URI only supports a nonempty versionId query"
+            )
         parameters["VersionId"] = version
     return parameters
 
@@ -109,17 +113,25 @@ class S3RangeFile(RangeFile):
 
     def _request(self, operation, **options):
         try:
-            return getattr(self._client, operation)(**self._parameters, **options)
+            return getattr(self._client, operation)(
+                **self._parameters, **options
+            )
         except self._client_error as error:
-            status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            status = error.response.get("ResponseMetadata", {}).get(
+                "HTTPStatusCode"
+            )
             code = error.response.get("Error", {}).get("Code")
             if operation == "get_object" and (
                 status in {404, 412}
                 or code in {"NoSuchKey", "NoSuchVersion", "PreconditionFailed"}
             ):
-                raise IntegrityError("S3 archive changed since it was opened") from None
+                raise IntegrityError(
+                    "S3 archive changed since it was opened"
+                ) from None
             detail = f" (HTTP {status})" if type(status) is int else ""
-            raise ArchiveError(f"S3 {operation} request failed{detail}") from None
+            raise ArchiveError(
+                f"S3 {operation} request failed{detail}"
+            ) from None
         except self._sdk_error as error:
             raise ArchiveError(
                 f"S3 {operation} request failed ({type(error).__name__})"
@@ -129,10 +141,15 @@ class S3RangeFile(RangeFile):
     def _check_status(response, expected):
         status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
         if status != expected:
-            raise ArchiveError(f"S3 archive requires an HTTP {expected} response")
+            raise ArchiveError(
+                f"S3 archive requires an HTTP {expected} response"
+            )
 
     def _check_version(self, response):
-        if self._version is not None and response.get("VersionId") != self._version:
+        if (
+            self._version is not None
+            and response.get("VersionId") != self._version
+        ):
             raise IntegrityError(
                 "S3 archive response does not match the recorded object version"
             )
@@ -146,7 +163,9 @@ class S3RangeFile(RangeFile):
             raise ArchiveError("S3 range response has no body")
         with closing(body):
             self._check_status(response, 206)
-            total = content_range(response.get("ContentRange"), start, end, "S3")
+            total = content_range(
+                response.get("ContentRange"), start, end, "S3"
+            )
             if response.get("ETag") != self._etag or total != self._size:
                 raise IntegrityError("S3 archive changed since it was opened")
             self._check_version(response)
