@@ -194,6 +194,22 @@ class S3RangeFile(RangeFile):
                 )
             return data
 
+    def fork(self):
+        """Reuse the low-level client with an independent cursor and pinned version."""
+        self._check_open()
+        fork = S3RangeFile.__new__(S3RangeFile)
+        RangeFile.__init__(fork, self._size)
+        fork._parameters = self._parameters.copy()
+        if self._version is not None:
+            fork._parameters["VersionId"] = self._version
+        fork._sdk_error = self._sdk_error
+        fork._client_error = self._client_error
+        fork._owns_client = False
+        fork._client = self._client
+        fork._etag = self._etag
+        fork._version = self._version
+        return fork
+
     def close(self):
         if not self.closed:
             super().close()

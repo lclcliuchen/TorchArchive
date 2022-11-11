@@ -1,6 +1,7 @@
 import json
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -177,6 +178,92 @@ def test_http_hydrates_a_meta_module_with_one_small_payload_range(
     torch.testing.assert_close(
         destination(inputs), source(inputs), rtol=0, atol=0
     )
+
+
+def test_delayed_http_prefetch_overlaps_pinned_ranges_without_extra_requests(
+    tmp_path, endpoint
+):
+    path = tmp_path / "large-archive.tza"
+    value = torch.zeros(5 * MAX_RANGE_BYTES + 7, dtype=torch.uint8)
+    save_state_dict({"large": value}, path)
+    endpoint.archive = path.read_bytes()
+    lock = threading.Lock()
+    active = peak = 0
+
+    def delayed(status, headers, payload):
+        nonlocal active, peak
+        content_range = dict(headers)["Content-Range"]
+        start = int(content_range.removeprefix("bytes ").split("-", 1)[0])
+        if HEADER.size <= start < HEADER.size + value.numel():
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.025)
+            with lock:
+                active -= 1
+        return status, headers, payload
+
+    endpoint.reply = delayed
+    results = {}
+    for workers in (1, 3):
+        with ArchiveReader(
+            endpoint.url, http=True, prefetch_workers=workers
+        ) as reader:
+            peak = 0
+            endpoint.requests.clear()
+            loaded = reader.load_state_dict(["large"])
+            requests = list(endpoint.requests)
+        torch.testing.assert_close(loaded["large"], value)
+        assert all(match == endpoint.etag for _, _, match, _, _ in requests)
+        results[workers] = peak, sorted(
+            (start, end) for start, end, *_ in requests
+        )
+    assert results[1][0] == 1
+    assert 2 <= results[3][0] <= 3
+    assert results[1][1] == results[3][1]
+    assert len(results[3][1]) == 6
+
+
+def test_prefetch_preserves_http_snapshot_after_failed_requests(
+    tmp_path, endpoint
+):
+    path = tmp_path / "large-archive.tza"
+    value = torch.zeros(2 * MAX_RANGE_BYTES + 7, dtype=torch.uint8)
+    save_state_dict({"large": value}, path)
+    endpoint.archive = path.read_bytes()
+    with ArchiveReader(endpoint.url, http=True, prefetch_workers=2) as reader:
+        original_etag = endpoint.etag
+        endpoint.requests.clear()
+        endpoint.etag = '"replacement"'
+        with pytest.raises(IntegrityError, match="changed since"):
+            reader.load_state_dict()
+        assert endpoint.requests and all(
+            tag == original_etag for _, _, tag, _, _ in endpoint.requests
+        )
+        endpoint.etag = original_etag
+        torch.testing.assert_close(reader.load_state_dict()["large"], value)
+
+
+def test_encrypted_http_prefetch_uses_original_framing_and_object_tag(
+    tmp_path, endpoint
+):
+    pytest.importorskip("tensorizer._aead")
+    key = bytes(range(32))
+    path = tmp_path / "encrypted-prefetch.tze"
+    value = torch.zeros(2 * MAX_RANGE_BYTES + 31, dtype=torch.uint8)
+    save_state_dict({"large": value}, path, encryption_key=key)
+    endpoint.archive = path.read_bytes()
+    with ArchiveReader(
+        endpoint.url, http=True, encryption_key=key, prefetch_workers=3
+    ) as reader:
+        endpoint.requests.clear()
+        torch.testing.assert_close(reader.load_state_dict()["large"], value)
+        assert all(
+            match == endpoint.etag for _, _, match, _, _ in endpoint.requests
+        )
+        endpoint.etag = '"other-object"'
+        with pytest.raises(IntegrityError, match="changed since"):
+            reader.verify()
 
 
 def test_encrypted_http_keeps_middle_blocks_out_of_a_selective_read(

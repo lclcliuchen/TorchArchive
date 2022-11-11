@@ -59,6 +59,7 @@ def _reader(args, *, output=None):
         redis=args.redis,
         timeout=args.timeout,
         encryption_key=_key_file(args.key_file, output=output),
+        prefetch_workers=getattr(args, "prefetch_workers", 1),
     )
 
 
@@ -149,6 +150,16 @@ def _timeout_option(parser):
     )
 
 
+def _prefetch_option(parser):
+    parser.add_argument(
+        "--prefetch-workers",
+        type=int,
+        default=1,
+        metavar="COUNT",
+        help="number of local, HTTP, or S3 range readers (default: %(default)s)",
+    )
+
+
 def _publish_redis(args):
     publish_redis_archive(
         args.source,
@@ -161,7 +172,14 @@ def _publish_redis(args):
 
 
 def _import_legacy(args):
+    from ._legacy_encryption import MAX_PASSWORD_BYTES
     from .legacy import migrate_legacy_archive
+
+    password = None
+    if args.source_password_file is not None:
+        _separate_paths(args.source_password_file, args.destination)
+        with args.source_password_file.open("rb") as password_file:
+            password = password_file.read(MAX_PASSWORD_BYTES + 1)
 
     migrate_legacy_archive(
         args.source,
@@ -172,6 +190,7 @@ def _import_legacy(args):
         source_encryption_key=_key_file(
             args.source_key_file, output=args.destination
         ),
+        source_password=password,
         plaintext_output=args.plaintext_output,
     )
 
@@ -213,10 +232,16 @@ def main(argv=None):
     legacy.add_argument("destination", type=Path)
     legacy.add_argument("names", nargs="*")
     legacy.add_argument("--compression", choices=CODECS, default="raw")
-    legacy.add_argument(
+    legacy_source = legacy.add_mutually_exclusive_group()
+    legacy_source.add_argument(
         "--source-key-file",
         type=Path,
-        help="raw 32-byte key for a legacy v3 source",
+        help="raw 32-byte key for an encrypted legacy source",
+    )
+    legacy_source.add_argument(
+        "--source-password-file",
+        type=Path,
+        help="password bytes for a legacy Argon2id source",
     )
     legacy_output = legacy.add_mutually_exclusive_group()
     legacy_output.add_argument(
@@ -254,6 +279,7 @@ def main(argv=None):
         "verify", help="check tensor integrity without materializing tensors"
     )
     _archive_input(verify)
+    _prefetch_option(verify)
     verify.add_argument("names", nargs="*")
     verify.set_defaults(run=_verify)
 
@@ -261,6 +287,7 @@ def main(argv=None):
         "unpack", help="export a PyTorch state dictionary"
     )
     _archive_input(unpack)
+    _prefetch_option(unpack)
     unpack.add_argument("destination", type=Path)
     unpack.add_argument("names", nargs="*")
     unpack.set_defaults(run=_unpack)

@@ -25,9 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bounded ranges pinned to the published generation.
 - Verify and stream materialized plaintext Tensorizer 2.x checkpoints into the
   current archive format, with optional selection and destination encryption.
-- Authenticate, read, and migrate raw-key XSalsa20-Poly1305 blocks in legacy
-  wire-version-3 checkpoints. Encrypted inputs keep an encrypted destination
-  by default.
+- Authenticate, read, and migrate XSalsa20-Poly1305 blocks in legacy wire
+  versions 3, 4, and 5. Accept exact binary keys and bounded Argon2id password
+  derivation, with an explicit output choice for password-derived inputs.
 
 ## [2.12.1] - 2026-04-21
 

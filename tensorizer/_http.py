@@ -2,6 +2,7 @@
 
 import http.client
 import re
+from functools import partial
 from urllib.parse import urlsplit, urlunsplit
 
 from ._ranges import DEFAULT_RANGE_TIMEOUT as DEFAULT_HTTP_TIMEOUT
@@ -77,9 +78,10 @@ class HTTPRangeFile(RangeFile):
             if parsed.scheme == "https"
             else http.client.HTTPConnection
         )
-        self._connection = connection(
-            parsed.hostname, parsed.port, timeout=timeout
+        self._connect = partial(
+            connection, parsed.hostname, parsed.port, timeout=timeout
         )
+        self._connection = self._connect()
         self._etag = None
         size, self._etag, _ = self._fetch(0, 0)
         super().__init__(size)
@@ -125,6 +127,17 @@ class HTTPRangeFile(RangeFile):
 
     def _read_range(self, start, end):
         return self._fetch(start, end)[2]
+
+    def fork(self):
+        """Open a separate cursor and connection pinned to the original object."""
+        self._check_open()
+        fork = HTTPRangeFile.__new__(HTTPRangeFile)
+        RangeFile.__init__(fork, self._size)
+        fork._target = self._target
+        fork._etag = self._etag
+        fork._connect = self._connect
+        fork._connection = self._connect()
+        return fork
 
     def close(self):
         super().close()

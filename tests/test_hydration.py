@@ -1,3 +1,5 @@
+import os
+
 import pytest
 import torch
 
@@ -90,7 +92,22 @@ def test_hydration_preserves_weights_registrations_and_model_outputs(
     torch.testing.assert_close(target(ids), reference(ids), rtol=0, atol=0)
 
 
-def test_hydration_verifies_corrupt_tied_payload_before_publishing(tmp_path):
+@pytest.mark.parametrize(
+    "prefetch_workers",
+    [
+        1,
+        pytest.param(
+            2,
+            marks=pytest.mark.skipif(
+                not hasattr(os, "pread"),
+                reason="requires POSIX positional reads",
+            ),
+        ),
+    ],
+)
+def test_hydration_verifies_corrupt_tied_payload_before_publishing(
+    tmp_path, prefetch_workers
+):
     path = tmp_path / "corrupt.tza"
     save_state_dict(SmallLanguageModel().state_dict(), path)
     with ArchiveReader(path) as archive:
@@ -105,7 +122,7 @@ def test_hydration_verifies_corrupt_tied_payload_before_publishing(tmp_path):
     original = target.state_dict(keep_vars=True)
     buffer_alias = target.scale_alias
     scratch = target.scratch
-    with ArchiveReader(path) as archive:
+    with ArchiveReader(path, prefetch_workers=prefetch_workers) as archive:
         with pytest.raises(IntegrityError, match="head.weight.*SHA-256"):
             archive.hydrate_module(target)
     _assert_unchanged(target, original)

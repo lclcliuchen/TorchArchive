@@ -181,6 +181,20 @@ class EncryptedReader:
                 "Encrypted archive length does not match its footer"
             )
 
+    def fork(self, fork_source):
+        """Reuse the authenticated framing with a separate block cache and cursor."""
+        self._check_open()
+        fork = EncryptedReader.__new__(EncryptedReader)
+        fork._keys = _ArchiveKeys(
+            self._keys.master_key, self._keys.header, self._keys.salt
+        )
+        fork._file = fork_source()
+        fork._position = 0
+        fork._cache_index = None
+        fork._cache_block = None
+        fork._size = self._size
+        return fork
+
     def _read_exact(self, offset, size):
         self._file.seek(offset)
         data = self._file.read(size)

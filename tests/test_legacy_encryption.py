@@ -22,24 +22,59 @@ else:
     SecretBox = pytest.importorskip("nacl.secret").SecretBox
 
 _FIXTURE_KEY = bytes(range(32))
+_FIXTURE_PASSWORD = "fixture only - θ and newline\n"
 _UPSTREAM_FIXTURE_SHA256 = (
     "d0589249ef661c349e36eaf7010c0306cc70f8969fcdb7f13fad832e91e8d845"
 )
+_UPSTREAM_CASES = {
+    "v4-key": (
+        4,
+        "37dadd16949aad46c92af3089f55575cbbb86e72e9c6652080fee3ca146e1199",
+    ),
+    "v5-key": (
+        5,
+        "ac526c9809e031b5d2f7e1f6f0ddc86a5a1bcecdbeab797e089baeef3956ca8e",
+    ),
+    "v3-password": (
+        3,
+        "f894506797883204ce1a1f7c8ece8dd9d9db2e4bc2f7d7b62a926241a6569dda",
+    ),
+    "v4-password": (
+        4,
+        "c7b11bfc8d2a1a74267806ad4f41fd9e60154d1cc10aa235bb04e9c1446f00ab",
+    ),
+    "v5-password": (
+        5,
+        "f4416051c5644cec7799d88c1a78121f47794673188688505dfa01ba4ea7d365",
+    ),
+}
+
+
+def _upstream_checkpoint(tmp_path, case, sha256):
+    # TensorSerializer at 27ecd6d produced these files with synthetic values.
+    # Compression chiefly removes the reserved index's padding from the fixture.
+    fixture = (
+        Path(__file__).with_name("fixtures") / f"legacy-{case}.tensors.zlib"
+    )
+    data = zlib.decompress(fixture.read_bytes())
+    assert hashlib.sha256(data).hexdigest() == sha256
+    path = tmp_path / f"{case}.tensors"
+    path.write_bytes(data)
+    return path
 
 
 @pytest.fixture
 def legacy_v3(tmp_path):
-    # TensorSerializer at 27ecd6d emitted these float32 and bfloat16 tensors
-    # using a synthetic raw key. Compress the fixture's reserved index space.
-    fixture = (
-        Path(__file__).with_name("fixtures")
-        / "legacy-v3-secretbox.tensors.zlib"
+    return _upstream_checkpoint(
+        tmp_path, "v3-secretbox", _UPSTREAM_FIXTURE_SHA256
     )
-    data = zlib.decompress(fixture.read_bytes())
-    assert hashlib.sha256(data).hexdigest() == _UPSTREAM_FIXTURE_SHA256
-    path = tmp_path / "upstream.tensors"
-    path.write_bytes(data)
-    return path
+
+
+@pytest.fixture
+def password_source(tmp_path):
+    return _upstream_checkpoint(
+        tmp_path, "v3-password", _UPSTREAM_CASES["v3-password"][1]
+    )
 
 
 def test_reads_real_pinned_upstream_encrypted_tensors(legacy_v3):
@@ -74,8 +109,9 @@ def test_wrong_missing_and_invalid_source_keys_never_replace_destination(
     assert not list(tmp_path.glob(".tensorizer-*"))
 
 
-def _first_crypto_offset(raw):
-    header = 73 + struct.unpack_from("<Q", raw, 65)[0]
+def _first_crypto_offset(raw, header=None):
+    if header is None:
+        header = 73 + struct.unpack_from("<Q", raw, 65)[0]
     name_length = struct.unpack_from("<H", raw, header + 11)[0]
     dtype = header + 13 + name_length
     shape = dtype + 1 + raw[dtype]
@@ -87,9 +123,9 @@ def _first_crypto_offset(raw):
     ("field", "offset", "encoding", "value", "message"),
     [
         ("section length", 0, "<Q", 1 << 40, "Truncated legacy tensor header"),
-        ("entry count", 8, "<H", 2, "requires a raw-key"),
+        ("entry count", 8, "<H", 2, "truncated legacy encryption record"),
         ("table length", 10, "<Q", 43, "invalid legacy encrypted block table"),
-        ("algorithm", 18, "<H", 3, "requires a raw-key"),
+        ("algorithm", 18, "<H", 3, "unsupported legacy encryption record type"),
         (
             "block size",
             20,
@@ -277,3 +313,197 @@ def test_cli_legacy_migration_encrypts_by_default_and_allows_explicit_plaintext(
         )
     assert "separate files" in capsys.readouterr().err
     assert source_key.read_bytes() == _FIXTURE_KEY
+
+
+@pytest.mark.parametrize("case", _UPSTREAM_CASES)
+def test_migrates_upstream_versions_and_password_sources(case, tmp_path):
+    pytest.importorskip("cryptography")
+    version, sha256 = _UPSTREAM_CASES[case]
+    source = _upstream_checkpoint(tmp_path, case, sha256)
+    destination = tmp_path / "new.tze"
+    expected = {
+        "dense": torch.tensor([1.25, -4.5, 9.0], dtype=torch.float32),
+        "opaque": torch.tensor([3, 5], dtype=torch.bfloat16),
+    }
+    if version >= 4:
+        expected["empty"] = torch.empty(
+            (2 if version == 4 else 1 << 32, 0), dtype=torch.float32
+        )
+    if case.endswith("password"):
+        reader_options = {"password": _FIXTURE_PASSWORD}
+        migration_options = {
+            "source_password": _FIXTURE_PASSWORD.encode(),
+            "encryption_key": _FIXTURE_KEY,
+        }
+    else:
+        reader_options = {"encryption_key": _FIXTURE_KEY}
+        migration_options = {"source_encryption_key": _FIXTURE_KEY}
+    migrate_legacy_archive(source, destination, **migration_options)
+    with (
+        LegacyArchiveReader(source, **reader_options) as legacy,
+        ArchiveReader(destination, encryption_key=_FIXTURE_KEY) as migrated,
+    ):
+        assert legacy.format_version == version
+        for reader in (legacy, migrated):
+            assert list(reader) == list(expected)
+            for name, tensor in expected.items():
+                torch.testing.assert_close(reader[name], tensor)
+            reader.verify()
+
+
+def _password_record_offsets(raw):
+    """Return the crypto section positions of the two records in the v3 fixture."""
+    first = 73 + struct.unpack_from("<Q", raw, 65)[0]
+    end = first + struct.unpack_from("<Q", raw, first)[0]
+    second = end + struct.unpack_from("<q", raw, end - 8)[0]
+    return _first_crypto_offset(raw, first), _first_crypto_offset(raw, second)
+
+
+def test_consistent_password_records_derive_once_and_exact_key_skips_derivation(
+    password_source, monkeypatch
+):
+    from nacl.pwhash import argon2id
+
+    original_kdf = argon2id.kdf
+    calls = []
+
+    def observed_kdf(*args, **kwargs):
+        calls.append((kwargs["opslimit"], kwargs["memlimit"]))
+        return original_kdf(*args, **kwargs)
+
+    monkeypatch.setattr(argon2id, "kdf", observed_kdf)
+    with LegacyArchiveReader(
+        password_source, password=_FIXTURE_PASSWORD
+    ) as reader:
+        reader.verify()
+        assert len(reader) == 2
+    assert calls == [(2, 1 << 20)]
+
+    key = original_kdf(
+        32,
+        _FIXTURE_PASSWORD.encode(),
+        bytes(range(16)),
+        opslimit=2,
+        memlimit=1 << 20,
+    )
+    with LegacyArchiveReader(password_source, encryption_key=key) as reader:
+        reader.verify()
+    assert calls == [(2, 1 << 20)]
+
+
+@pytest.mark.parametrize(
+    ("field", "encoding", "value"),
+    [(22, "<Q", 5), (30, "<Q", (256 << 20) + 1024)],
+    ids=["passes", "memory"],
+)
+def test_over_budget_password_derivation_is_rejected_before_execution(
+    password_source, monkeypatch, field, encoding, value
+):
+    from nacl.pwhash import argon2id
+
+    exact_key = argon2id.kdf(
+        32,
+        _FIXTURE_PASSWORD.encode(),
+        bytes(range(16)),
+        opslimit=2,
+        memlimit=1 << 20,
+    )
+    raw = bytearray(password_source.read_bytes())
+    for position in _password_record_offsets(raw):
+        struct.pack_into(encoding, raw, position + field, value)
+    password_source.write_bytes(raw)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Over-budget Argon2id derivation was started")
+
+    monkeypatch.setattr(argon2id, "kdf", forbidden)
+    with pytest.raises(ArchiveError, match="resource limits"):
+        LegacyArchiveReader(password_source, password=_FIXTURE_PASSWORD)
+    with LegacyArchiveReader(
+        password_source, encryption_key=exact_key
+    ) as reader:
+        reader.verify()
+
+
+@pytest.mark.parametrize(
+    ("offset", "encoding", "value", "message"),
+    [
+        (18, "<H", 2, "Duplicate legacy encryption record"),
+        (38, "<i", 1, "Unsupported legacy key derivation algorithm"),
+        (42, "<H", 17, "Invalid legacy Argon2id parameters"),
+        (44, "<B", 91, "Conflicting legacy key derivation"),
+    ],
+    ids=["duplicate", "algorithm", "salt-length", "inconsistent-salt"],
+)
+def test_invalid_derivation_metadata_is_rejected_before_kdf(
+    password_source, monkeypatch, offset, encoding, value, message
+):
+    from nacl.pwhash import argon2id
+
+    raw = bytearray(password_source.read_bytes())
+    _, second = _password_record_offsets(raw)
+    struct.pack_into(encoding, raw, second + offset, value)
+    password_source.write_bytes(raw)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Argon2id was called before all headers were validated")
+
+    monkeypatch.setattr(argon2id, "kdf", forbidden)
+    with pytest.raises(ArchiveError, match=message):
+        LegacyArchiveReader(password_source, password=_FIXTURE_PASSWORD)
+
+
+def test_password_migration_requires_explicit_output_and_rejects_bad_password(
+    password_source, legacy_v3, tmp_path
+):
+    output = tmp_path / "output.tza"
+    output.write_bytes(b"retained")
+    with pytest.raises(ValueError, match="destination key"):
+        migrate_legacy_archive(
+            password_source, output, source_password=_FIXTURE_PASSWORD
+        )
+    with pytest.raises(IntegrityError, match="failed authentication"):
+        migrate_legacy_archive(
+            password_source,
+            output,
+            source_password="invalid",
+            plaintext_output=True,
+        )
+    assert output.read_bytes() == b"retained"
+    assert not list(tmp_path.glob(".tensorizer-*"))
+    with pytest.raises(ArchiveError, match="exact source key"):
+        LegacyArchiveReader(legacy_v3, password=_FIXTURE_PASSWORD)
+    with pytest.raises(ValueError, match="source key or password"):
+        LegacyArchiveReader(
+            password_source, encryption_key=_FIXTURE_KEY, password="x"
+        )
+    with pytest.raises(ValueError, match="4096 bytes"):
+        LegacyArchiveReader(password_source, password="θ" * 2049)
+
+
+def test_cli_legacy_password_file_reads_utf8_and_newline_verbatim(
+    password_source, tmp_path, capsys
+):
+    password = tmp_path / "source.pass"
+    password.write_bytes(_FIXTURE_PASSWORD.encode())
+    output = tmp_path / "output.tza"
+    args = [
+        "import-legacy",
+        str(password_source),
+        str(output),
+        "--source-password-file",
+        str(password),
+        "--plaintext-output",
+    ]
+    main(args)
+    with ArchiveReader(output) as archive:
+        assert list(archive) == ["dense", "opaque"]
+        archive.verify()
+    before = output.read_bytes()
+    password.write_bytes(_FIXTURE_PASSWORD.rstrip().encode())
+    with pytest.raises(SystemExit, match="1"):
+        main(args)
+    report = capsys.readouterr()
+    assert "failed authentication" in report.err
+    assert _FIXTURE_PASSWORD.rstrip() not in report.err
+    assert output.read_bytes() == before

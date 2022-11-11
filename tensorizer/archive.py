@@ -11,12 +11,19 @@ import threading
 import zlib
 from collections import OrderedDict
 from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
 
 import torch
 
 from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile
 from ._module import hydrate_module as _hydrate_module
+from ._prefetch import (
+    MAX_PREFETCH_WORKERS,
+    LocalSnapshot,
+    RangePrefetch,
+    coalesce_ranges,
+)
 from ._ranges import MAX_RANGE_BYTES, RangeFile
 from ._redis import open_redis_archive, put_verified_redis_archive
 from ._s3 import S3RangeFile
@@ -331,6 +338,7 @@ class ArchiveReader(Mapping):
         redis_client=None,
         timeout=DEFAULT_HTTP_TIMEOUT,
         encryption_key=None,
+        prefetch_workers=1,
     ):
         if sum((bool(http), bool(s3), bool(redis))) > 1:
             raise ValueError(
@@ -340,6 +348,17 @@ class ArchiveReader(Mapping):
             raise ValueError("An S3 client requires S3 archive transport")
         if redis_client is not None and not redis:
             raise ValueError("A Redis client requires Redis archive transport")
+        prefetch_workers = _positive_integer(
+            prefetch_workers, "Prefetch worker count"
+        )
+        if prefetch_workers > MAX_PREFETCH_WORKERS:
+            raise ValueError(
+                f"Prefetch supports at most {MAX_PREFETCH_WORKERS} workers"
+            )
+        if redis and prefetch_workers > 1:
+            raise ValueError(
+                "Prefetch supports local, HTTP, and S3 archive sources"
+            )
         self._max_tensor_bytes = _positive_integer(
             max_tensor_bytes, "Tensor byte limit"
         )
@@ -353,7 +372,7 @@ class ArchiveReader(Mapping):
             )
         else:
             file = Path(path).open("rb")
-        self._initialize(file, encryption_key)
+        self._initialize(file, encryption_key, prefetch_workers)
 
     @classmethod
     def _from_stream(cls, file, encryption_key):
@@ -362,14 +381,27 @@ class ArchiveReader(Mapping):
         reader._initialize(file, encryption_key)
         return reader
 
-    def _initialize(self, file, encryption_key):
+    def _initialize(self, file, encryption_key, prefetch_workers=1):
         self._file = file
         self._lock = threading.RLock()
+        self._prefetch_workers = prefetch_workers
+        self._prefetch_fork = None
+        self._active_prefetch = None
         try:
+            if prefetch_workers > 1:
+                self._prefetch_fork = (
+                    file.fork
+                    if isinstance(file, (HTTPRangeFile, S3RangeFile))
+                    else LocalSnapshot(file).fork
+                )
             if encryption_key is not None:
                 self._file = _encrypted_archive().EncryptedReader(
                     self._file, encryption_key
                 )
+                if self._prefetch_fork is not None:
+                    self._prefetch_fork = partial(
+                        self._file.fork, self._prefetch_fork
+                    )
             self._entries, self._metadata = read_index(self._file)
         except BaseException:
             self._file.close()
@@ -397,17 +429,25 @@ class ArchiveReader(Mapping):
 
     def _read_at(self, offset, length):
         with self._lock:
+            if self._active_prefetch is not None:
+                return self._active_prefetch.read(offset, length)
             self._file.seek(offset)
             data = self._file.read(length)
         if len(data) != length:
             raise ArchiveError("Unexpected end of archive tensor payload")
         return data
 
-    def _stored_chunks(self, info, size):
+    @staticmethod
+    def _stored_ranges(info, size):
         for start in range(0, info.stored_nbytes, size):
-            yield self._read_at(
-                info.offset + start, min(size, info.stored_nbytes - start)
+            yield (
+                info.offset + start,
+                info.offset + min(start + size, info.stored_nbytes),
             )
+
+    def _stored_chunks(self, info, size):
+        for start, stop in self._stored_ranges(info, size):
+            yield self._read_at(start, stop - start)
 
     def _decoded_chunks(self, info, size):
         size = min(size, CHUNK_BYTES)
@@ -502,9 +542,16 @@ class ArchiveReader(Mapping):
         """Check stored payloads without allocating complete tensors."""
         if isinstance(names, str):
             names = (names,)
-        for name in self if names is None else names:
-            for _ in self.iter_bytes(name):
-                pass
+        selected = self if names is None else names
+        if self._prefetch_fork is not None:
+            self._visit_payloads(selected, self._verify_tensor)
+        else:
+            for name in selected:
+                self._verify_tensor(name)
+
+    def _verify_tensor(self, name):
+        for _ in self.iter_bytes(name):
+            pass
 
     def _remote_batches(self, selected):
         group = []
@@ -522,7 +569,37 @@ class ArchiveReader(Mapping):
         if group:
             yield group, start, stop
 
+    def _visit_prefetched(self, names, visit):
+        with self._lock:
+            if self._file.closed:
+                raise ValueError("Archive reader is closed")
+            if self._active_prefetch is not None:
+                # A bulk operation may verify a tied tensor in its own callback.
+                for name in names:
+                    visit(name)
+                return
+            names = tuple(names)
+            ranges = (
+                bounds
+                for name in names
+                for bounds in self._stored_ranges(self.info(name), CHUNK_BYTES)
+            )
+            with RangePrefetch(
+                coalesce_ranges(ranges),
+                self._prefetch_fork,
+                self._prefetch_workers,
+            ) as prefetch:
+                self._active_prefetch = prefetch
+                try:
+                    for name in names:
+                        visit(name)
+                finally:
+                    self._active_prefetch = None
+
     def _visit_payloads(self, names, visit):
+        if self._prefetch_fork is not None:
+            self._visit_prefetched(names, visit)
+            return
         if not isinstance(self._file, RangeFile):
             for name in names:
                 visit(name)
@@ -660,6 +737,7 @@ def load_state_dict(
     redis_client=None,
     timeout=DEFAULT_HTTP_TIMEOUT,
     encryption_key=None,
+    prefetch_workers=1,
 ):
     """Load all tensors from an archive onto CPU."""
     with ArchiveReader(
@@ -672,6 +750,7 @@ def load_state_dict(
         redis_client=redis_client,
         timeout=timeout,
         encryption_key=encryption_key,
+        prefetch_workers=prefetch_workers,
     ) as reader:
         return reader.load_state_dict()
 

@@ -202,6 +202,30 @@ tensorizer repack https://storage.example/model.tza weights.tza weight --http
 applies to individual socket operations and defaults to 30 seconds. Writes
 remain local.
 
+### Prefetch ranges in parallel
+
+Bulk loading, verification, and meta model hydration support opt-in range
+prefetch for local, HTTP(S), and S3 archives. Pass `prefetch_workers` to
+`ArchiveReader` or `load_state_dict`, or use `--prefetch-workers` with
+`verify` and `unpack`. The default of one uses sequential reads.
+
+```python
+with ArchiveReader("https://storage.example/model.tza", http=True, prefetch_workers=3) as archive:
+    state = archive.load_state_dict(["weight", "bias"])
+```
+
+```sh
+tensorizer verify model.tza --prefetch-workers 3
+```
+
+The reader keeps requested order and at most one 1 MiB logical range per
+worker, with a limit of eight workers. It verifies each tensor after decoding
+and authenticates encrypted blocks in a separate cache per worker. Worker
+connections stay pinned to the original object ETag and, for S3, any known
+version ID. Supplied S3 clients must be safe to use from multiple threads.
+Local workers use POSIX positional reads on the original open file. Use atomic
+replacement to publish a new local archive while other readers are active.
+
 ## Read an archive directly from S3
 
 Install `tensorizer[s3]` and configure credentials and a region for the AWS
@@ -326,18 +350,20 @@ Nested containers and unmaterialized tensors require export through Tensorizer
 2.x. Its legacy Redis key layout uses a separate representation.
 [CoreWeave Tensorizer 2.x](https://github.com/coreweave/tensorizer/tree/27ecd6d44e7cad112070ce8ab2660a48213a63f0)
 
-### Import an encrypted v3 checkpoint
+### Import an encrypted checkpoint
 
 Install the `legacy-encryption` extra and supply the original 32-byte binary key
-file for a Tensorizer 2.x wire-version-3 archive using the raw-key
-XSalsa20-Poly1305 block format. Each ciphertext block is at most 2 MiB. The
-reader checks the first protected block on open, then verifies every selected
-block and the complete legacy tensor digest during migration.
+for a Tensorizer 2.x wire-version 3, 4, or 5 archive using XSalsa20-Poly1305
+blocks. Each ciphertext block is at most 2 MiB. The reader checks the first
+protected block on open, then verifies every selected block and the complete
+legacy tensor digest during migration. Encrypted wire version 5 can use the
+wide index fields for long dimensions.
 
 ```sh
 python -m pip install '.[encryption,legacy-encryption]'
 tensorizer import-legacy legacy.tensors model.tze --source-key-file legacy.key
 tensorizer import-legacy legacy.tensors rotated.tze --source-key-file legacy.key --key-file model.key
+tensorizer import-legacy legacy.tensors rotated.tze --source-password-file legacy.pass --key-file model.key
 ```
 
 Use `LegacyArchiveReader(path, encryption_key=key)` for direct reading, or
@@ -347,12 +373,22 @@ source key unless you supply a destination key. Use `--plaintext-output` or
 `plaintext_output=True` to export an unencrypted archive. That path needs only
 the `legacy-encryption` extra.
 
+For a password-derived archive, pass `LegacyArchiveReader(path, password=value)`
+or `source_password=value` to the migration API. Text values are encoded as
+UTF-8. The CLI reads the password file verbatim, including any newline. Passwords
+may contain 1 to 4,096 bytes. The reader requires one consistent set of
+Argon2id parameters across the protected tensors and derives the key once,
+with a limit of four passes and 256 MiB of memory. An exact binary source key
+can read an archive whose recorded derivation cost exceeds those limits.
+Password-based migration requires an explicit destination key or a plaintext
+export. [PyNaCl key derivation](https://pynacl.readthedocs.io/en/latest/password_hashing/)
+
 Legacy authentication covers the payload blocks. The legacy directory and
 tensor descriptors use unkeyed hashes, so obtain the checkpoint and its
-reference digest from a trusted source. Passphrase-derived archives, other
-legacy encryption modes, and encrypted wire versions 4 and 5 require export
-through Tensorizer 2.x. The reader requires an authenticated, nonempty payload
-to validate an input key. [Legacy encryption specification](https://github.com/coreweave/tensorizer/blob/27ecd6d44e7cad112070ce8ab2660a48213a63f0/docs/encryption.md)
+reference digest from a trusted source. Other encryption modes and metadata-only
+tensors with nonzero logical size require export through Tensorizer 2.x. The
+reader requires an authenticated, nonempty payload to validate an input key
+or password. [Legacy encryption specification](https://github.com/coreweave/tensorizer/blob/27ecd6d44e7cad112070ce8ab2660a48213a63f0/docs/encryption.md)
 
 ## Tests
 

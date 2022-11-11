@@ -17,6 +17,7 @@ import torch
 from ._legacy_encryption import (
     ChunkAuthentication,
     LegacySecretBox,
+    password_bytes,
     read_authentication_table,
 )
 from .archive import (
@@ -226,26 +227,22 @@ def _read_directory(file, *, decryption_requested):
     )
     if magic != _MAGIC:
         raise ArchiveError("Expected a CoreWeave Tensorizer 2.x checkpoint")
-    flags = int.from_bytes(flags_bytes, "little")
-    if flags & _ENCRYPTED:
-        raise ArchiveError(
-            "Encrypted legacy Tensorizer data must use wire version 3"
-        )
     if version not in (1, 2, 3, 4, 5):
         raise ArchiveError(
             f"Unsupported legacy Tensorizer format version {version}"
         )
-    if flags != (_VERSIONED_INDEX if version == 5 else 0) or any(reserved):
+    flags = int.from_bytes(flags_bytes, "little")
+    index_flag = _VERSIONED_INDEX if version == 5 else 0
+    encryption_flag = _ENCRYPTED if version >= 4 else 0
+    if flags not in (index_flag, index_flag | encryption_flag) or any(reserved):
         raise ArchiveError("Unsupported legacy Tensorizer header flags")
-    encrypted = version == 3
+    encrypted = version == 3 or bool(flags & _ENCRYPTED)
     if encrypted and not decryption_requested:
         raise ArchiveError(
-            "Encrypted legacy Tensorizer checkpoints require a source key"
+            "Encrypted legacy Tensorizer checkpoints require a source key or password"
         )
     if decryption_requested and not encrypted:
-        raise ArchiveError(
-            "Expected an encrypted legacy Tensorizer v3 checkpoint"
-        )
+        raise ArchiveError("Expected an encrypted legacy Tensorizer checkpoint")
     if (
         not 0 <= index_bytes <= _MAX_INDEX_BYTES
         or not _FILE_PREFIX.size + index_bytes + 8 <= size <= MAX_OFFSET
@@ -328,40 +325,53 @@ class LegacyArchiveReader(Mapping):
         *,
         max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
         encryption_key=None,
+        password=None,
     ):
+        if encryption_key is not None and password is not None:
+            raise ValueError("Choose a legacy source key or password")
+        password = password_bytes(password)
+        decryption_requested = (
+            encryption_key is not None or password is not None
+        )
         self._max_tensor_bytes = _positive_integer(
             max_tensor_bytes, "Tensor byte limit"
         )
         self._lock = threading.Lock()
         self._file = Path(path).open("rb")
+        self._decryptor = None
         try:
             self.format_version, self._records = _read_directory(
-                self._file, decryption_requested=encryption_key is not None
+                self._file, decryption_requested=decryption_requested
             )
-            self._decryptor = None
-            if encryption_key is not None:
-                self._decryptor = LegacySecretBox(encryption_key)
-                record = next(
-                    (
-                        item
-                        for item in self._records.values()
-                        if item.encryption
-                    ),
-                    None,
-                )
-                if record is None:
-                    raise IntegrityError(
-                        "Legacy encrypted checkpoint has no authenticatable tensor payload"
-                    )
-                self._read_block(
-                    record,
-                    0,
-                    0,
-                    min(record.encryption.block_bytes, record.info.nbytes),
-                )
+            if decryption_requested:
+                self._unlock(encryption_key, password)
         except BaseException:
-            self._file.close()
+            self.close()
             raise
+
+    def _unlock(self, key, password):
+        protected = (
+            record
+            for record in self._records.values()
+            if record.encryption is not None
+        )
+        first = next(protected, None)
+        if first is None:
+            raise IntegrityError(
+                "Legacy encrypted checkpoint has no authenticatable tensor payload"
+            )
+        parameters = first.encryption.password_parameters
+        if any(
+            record.encryption.password_parameters != parameters
+            for record in protected
+        ):
+            raise ArchiveError("Conflicting legacy key derivation records")
+        self._decryptor = LegacySecretBox(
+            key, password=password, parameters=parameters
+        )
+        self._read_block(
+            first, 0, 0, min(first.encryption.block_bytes, first.info.nbytes)
+        )
 
     def __len__(self):
         return len(self._records)
@@ -496,6 +506,7 @@ def migrate_legacy_archive(
     compression="raw",
     encryption_key=None,
     source_encryption_key=None,
+    source_password=None,
     plaintext_output=False,
 ):
     """Verify selected legacy tensors and preserve encryption unless overridden."""
@@ -505,6 +516,10 @@ def migrate_legacy_archive(
                 "Plaintext output cannot also have an encryption key"
             )
     elif encryption_key is None:
+        if source_password is not None:
+            raise ValueError(
+                "Password migration requires a destination key or explicit plaintext output"
+            )
         encryption_key = source_encryption_key
     source, destination = Path(source), Path(destination)
     _separate_paths(source, destination)
@@ -512,7 +527,9 @@ def migrate_legacy_archive(
         names = (names,)
     with (
         LegacyArchiveReader(
-            source, encryption_key=source_encryption_key
+            source,
+            encryption_key=source_encryption_key,
+            password=source_password,
         ) as reader,
         ArchiveWriter(
             destination, compression=compression, encryption_key=encryption_key

@@ -110,15 +110,18 @@ def make_endpoint():
         thread.join()
 
 
+@pytest.mark.parametrize("workers", [1, 3])
 def test_sdk_reads_versioned_archive_without_materializing_unselected_tensor(
-    tmp_path, make_endpoint
+    tmp_path, make_endpoint, workers
 ):
     path = tmp_path / "weights.tza"
     large = torch.zeros(2 * MAX_RANGE_BYTES + 29, dtype=torch.uint8)
     selected = torch.arange(21).reshape(3, 7)
     save_state_dict({"large": large, "selected": selected}, path)
     client, requests = make_endpoint(path.read_bytes())
-    with ArchiveReader(_VERSIONED_URI, s3=True, s3_client=client) as reader:
+    with ArchiveReader(
+        _VERSIONED_URI, s3=True, s3_client=client, prefetch_workers=workers
+    ) as reader:
         torch.testing.assert_close(reader["selected"], selected)
         large_info = reader.info("large")
         for method, _, byte_range, _ in requests:
@@ -133,6 +136,7 @@ def test_sdk_reads_versioned_archive_without_materializing_unselected_tensor(
         reader.verify(["large"])
     client.close()
     assert requests[0][0] == "HEAD"
+    assert [method for method, *_ in requests].count("HEAD") == 1
     for method, target, byte_range, condition in requests:
         assert urlsplit(target).path == f"/{_BUCKET}/folder/weights%20%231.tza"
         assert parse_qs(urlsplit(target).query) == {"versionId": [_VERSION]}
