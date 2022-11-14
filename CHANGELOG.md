@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Authenticate, read, and migrate XSalsa20-Poly1305 blocks in legacy wire
   versions 3, 4, and 5. Accept exact binary keys and bounded Argon2id password
   derivation, with an explicit output choice for password-derived inputs.
+- Read sequential XSalsa20-Poly1305 records within a configurable
+  authentication byte limit.
+- Preserve legacy metadata-only tensor descriptors when explicitly selected
+  without creating initialized weights.
 
 ## [2.12.1] - 2026-04-21
 

@@ -26,6 +26,12 @@ _FIXTURE_PASSWORD = "fixture only - θ and newline\n"
 _UPSTREAM_FIXTURE_SHA256 = (
     "d0589249ef661c349e36eaf7010c0306cc70f8969fcdb7f13fad832e91e8d845"
 )
+_UPSTREAM_SEQUENTIAL_KEY_SHA256 = (
+    "8021e73913b903f06cbf849b5783aa1d22f3fea4e31b1874d46846821bfedc7c"
+)
+_UPSTREAM_SEQUENTIAL_PASSWORD_SHA256 = (
+    "d128920a8795aa1ca6d76c23c44d79fb8c1e293abd5ddcdd7106c296b92f244c"
+)
 _UPSTREAM_CASES = {
     "v4-key": (
         4,
@@ -77,6 +83,15 @@ def password_source(tmp_path):
     )
 
 
+@pytest.fixture
+def sequential_source(tmp_path):
+    # The pinned serializer's single-message ciphertext uses its type-3
+    # XSalsa20SequentialChunk framing and passes its unmodified CPU reader.
+    return _upstream_checkpoint(
+        tmp_path, "v3-sequential-key", _UPSTREAM_SEQUENTIAL_KEY_SHA256
+    )
+
+
 def test_reads_real_pinned_upstream_encrypted_tensors(legacy_v3):
     with LegacyArchiveReader(legacy_v3, encryption_key=_FIXTURE_KEY) as reader:
         assert reader.format_version == 3
@@ -125,7 +140,7 @@ def _first_crypto_offset(raw, header=None):
         ("section length", 0, "<Q", 1 << 40, "Truncated legacy tensor header"),
         ("entry count", 8, "<H", 2, "truncated legacy encryption record"),
         ("table length", 10, "<Q", 43, "invalid legacy encrypted block table"),
-        ("algorithm", 18, "<H", 3, "unsupported legacy encryption record type"),
+        ("algorithm", 18, "<H", 4, "unsupported legacy encryption record type"),
         (
             "block size",
             20,
@@ -506,4 +521,160 @@ def test_cli_legacy_password_file_reads_utf8_and_newline_verbatim(
     report = capsys.readouterr()
     assert "failed authentication" in report.err
     assert _FIXTURE_PASSWORD.rstrip() not in report.err
+    assert output.read_bytes() == before
+
+
+def test_pinned_sequential_message_authentication_limit_and_stream_slices(
+    sequential_source, monkeypatch
+):
+    import tensorizer.legacy as legacy
+
+    original = legacy._read_exact
+    payload_reads = []
+
+    def observed(file, length, label):
+        if label == "tensor payload":
+            payload_reads.append(length)
+        return original(file, length, label)
+
+    monkeypatch.setattr(legacy, "_read_exact", observed)
+    with pytest.raises(ArchiveError, match="authentication byte limit"):
+        LegacyArchiveReader(
+            sequential_source,
+            encryption_key=_FIXTURE_KEY,
+            max_sequential_bytes=11,
+        )
+    assert not payload_reads
+
+    with LegacyArchiveReader(
+        sequential_source,
+        encryption_key=_FIXTURE_KEY,
+        max_sequential_bytes=12,
+        max_tensor_bytes=1,
+    ) as reader:
+        chunks = list(reader.iter_bytes("dense", chunk_bytes=5))
+        assert [len(data) for data in chunks] == [5, 5, 2]
+        assert b"".join(chunks) == struct.pack("<fff", 1.25, -4.5, 9.0)
+        reader.verify()
+        with pytest.raises(ArchiveError, match="materialization limit"):
+            reader.read("dense")
+    assert payload_reads == [12, 12, 12, 4]
+
+
+@pytest.mark.parametrize(
+    ("damage", "exception", "message"),
+    [
+        ("payload", IntegrityError, "failed authentication"),
+        ("hash", IntegrityError, "failed hash verification"),
+        ("truncation", ArchiveError, "invalid byte range"),
+    ],
+)
+def test_sequential_corruption_cannot_replace_output(
+    sequential_source, tmp_path, damage, exception, message
+):
+    raw = bytearray(sequential_source.read_bytes())
+    if damage == "payload":
+        with LegacyArchiveReader(
+            sequential_source, encryption_key=_FIXTURE_KEY
+        ) as reader:
+            info = reader.info("opaque")
+        raw[info.offset + info.nbytes - 1] ^= 1
+    elif damage == "hash":
+        raw[_first_crypto_offset(raw) - 1] ^= 1
+    else:
+        del raw[-9:]
+    sequential_source.write_bytes(raw)
+    if damage == "payload":
+        with LegacyArchiveReader(
+            sequential_source, encryption_key=_FIXTURE_KEY
+        ) as reader:
+            with pytest.raises(IntegrityError, match=message):
+                next(reader.iter_bytes("opaque", chunk_bytes=1))
+    output = tmp_path / "destination.tze"
+    output.write_bytes(b"keep prior")
+    with pytest.raises(exception, match=message):
+        migrate_legacy_archive(
+            sequential_source, output, source_encryption_key=_FIXTURE_KEY
+        )
+    assert output.read_bytes() == b"keep prior"
+    assert not list(tmp_path.glob(".tensorizer-*"))
+
+
+def test_sequential_rejects_a_second_encryption_method():
+    from tensorizer._legacy_encryption import read_authentication_table
+
+    # Each record advertises a distinct encryption method.
+    raw = struct.pack("<HQHQH", 2, 2, 2, 2, 3)
+    with pytest.raises(
+        ArchiveError, match="Conflicting legacy encryption methods"
+    ):
+        read_authentication_table(
+            raw, tensor_bytes=16, max_sequential_bytes=100
+        )
+
+
+def test_cli_forwards_sequential_authentication_budget(
+    sequential_source, tmp_path, capsys
+):
+    key = tmp_path / "legacy.key"
+    key.write_bytes(_FIXTURE_KEY)
+    destination = tmp_path / "modern.tza"
+    args = [
+        "import-legacy",
+        str(sequential_source),
+        str(destination),
+        "--source-key-file",
+        str(key),
+        "--plaintext-output",
+        "--max-sequential-bytes",
+    ]
+    with pytest.raises(SystemExit, match="1"):
+        main([*args, "11"])
+    assert "authentication byte limit" in capsys.readouterr().err
+    assert not destination.exists()
+    main([*args, "12"])
+    with ArchiveReader(destination) as reader:
+        assert list(reader) == ["dense", "opaque"]
+        reader.verify()
+
+
+def test_sequential_v5_password_preserves_absent_weights_in_encrypted_output(
+    tmp_path,
+):
+    pytest.importorskip("cryptography")
+    source = _upstream_checkpoint(
+        tmp_path, "v5-sequential-password", _UPSTREAM_SEQUENTIAL_PASSWORD_SHA256
+    )
+    output = tmp_path / "modern.tze"
+    try:
+        LegacyArchiveReader(source, password=_FIXTURE_PASSWORD)
+    except ArchiveError as error:
+        assert "Metadata-only legacy tensor" in str(error)
+    else:
+        pytest.fail("A metadata-only tensor was accepted without opt-in")
+    options = {
+        "source_password": _FIXTURE_PASSWORD,
+        "encryption_key": _FIXTURE_KEY,
+        "preserve_metadata": True,
+    }
+    migrate_legacy_archive(source, output, **options)
+    with ArchiveReader(output, encryption_key=_FIXTURE_KEY) as reader:
+        assert list(reader) == ["dense", "opaque", "wide_empty"]
+        torch.testing.assert_close(
+            reader["dense"], torch.tensor([1.25, -4.5, 9])
+        )
+        assert reader["wide_empty"].shape == (1 << 32, 0)
+        record = reader.state_metadata["__tensorizer_legacy__"]
+        assert record["wire_version"] == 5
+        (descriptor,) = record["metadata_only"]
+        assert (
+            descriptor["name"],
+            descriptor["shape"],
+            descriptor["nbytes"],
+        ) == ("missing", [2, 3], 24)
+    before = output.read_bytes()
+    with pytest.raises(IntegrityError, match="failed authentication"):
+        migrate_legacy_archive(
+            source, output, **{**options, "source_password": "wrong"}
+        )
     assert output.read_bytes() == before

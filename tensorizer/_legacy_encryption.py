@@ -7,15 +7,18 @@ from .format import KEY_BYTES, ArchiveError, IntegrityError
 
 _ENTRY = struct.Struct("<QH")
 _BLOCK_HEADER = struct.Struct("<Q24sQ")
+_SEQUENTIAL_HEADER = struct.Struct("<24s16s")
 _KDF_HEADER = struct.Struct("<HQQiH")
 _KEY_DERIVATION = 1
 _PARALLEL_XSALSA20 = 2
+_SEQUENTIAL_XSALSA20 = 3
 _PASSWORD_KDF = 1
 _ARGON2ID13 = 2
 _SALT_BYTES = 16
 _TAG_BYTES = 16
 _MAX_BLOCK_BYTES = 2 << 20
 _NONCE_LIMIT = 1 << 192
+DEFAULT_MAX_SEQUENTIAL_BYTES = 16 << 20
 MAX_PASSWORD_BYTES = 4096
 _MAX_KDF_PASSES = 4
 _MIN_KDF_MEMORY = 8 << 10
@@ -76,7 +79,7 @@ def _block_authentication(data, tensor_bytes, password_parameters):
     )
 
 
-def read_authentication_table(data, tensor_bytes):
+def read_authentication_table(data, tensor_bytes, max_sequential_bytes):
     if not tensor_bytes and data == b"\0\0":
         return None
     if len(data) < 2:
@@ -93,19 +96,38 @@ def read_authentication_table(data, tensor_bytes):
         end = offset + 8 + length
         if length < 2 or end > len(data):
             raise ArchiveError("Invalid legacy encryption record length")
-        if kind not in (_PARALLEL_XSALSA20, _KEY_DERIVATION):
+        if kind not in (
+            _PARALLEL_XSALSA20,
+            _SEQUENTIAL_XSALSA20,
+            _KEY_DERIVATION,
+        ):
             raise ArchiveError("Unsupported legacy encryption record type")
         if kind in records:
             raise ArchiveError("Duplicate legacy encryption record type")
         records[kind] = data[offset + _ENTRY.size : end]
         offset = end
-    if offset != len(data) or _PARALLEL_XSALSA20 not in records:
+    methods = records.keys() & {_PARALLEL_XSALSA20, _SEQUENTIAL_XSALSA20}
+    if len(methods) > 1:
+        raise ArchiveError("Conflicting legacy encryption methods")
+    if offset != len(data) or not methods:
         raise ArchiveError("Invalid legacy encrypted block table")
     parameters = (
         _password_parameters(records[_KEY_DERIVATION])
         if _KEY_DERIVATION in records
         else None
     )
+    if _SEQUENTIAL_XSALSA20 in records:
+        data = records[_SEQUENTIAL_XSALSA20]
+        if len(data) != _SEQUENTIAL_HEADER.size or not tensor_bytes:
+            raise ArchiveError("Invalid legacy sequential encryption record")
+        if tensor_bytes > max_sequential_bytes:
+            raise ArchiveError(
+                "Legacy sequential tensor exceeds its authentication byte limit"
+            )
+        nonce, tag = _SEQUENTIAL_HEADER.unpack(data)
+        return ChunkAuthentication(
+            tensor_bytes, int.from_bytes(nonce, "little"), tag, parameters
+        )
     return _block_authentication(
         records[_PARALLEL_XSALSA20], tensor_bytes, parameters
     )

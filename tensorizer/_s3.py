@@ -58,41 +58,43 @@ def _object_parameters(uri):
     return parameters
 
 
+def _open_s3_client(timeout, client, *, attempts=3, write=False):
+    check_timeout(timeout, "S3")
+    try:
+        import boto3
+        from botocore.config import Config
+        from botocore.exceptions import BotoCoreError, ClientError
+    except ImportError:
+        raise ArchiveError(
+            "S3 transport requires the tensorizer[s3] extra"
+        ) from None
+
+    if client is None:
+        options = dict(
+            connect_timeout=timeout,
+            read_timeout=timeout,
+            retries={"mode": "standard", "total_max_attempts": attempts},
+        )
+        if write:
+            options["signature_version"] = "s3v4"
+        try:
+            client = boto3.client("s3", config=Config(**options))
+        except (BotoCoreError, ClientError) as error:
+            raise ArchiveError(
+                f"S3 client initialization failed ({type(error).__name__})"
+            ) from None
+    return client, BotoCoreError, ClientError
+
+
 class S3RangeFile(RangeFile):
     """A read-only cursor over conditionally fetched S3 object ranges."""
 
     def __init__(self, uri, *, timeout=DEFAULT_RANGE_TIMEOUT, client=None):
         self._parameters = _object_parameters(uri)
-        check_timeout(timeout, "S3")
-        try:
-            import boto3
-            from botocore.config import Config
-            from botocore.exceptions import BotoCoreError, ClientError
-        except ImportError:
-            raise ArchiveError(
-                "S3 transport requires the tensorizer[s3] extra"
-            ) from None
-
-        self._sdk_error = BotoCoreError
-        self._client_error = ClientError
         self._owns_client = client is None
-        try:
-            self._client = (
-                boto3.client(
-                    "s3",
-                    config=Config(
-                        connect_timeout=timeout,
-                        read_timeout=timeout,
-                        retries={"mode": "standard", "total_max_attempts": 3},
-                    ),
-                )
-                if client is None
-                else client
-            )
-        except (BotoCoreError, ClientError) as error:
-            raise ArchiveError(
-                f"S3 client initialization failed ({type(error).__name__})"
-            ) from None
+        self._client, self._sdk_error, self._client_error = _open_s3_client(
+            timeout, client
+        )
 
         try:
             metadata = self._request("head_object")

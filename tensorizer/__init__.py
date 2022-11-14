@@ -1,5 +1,10 @@
 """Indexed PyTorch tensor archives."""
 
+from ._s3_publish import (
+    S3Publication,
+    S3PublicationCancelled,
+    publish_s3_archive,
+)
 from ._version import __version__
 from .archive import (
     ArchiveReader,
@@ -23,11 +28,14 @@ __all__ = [
     "IntegrityError",
     "LegacyArchiveReader",
     "LegacyTensorInfo",
+    "S3Publication",
+    "S3PublicationCancelled",
     "TensorInfo",
     "__version__",
     "load_state_dict",
     "migrate_legacy_archive",
     "publish_redis_archive",
+    "publish_s3_archive",
     "repack_archive",
     "save_state_dict",
 ]

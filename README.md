@@ -253,6 +253,45 @@ tensors together, one bounded request can cover their selected payloads. The
 same option works for `unpack` and `repack`, with local output paths.
 [S3 conditional reads](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-reads.html)
 
+### Publish a verified archive to S3
+
+Publish an existing local archive with a SigV4 SDK client that supports S3
+conditional writes and SHA-256 checksums. The default creates an object only
+when its key is absent. To replace an object, supply its current quoted ETag.
+[S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+
+```sh
+tensorizer publish-s3 model.tza s3://example-models/checkpoints/model.tza
+tensorizer publish-s3 model.tza s3://example-models/checkpoints/model.tza --if-match '"current-etag"'
+```
+
+```python
+from tensorizer import publish_s3_archive
+
+result = publish_s3_archive("model.tza", "s3://example-models/checkpoints/model.tza")
+print(result.sha256, result.version_id)
+```
+
+Publication copies the source to a private temporary file and verifies the
+archive before sending data. It uses a single conditional PUT through 32 MiB.
+Larger archives use multipart upload with SHA-256 checksums and a conditional
+completion request. `--multipart-threshold-mib` and `--part-size-mib` adjust
+the cutoff and target part size. The SDK request bodies stream in chunks of at
+most 1 MiB. Encrypted archives are uploaded byte for byte. Supply `--key-file`
+to verify their contents before upload.
+
+The result includes the exact byte length, raw SHA-256, ETag, part count, and
+version ID when S3 supplies one. Publication requires read permission because
+the client reads the acknowledged version back and checks its full SHA-256.
+On a post-publication verification error, the acknowledged object remains in
+place.
+
+Pass a Python event as `cancel` to stop while preparing the source or between
+multipart requests. A running SDK request can finish before cancellation takes
+effect. If multipart publication stops before completion, the publisher
+aborts the upload by its ID.
+[S3 multipart abort behavior](https://docs.aws.amazon.com/AmazonS3/latest/API/API_AbortMultipartUpload.html)
+
 ## Cache an archive in Redis
 
 Install `tensorizer[redis]` and use a URI of the form
@@ -346,18 +385,22 @@ migrate_legacy_archive("legacy.tensors", "model.tza", names=["layer.weight"])
 The key option encrypts the new archive. The legacy reader supports flat tensor
 names and module parameter or buffer paths. It normalizes root-module names
 such as `.weight` to standard state-dictionary names such as `weight`.
-Nested containers and unmaterialized tensors require export through Tensorizer
-2.x. Its legacy Redis key layout uses a separate representation.
+Nested containers require export through Tensorizer 2.x. Its legacy Redis key
+layout uses a separate representation.
 [CoreWeave Tensorizer 2.x](https://github.com/coreweave/tensorizer/tree/27ecd6d44e7cad112070ce8ab2660a48213a63f0)
 
 ### Import an encrypted checkpoint
 
 Install the `legacy-encryption` extra and supply the original 32-byte binary key
 for a Tensorizer 2.x wire-version 3, 4, or 5 archive using XSalsa20-Poly1305
-blocks. Each ciphertext block is at most 2 MiB. The reader checks the first
-protected block on open, then verifies every selected block and the complete
-legacy tensor digest during migration. Encrypted wire version 5 can use the
-wide index fields for long dimensions.
+blocks or sequential records. Each block in the block format is at most
+2 MiB. A sequential record has one tag for the whole tensor, so the reader
+authenticates it as one message before yielding bytes. Its default size limit
+is 16 MiB. Set `--max-sequential-bytes` or the Python `max_sequential_bytes`
+argument to budget for a larger message and the crypto backend's temporary
+copies. The reader checks the first protected message on open, then verifies
+the messages and complete legacy tensor digest for each selected tensor.
+Encrypted wire version 5 can use wide index fields for long dimensions.
 
 ```sh
 python -m pip install '.[encryption,legacy-encryption]'
@@ -385,10 +428,32 @@ export. [PyNaCl key derivation](https://pynacl.readthedocs.io/en/latest/password
 
 Legacy authentication covers the payload blocks. The legacy directory and
 tensor descriptors use unkeyed hashes, so obtain the checkpoint and its
-reference digest from a trusted source. Other encryption modes and metadata-only
-tensors with nonzero logical size require export through Tensorizer 2.x. The
-reader requires an authenticated, nonempty payload to validate an input key
-or password. [Legacy encryption specification](https://github.com/coreweave/tensorizer/blob/27ecd6d44e7cad112070ce8ab2660a48213a63f0/docs/encryption.md)
+reference digest from a trusted source. The reader requires an authenticated,
+nonempty payload to validate an input key or password.
+[Legacy encryption specification](https://github.com/coreweave/tensorizer/blob/27ecd6d44e7cad112070ce8ab2660a48213a63f0/docs/encryption.md)
+
+### Preserve metadata-only tensors
+
+Wire versions 4 and 5 can store a nonempty tensor's shape and dtype without
+its values. Upstream produces zero-filled CPU tensors for these records.
+Opt in with `LegacyArchiveReader(path, preserve_metadata=True)` to get
+PyTorch meta tensors for these descriptors. Their `info(name).metadata_only`
+field is true and `info(name).stored_nbytes` is zero. Empty shapes with zero
+logical bytes remain ordinary empty tensors.
+
+```sh
+tensorizer import-legacy legacy.tensors model.tza --preserve-metadata
+```
+
+Migration verifies the metadata-only record headers and stores selected
+descriptors in `archive.state_metadata["__tensorizer_legacy__"]`. Its
+`metadata_only` list contains the name, dtype, shape, logical byte length, and
+legacy digest for each descriptor, alongside the source `wire_version`.
+The destination tensor table contains only tensors with serialized values
+and ordinary empty tensors. Applications loading model weights must supply
+values for the metadata-only names. Use `preserve_metadata=True` in
+`migrate_legacy_archive` to request the same behavior in Python.
+[PyTorch meta device](https://pytorch.org/docs/stable/meta.html)
 
 ## Tests
 

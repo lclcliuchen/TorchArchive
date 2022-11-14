@@ -11,6 +11,11 @@ from pathlib import Path
 import torch
 
 from ._http import DEFAULT_HTTP_TIMEOUT
+from ._s3_publish import (
+    DEFAULT_MULTIPART_THRESHOLD,
+    DEFAULT_PART_SIZE,
+    publish_s3_archive,
+)
 from ._version import __version__
 from .archive import (
     ArchiveReader,
@@ -171,8 +176,24 @@ def _publish_redis(args):
     print("Published verified Redis archive")
 
 
+def _publish_s3(args):
+    result = publish_s3_archive(
+        args.source,
+        args.destination,
+        if_match=args.if_match,
+        multipart_threshold=args.multipart_threshold_mib << 20,
+        part_size=args.part_size_mib << 20,
+        timeout=args.timeout,
+        encryption_key=_key_file(args.key_file),
+    )
+    print(json.dumps(asdict(result)))
+
+
 def _import_legacy(args):
-    from ._legacy_encryption import MAX_PASSWORD_BYTES
+    from ._legacy_encryption import (
+        DEFAULT_MAX_SEQUENTIAL_BYTES,
+        MAX_PASSWORD_BYTES,
+    )
     from .legacy import migrate_legacy_archive
 
     password = None
@@ -192,6 +213,12 @@ def _import_legacy(args):
         ),
         source_password=password,
         plaintext_output=args.plaintext_output,
+        preserve_metadata=args.preserve_metadata,
+        max_sequential_bytes=(
+            DEFAULT_MAX_SEQUENTIAL_BYTES
+            if args.max_sequential_bytes is None
+            else args.max_sequential_bytes
+        ),
     )
 
 
@@ -232,6 +259,17 @@ def main(argv=None):
     legacy.add_argument("destination", type=Path)
     legacy.add_argument("names", nargs="*")
     legacy.add_argument("--compression", choices=CODECS, default="raw")
+    legacy.add_argument(
+        "--preserve-metadata",
+        action="store_true",
+        help="preserve metadata-only tensor descriptors without creating weights",
+    )
+    legacy.add_argument(
+        "--max-sequential-bytes",
+        type=int,
+        metavar="BYTES",
+        help="authentication byte limit for one sequentially encrypted tensor (default: 16 MiB)",
+    )
     legacy_source = legacy.add_mutually_exclusive_group()
     legacy_source.add_argument(
         "--source-key-file",
@@ -265,6 +303,32 @@ def main(argv=None):
     _timeout_option(publish)
     _key_option(publish)
     publish.set_defaults(run=_publish_redis)
+
+    publish_s3 = commands.add_parser(
+        "publish-s3", help="conditionally publish and verify an archive in S3"
+    )
+    publish_s3.add_argument("source", type=Path)
+    publish_s3.add_argument("destination")
+    publish_s3.add_argument(
+        "--if-match", metavar="ETAG", help="replace only a matching object ETag"
+    )
+    publish_s3.add_argument(
+        "--multipart-threshold-mib",
+        type=int,
+        default=DEFAULT_MULTIPART_THRESHOLD >> 20,
+        metavar="MIB",
+        help="use multipart above this archive size (default: %(default)s MiB)",
+    )
+    publish_s3.add_argument(
+        "--part-size-mib",
+        type=int,
+        default=DEFAULT_PART_SIZE >> 20,
+        metavar="MIB",
+        help="target multipart part size (default: %(default)s MiB)",
+    )
+    _timeout_option(publish_s3)
+    _key_option(publish_s3)
+    publish_s3.set_defaults(run=_publish_s3)
 
     listing = commands.add_parser(
         "list", help="inspect the index without reading tensors"
