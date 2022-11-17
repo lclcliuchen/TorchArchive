@@ -1,0 +1,654 @@
+"""Atomically published collections of independently indexed tensor archives."""
+
+import copy
+import errno
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import tempfile
+import threading
+from collections import OrderedDict
+from collections.abc import Mapping
+from contextlib import closing, contextmanager, suppress
+from dataclasses import dataclass
+from itertools import groupby
+from pathlib import Path
+
+from .archive import (
+    CHUNK_BYTES,
+    DEFAULT_MAX_TENSOR_BYTES,
+    ArchiveReader,
+    ArchiveWriter,
+    _encrypted_archive,
+    _positive_integer,
+    _write,
+)
+from .format import (
+    CODECS,
+    ENCRYPTED_MAGIC,
+    MAX_INDEX_BYTES,
+    MAX_OFFSET,
+    ArchiveError,
+    IntegrityError,
+    _finite_float,
+    _no_duplicate_fields,
+    _reject_constant,
+    check_name,
+    state_metadata,
+    tensor_nbytes,
+)
+
+_FORMAT = "tensorizer-shards"
+_VERSION = 1
+_PREFIX = ".tensorizer-shards-"
+_DIRECTORY = re.compile(r"\.tensorizer-shards-[a-z0-9_]{8}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+class ShardPublicationCancelled(ArchiveError):
+    """A sharded archive was cancelled before its manifest was published."""
+
+
+@dataclass(frozen=True, slots=True)
+class ShardTensorInfo:
+    """Expected tensor identity and its shard in the checkpoint manifest."""
+
+    name: str
+    dtype: str
+    shape: tuple[int, ...]
+    nbytes: int
+    sha256: str
+    shard: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Shard:
+    file: str
+    size: int
+    sha256: str
+    tensors: tuple[ShardTensorInfo, ...]
+
+
+def _cancel_if_requested(cancel):
+    if cancel is not None and cancel.is_set():
+        raise ShardPublicationCancelled(
+            "Sharded archive publication was cancelled"
+        )
+
+
+def _filename(number, encrypted):
+    return f"shard-{number:05d}.{'tze' if encrypted else 'tza'}"
+
+
+def _sha256(value):
+    if not isinstance(value, str) or _SHA256.fullmatch(value) is None:
+        raise ArchiveError("Invalid SHA-256 in shard manifest")
+    return value
+
+
+def _regular_file(path, *, directory_fd=None):
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    options = {} if directory_fd is None else {"dir_fd": directory_fd}
+    initial = os.stat(path, follow_symlinks=False, **options)
+    if not stat.S_ISREG(initial.st_mode):
+        raise ArchiveError("Sharded archives require regular files")
+    descriptor = os.open(path, flags, **options)
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ArchiveError("Sharded archives require regular files")
+        if _identity(metadata) != _identity(initial):
+            raise IntegrityError("Shard archive file changed during open")
+        return os.fdopen(descriptor, "rb"), metadata
+    except BaseException:
+        with suppress(OSError):
+            os.close(descriptor)
+        raise
+
+
+def _identity(metadata):
+    return metadata.st_dev, metadata.st_ino
+
+
+def _revision(metadata):
+    return _identity(metadata), metadata.st_size, metadata.st_mtime_ns
+
+
+class _ShardDirectory:
+    """Keep a stable directory handle for independent safe shard opens."""
+
+    def __init__(self, path):
+        self.path = path
+        self._descriptor = None
+        metadata = path.lstat()
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise ArchiveError("Shard manifest requires a real shard directory")
+        self._identity = _identity(metadata)
+        if os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY"):
+            flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+            descriptor = os.open(path, flags)
+            if _identity(os.fstat(descriptor)) != self._identity:
+                os.close(descriptor)
+                raise IntegrityError("Shard directory changed during open")
+            self._descriptor = descriptor
+
+    def open(self, name):
+        if self._descriptor is not None:
+            return _regular_file(name, directory_fd=self._descriptor)
+        metadata = self.path.lstat()
+        if (
+            not stat.S_ISDIR(metadata.st_mode)
+            or _identity(metadata) != self._identity
+        ):
+            raise IntegrityError("Shard directory changed since it was opened")
+        file, info = _regular_file(self.path / name)
+        try:
+            if _identity(self.path.lstat()) != self._identity:
+                raise IntegrityError("Shard directory changed during file open")
+        except BaseException:
+            file.close()
+            raise
+        return file, info
+
+    def close(self):
+        if self._descriptor is not None:
+            os.close(self._descriptor)
+            self._descriptor = None
+
+    def __del__(self):
+        with suppress(OSError):
+            self.close()
+
+
+def _file_digest(file, metadata, cancel=None):
+    revision = _revision(metadata)
+    digest = hashlib.sha256()
+    remaining = metadata.st_size
+    while remaining:
+        _cancel_if_requested(cancel)
+        width = min(remaining, CHUNK_BYTES)
+        data = file.read(width)
+        if len(data) != width:
+            raise IntegrityError("Truncated shard file")
+        digest.update(data)
+        remaining -= width
+    if _revision(os.fstat(file.fileno())) != revision:
+        raise IntegrityError("Shard changed during SHA-256 verification")
+    return digest.hexdigest()
+
+
+def _decode_manifest(data, encrypted):
+    try:
+        raw = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_no_duplicate_fields,
+            parse_constant=_reject_constant,
+            parse_float=_finite_float,
+        )
+    except (UnicodeError, ValueError, RecursionError) as error:
+        raise ArchiveError(f"Invalid shard manifest: {error}") from error
+    if not isinstance(raw, dict) or raw.keys() != {
+        "format",
+        "version",
+        "directory",
+        "encrypted",
+        "max_shard_bytes",
+        "state_metadata",
+        "shards",
+    }:
+        raise ArchiveError("Invalid shard manifest fields")
+    if (
+        raw["format"] != _FORMAT
+        or type(raw["version"]) is not int
+        or raw["version"] != _VERSION
+    ):
+        raise ArchiveError("Unsupported shard manifest format or version")
+    if raw["encrypted"] is not encrypted:
+        raise ArchiveError(
+            "Shard manifest encryption flag disagrees with its framing"
+        )
+    directory, limit = raw["directory"], raw["max_shard_bytes"]
+    if (
+        not isinstance(directory, str)
+        or _DIRECTORY.fullmatch(directory) is None
+    ):
+        raise ArchiveError("Unsafe shard directory name")
+    if type(limit) is not int or not 0 < limit <= MAX_OFFSET:
+        raise ArchiveError("Invalid shard byte budget")
+    if not isinstance(raw["shards"], list):
+        raise ArchiveError("Shard manifest entries must be a list")
+
+    shards, seen = {}, set()
+    previous_bytes = None
+    for number, item in enumerate(raw["shards"], start=1):
+        if not isinstance(item, dict) or item.keys() != {
+            "file",
+            "size",
+            "sha256",
+            "tensors",
+        }:
+            raise ArchiveError("Invalid shard entry fields")
+        filename = item["file"]
+        if filename != _filename(number, encrypted):
+            raise ArchiveError(
+                "Shard file names must match their declared ordering"
+            )
+        size = item["size"]
+        if type(size) is not int or not 0 < size <= MAX_OFFSET:
+            raise ArchiveError("Invalid shard file size")
+        if not isinstance(item["tensors"], list) or not item["tensors"]:
+            raise ArchiveError("Each shard must declare a nonempty tensor list")
+
+        tensors = []
+        for item_tensor in item["tensors"]:
+            if not isinstance(item_tensor, dict) or item_tensor.keys() != {
+                "name",
+                "dtype",
+                "shape",
+                "nbytes",
+                "sha256",
+            }:
+                raise ArchiveError("Invalid shard tensor entry fields")
+            name = check_name(item_tensor["name"])
+            if name in seen:
+                raise ArchiveError(
+                    f"Duplicate tensor name {name!r} in shard manifest"
+                )
+            seen.add(name)
+            dtype, shape = item_tensor["dtype"], item_tensor["shape"]
+            nbytes = tensor_nbytes(dtype, shape)
+            if (
+                type(item_tensor["nbytes"]) is not int
+                or nbytes != item_tensor["nbytes"]
+            ):
+                raise ArchiveError(
+                    f"Shard tensor length disagrees with shape for {name!r}"
+                )
+            tensors.append(
+                ShardTensorInfo(
+                    name,
+                    dtype,
+                    tuple(shape),
+                    nbytes,
+                    _sha256(item_tensor["sha256"]),
+                    filename,
+                )
+            )
+        total = sum(tensor.nbytes for tensor in tensors)
+        if total > limit or (
+            previous_bytes is not None
+            and previous_bytes + tensors[0].nbytes <= limit
+        ):
+            raise ArchiveError(
+                "Shard tensor placement disagrees with the byte budget"
+            )
+        previous_bytes = total
+        shards[filename] = _Shard(
+            filename, size, _sha256(item["sha256"]), tuple(tensors)
+        )
+    return directory, state_metadata(raw["state_metadata"]), shards
+
+
+def _manifest(path, key):
+    file, _ = _regular_file(path)
+    with file:
+        encrypted = file.read(len(ENCRYPTED_MAGIC)) == ENCRYPTED_MAGIC
+        file.seek(0)
+        if encrypted != (key is not None):
+            raise ArchiveError(
+                "Shard manifest encryption requires the matching key option"
+            )
+        if encrypted:
+            with closing(
+                _encrypted_archive().EncryptedReader(file, key)
+            ) as reader:
+                if reader.seek(0, os.SEEK_END) > MAX_INDEX_BYTES:
+                    raise ArchiveError("Shard manifest exceeds its size limit")
+                reader.seek(0)
+                data = reader.read(MAX_INDEX_BYTES + 1)
+        else:
+            data = file.read(MAX_INDEX_BYTES + 1)
+        if len(data) > MAX_INDEX_BYTES:
+            raise ArchiveError("Shard manifest exceeds its size limit")
+    return _decode_manifest(data, encrypted)
+
+
+@contextmanager
+def _verified_shard(directory, shard, key, max_tensor_bytes):
+    file, metadata = directory.open(shard.file)
+    with file:
+        if (
+            metadata.st_size != shard.size
+            or _file_digest(file, metadata) != shard.sha256
+        ):
+            raise IntegrityError(
+                f"Shard file {shard.file!r} failed size or SHA-256 verification"
+            )
+        file.seek(0)
+        with ArchiveReader._from_stream(file, key) as reader:
+            if reader.state_metadata is not None:
+                raise IntegrityError(
+                    f"Shard file {shard.file!r} contains unexpected module metadata"
+                )
+            if tuple(reader) != tuple(tensor.name for tensor in shard.tensors):
+                raise IntegrityError(
+                    f"Shard file {shard.file!r} contains a different tensor order"
+                )
+            for expected in shard.tensors:
+                actual = reader.info(expected.name)
+                if (
+                    actual.dtype,
+                    actual.shape,
+                    actual.nbytes,
+                    actual.sha256,
+                ) != (
+                    expected.dtype,
+                    expected.shape,
+                    expected.nbytes,
+                    expected.sha256,
+                ):
+                    raise IntegrityError(
+                        f"Shard tensor {expected.name!r} disagrees with its manifest"
+                    )
+            reader._max_tensor_bytes = max_tensor_bytes
+            yield reader
+
+
+class ShardedArchiveReader(Mapping):
+    """Read verified shards with one shard file open per bulk reader operation."""
+
+    def __init__(
+        self,
+        manifest,
+        *,
+        encryption_key=None,
+        max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
+    ):
+        self._limit = _positive_integer(max_tensor_bytes, "Tensor byte limit")
+        path = Path(manifest)
+        directory, self._metadata, self._shards = _manifest(
+            path, encryption_key
+        )
+        self._entries = {
+            tensor.name: tensor
+            for shard in self._shards.values()
+            for tensor in shard.tensors
+        }
+        self._key = encryption_key
+        self._directory = _ShardDirectory(path.parent / directory)
+        self._lock = threading.RLock()
+        self._closed = False
+
+    def __iter__(self):
+        return iter(self._entries)
+
+    def __len__(self):
+        return len(self._entries)
+
+    def __contains__(self, name):
+        return name in self._entries
+
+    def __getitem__(self, name):
+        return self.read(name)
+
+    def info(self, name):
+        """Return the tensor's expected metadata and shard name."""
+        return self._entries[name]
+
+    @property
+    def state_metadata(self):
+        return copy.deepcopy(self._metadata)
+
+    @property
+    def shard_files(self):
+        return tuple(
+            self._directory.path / filename for filename in self._shards
+        )
+
+    @contextmanager
+    def _open(self, filename):
+        with self._lock:
+            if self._closed:
+                raise ValueError("Sharded archive reader is closed")
+            with _verified_shard(
+                self._directory, self._shards[filename], self._key, self._limit
+            ) as archive:
+                yield archive
+
+    def read(self, name):
+        """Materialize one verified tensor on CPU."""
+        with self._open(self.info(name).shard) as archive:
+            return archive.read(name)
+
+    def iter_bytes(self, name, *, chunk_bytes=CHUNK_BYTES):
+        """Stream a tensor directly from its verified shard."""
+        with self._open(self.info(name).shard) as archive:
+            yield from archive.iter_bytes(name, chunk_bytes=chunk_bytes)
+
+    def _groups(self, names):
+        if isinstance(names, str):
+            names = (names,)
+        return groupby(
+            self if names is None else names,
+            key=lambda name: self.info(name).shard,
+        )
+
+    def verify(self, names=None):
+        """Verify the selected tensors without materializing them."""
+        for filename, group in self._groups(names):
+            with self._open(filename) as archive:
+                archive.verify(group)
+
+    def load_state_dict(self, names=None):
+        """Load the selected tensors and their global PyTorch module metadata."""
+        state = OrderedDict()
+        for filename, group in self._groups(names):
+            with self._open(filename) as archive:
+                state.update(archive.load_state_dict(group))
+        if self._metadata is not None:
+            state._metadata = self.state_metadata
+        return state
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            self._directory.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+
+
+def _pack(archive, names, budget, cancel):
+    if isinstance(names, str):
+        names = (names,)
+    groups, current, used, seen = [], [], 0, set()
+    for name in archive if names is None else names:
+        _cancel_if_requested(cancel)
+        if name in seen:
+            raise ArchiveError(f"Tensor {name!r} was selected more than once")
+        seen.add(name)
+        info = archive.info(name)
+        if info.nbytes > budget:
+            raise ArchiveError(f"Tensor {name!r} exceeds the shard byte budget")
+        if current and used + info.nbytes > budget:
+            groups.append(current)
+            current, used = [], 0
+        current.append(info)
+        used += info.nbytes
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _chunks(archive, name, cancel):
+    for chunk in archive.iter_bytes(name, verify=False):
+        _cancel_if_requested(cancel)
+        yield chunk
+
+
+def _write_shard(path, archive, inputs, compression, key, cancel):
+    with ArchiveWriter(
+        path, compression=compression, encryption_key=key
+    ) as writer:
+        for info in inputs:
+            _cancel_if_requested(cancel)
+            writer._check_entry(info.name)
+            writer._append(
+                info.name,
+                info.dtype,
+                info.shape,
+                info.nbytes,
+                _chunks(archive, info.name, cancel),
+                expected_sha256=info.sha256,
+            )
+    file, metadata = _regular_file(path)
+    with file:
+        digest = _file_digest(file, metadata, cancel)
+    return {
+        "file": path.name,
+        "size": metadata.st_size,
+        "sha256": digest,
+        "tensors": [
+            {
+                "name": info.name,
+                "dtype": info.dtype,
+                "shape": info.shape,
+                "nbytes": info.nbytes,
+                "sha256": info.sha256,
+            }
+            for info in inputs
+        ],
+    }
+
+
+def _write_manifest(file, data, key):
+    encoded = json.dumps(
+        data,
+        ensure_ascii=True,
+        separators=(",", ":"),
+        sort_keys=True,
+        allow_nan=False,
+    ).encode("ascii")
+    if len(encoded) > MAX_INDEX_BYTES:
+        raise ArchiveError("Shard manifest exceeds its size limit")
+    if key is None:
+        _write(file, encoded)
+    else:
+        encrypted = _encrypted_archive().EncryptedWriter(file, key)
+        _write(encrypted, encoded)
+        encrypted.finish()
+    file.flush()
+    os.fsync(file.fileno())
+
+
+def _still_published(staged, destination):
+    if staged is None:
+        return False
+    try:
+        return staged.samefile(destination)
+    except FileNotFoundError:
+        return False
+
+
+def _sync_directory(path):
+    if not hasattr(os, "O_DIRECTORY"):
+        return
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    except OSError as error:
+        if error.errno not in (errno.EINVAL, errno.ENOTSUP):
+            raise
+    finally:
+        os.close(descriptor)
+
+
+def split_archive(
+    source,
+    manifest,
+    *,
+    max_shard_bytes,
+    names=None,
+    compression="raw",
+    source_encryption_key=None,
+    destination_encryption_key=None,
+    cancel=None,
+):
+    """Split an archive without materializing tensors; publish a new manifest."""
+    budget = _positive_integer(max_shard_bytes, "Shard byte budget")
+    if budget > MAX_OFFSET:
+        raise ValueError(
+            "Shard byte budget exceeds the signed file length limit"
+        )
+    if compression not in CODECS:
+        raise ValueError(f"Compression must be one of {CODECS}")
+    if cancel is not None and not callable(getattr(cancel, "is_set", None)):
+        raise TypeError(
+            "Shard cancellation requires an event with an is_set method"
+        )
+    _cancel_if_requested(cancel)
+    manifest = Path(manifest)
+    if os.path.lexists(manifest):
+        raise FileExistsError(f"Shard manifest already exists: {manifest}")
+    key = (
+        source_encryption_key
+        if destination_encryption_key is None
+        else destination_encryption_key
+    )
+    source_file, _ = _regular_file(source)
+    with (
+        source_file,
+        ArchiveReader._from_stream(
+            source_file, source_encryption_key
+        ) as archive,
+    ):
+        groups = _pack(archive, names, budget, cancel)
+        directory = Path(tempfile.mkdtemp(prefix=_PREFIX, dir=manifest.parent))
+        staged = None
+        try:
+            data = {
+                "format": _FORMAT,
+                "version": _VERSION,
+                "directory": directory.name,
+                "encrypted": key is not None,
+                "max_shard_bytes": budget,
+                "state_metadata": archive.state_metadata,
+                "shards": [
+                    _write_shard(
+                        directory / _filename(number, key is not None),
+                        archive,
+                        inputs,
+                        compression,
+                        key,
+                        cancel,
+                    )
+                    for number, inputs in enumerate(groups, start=1)
+                ],
+            }
+            with tempfile.NamedTemporaryFile(
+                mode="w+b", dir=directory, prefix=".manifest-", delete=False
+            ) as output:
+                staged = Path(output.name)
+                _write_manifest(output, data, key)
+            _sync_directory(directory)
+            _sync_directory(manifest.parent)
+            _cancel_if_requested(cancel)
+            os.link(staged, manifest)
+            _sync_directory(manifest.parent)
+        except BaseException:
+            if _still_published(staged, manifest):
+                with suppress(OSError):
+                    staged.unlink()
+            else:
+                shutil.rmtree(directory)
+            raise
+        with suppress(OSError):
+            staged.unlink()
+    return manifest

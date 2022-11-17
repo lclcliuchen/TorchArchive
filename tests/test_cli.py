@@ -6,7 +6,12 @@ from pathlib import Path
 import pytest
 import torch
 
-from tensorizer import ArchiveReader, save_state_dict
+from tensorizer import (
+    ArchiveReader,
+    LegacyArchiveReader,
+    ShardedArchiveReader,
+    save_state_dict,
+)
 from tensorizer.cli import main
 
 
@@ -79,3 +84,24 @@ def test_module_command_entrypoint():
         text=True,
     )
     assert result.stdout.strip() == "tensorizer 3.0.0a1"
+
+
+def test_cli_exports_legacy_and_verifies_sharded_archive(tmp_path, capsys):
+    source = tmp_path / "source.tza"
+    destination = tmp_path / "checkpoint.tensors"
+    manifest = tmp_path / "model.shards"
+    weights = {"first": torch.arange(3), "second": torch.ones(5)}
+    save_state_dict(weights, source)
+    main(["export-legacy", str(source), str(destination)])
+    with LegacyArchiveReader(destination) as reader:
+        reader.verify()
+        for name, tensor in weights.items():
+            torch.testing.assert_close(reader.read(name), tensor)
+    main(
+        ["split-archive", str(source), str(manifest), "--max-shard-bytes", "24"]
+    )
+    main(["verify-shards", str(manifest)])
+    assert json.loads(capsys.readouterr().out) == {"verified": 2, "shards": 2}
+    with ShardedArchiveReader(manifest) as reader:
+        for name, tensor in weights.items():
+            torch.testing.assert_close(reader[name], tensor)

@@ -25,7 +25,7 @@ from .archive import (
     repack_archive,
     save_state_dict,
 )
-from .format import CODECS, KEY_BYTES
+from .format import CODECS, KEY_BYTES, MAX_INDEX_BYTES
 
 
 def _key_file(path, *, output=None):
@@ -222,6 +222,72 @@ def _import_legacy(args):
     )
 
 
+def _export_legacy(args):
+    from .legacy_export import export_legacy_archive
+
+    paths = None
+    if args.tensor_paths is not None:
+        _separate_paths(args.tensor_paths, args.destination)
+        with args.tensor_paths.open("rb") as stream:
+            document = stream.read(MAX_INDEX_BYTES + 1)
+        if len(document) > MAX_INDEX_BYTES:
+            raise ValueError(
+                "Tensor path document exceeds the index byte limit"
+            )
+        paths = json.loads(document)
+        if not isinstance(paths, dict):
+            raise ValueError(
+                "Tensor paths must be an object mapping tensor names to paths"
+            )
+    export_legacy_archive(
+        args.source,
+        args.destination,
+        names=args.names or None,
+        tensor_paths=paths,
+        source_encryption_key=_key_file(args.key_file, output=args.destination),
+        encryption_key=_key_file(args.output_key_file, output=args.destination),
+        plaintext_output=args.plaintext_output,
+        preserve_metadata=args.preserve_metadata,
+        http=args.http,
+        s3=args.s3,
+        redis=args.redis,
+        timeout=args.timeout,
+    )
+
+
+def _split(args):
+    from .shards import split_archive
+
+    split_archive(
+        args.source,
+        args.manifest,
+        max_shard_bytes=args.max_shard_bytes,
+        names=args.names or None,
+        compression=args.compression,
+        source_encryption_key=_key_file(args.key_file, output=args.manifest),
+        destination_encryption_key=_key_file(
+            args.output_key_file, output=args.manifest
+        ),
+    )
+
+
+def _verify_shards(args):
+    from .shards import ShardedArchiveReader
+
+    with ShardedArchiveReader(
+        args.manifest, encryption_key=_key_file(args.key_file)
+    ) as reader:
+        reader.verify(args.names or None)
+        print(
+            json.dumps(
+                {
+                    "verified": len(args.names or reader),
+                    "shards": len(reader.shard_files),
+                }
+            )
+        )
+
+
 def _key_option(parser):
     parser.add_argument(
         "--key-file",
@@ -291,6 +357,60 @@ def main(argv=None):
         help="write an unencrypted archive",
     )
     legacy.set_defaults(run=_import_legacy)
+
+    legacy_export = commands.add_parser(
+        "export-legacy", help="write a Tensorizer wire v5 checkpoint"
+    )
+    _archive_input(legacy_export, "source")
+    legacy_export.add_argument("destination", type=Path)
+    legacy_export.add_argument("names", nargs="*")
+    legacy_export.add_argument(
+        "--tensor-paths",
+        type=Path,
+        help="JSON mapping of tensor names to legacy path components",
+    )
+    legacy_export.add_argument("--preserve-metadata", action="store_true")
+    output = legacy_export.add_mutually_exclusive_group()
+    output.add_argument(
+        "--output-key-file",
+        type=Path,
+        help="32-byte key for the legacy archive",
+    )
+    output.add_argument(
+        "--plaintext-output",
+        action="store_true",
+        help="write an unencrypted checkpoint",
+    )
+    legacy_export.set_defaults(run=_export_legacy)
+
+    split = commands.add_parser(
+        "split-archive", help="write indexed shards and a new manifest"
+    )
+    split.add_argument("source", type=Path)
+    split.add_argument("manifest", type=Path)
+    split.add_argument("names", nargs="*")
+    split.add_argument(
+        "--max-shard-bytes",
+        type=int,
+        required=True,
+        help="uncompressed bytes per shard",
+    )
+    split.add_argument("--compression", choices=CODECS, default="raw")
+    _key_option(split)
+    split.add_argument(
+        "--output-key-file",
+        type=Path,
+        help="32-byte key for the manifest and shards",
+    )
+    split.set_defaults(run=_split)
+
+    verify_shards = commands.add_parser(
+        "verify-shards", help="verify a manifest and tensor payloads"
+    )
+    verify_shards.add_argument("manifest", type=Path)
+    verify_shards.add_argument("names", nargs="*")
+    _key_option(verify_shards)
+    verify_shards.set_defaults(run=_verify_shards)
 
     publish = commands.add_parser(
         "publish-redis", help="cache a verified archive in Redis"

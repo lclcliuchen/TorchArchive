@@ -20,6 +20,13 @@ from .legacy import (
     LegacyTensorInfo,
     migrate_legacy_archive,
 )
+from .legacy_export import export_legacy_archive
+from .shards import (
+    ShardedArchiveReader,
+    ShardPublicationCancelled,
+    ShardTensorInfo,
+    split_archive,
+)
 
 __all__ = [
     "ArchiveError",
@@ -30,12 +37,17 @@ __all__ = [
     "LegacyTensorInfo",
     "S3Publication",
     "S3PublicationCancelled",
+    "ShardPublicationCancelled",
+    "ShardTensorInfo",
+    "ShardedArchiveReader",
     "TensorInfo",
     "__version__",
+    "export_legacy_archive",
     "load_state_dict",
     "migrate_legacy_archive",
     "publish_redis_archive",
     "publish_s3_archive",
     "repack_archive",
     "save_state_dict",
+    "split_archive",
 ]

@@ -117,6 +117,47 @@ Omit `names` to copy every tensor in index order. An explicit selection determin
 the output order and verifies only selected payloads. The destination must be
 separate from the source.
 
+## Split a checkpoint into independently readable shards
+
+`split_archive` streams tensors from a local archive into native indexed
+shards. Each shard fits its uncompressed payload budget, and tensor order
+determines placement. A tensor must fit in one shard. The total file size also
+includes the archive index, framing, and any compression overhead.
+
+```python
+from tensorizer.shards import ShardedArchiveReader, split_archive
+
+split_archive("model.tza", "model.tzm", max_shard_bytes=64 << 20, compression="zlib")
+with ShardedArchiveReader("model.tzm") as checkpoint:
+    checkpoint.verify(["weight"])
+    state = checkpoint.load_state_dict(["weight", "bias"])
+```
+
+```sh
+tensorizer split-archive model.tza model.tzm --max-shard-bytes 67108864 --compression zlib
+tensorizer verify-shards model.tzm weight bias
+```
+
+Both commands accept selected tensor names as positional arguments.
+`split-archive --key-file` opens an encrypted source and
+`--output-key-file` sets a new destination key. Use `verify-shards --key-file`
+for encrypted checkpoints.
+
+The manifest records each shard's exact file size and SHA-256, its tensor
+order and metadata, and the checkpoint's module metadata. The reader opens
+only the shards selected by the request. It checks each opened shard against
+the manifest and verifies selected tensors as it reads them. Use
+`checkpoint.shard_files` to open any member separately with `ArchiveReader`.
+Keep the manifest and its sibling generation directory together when moving a
+checkpoint.
+
+Publication installs the manifest with an atomic hard link and a
+create-only destination rule. Use a filesystem with hard-link support.
+`cancel` accepts an event and discards incomplete shards before publication.
+Encrypted source archives carry their key to the destination by default.
+Set `destination_encryption_key` to rotate the key or encrypt plaintext
+input. The resulting manifest and all shards use the same key.
+
 ## Command line
 
 ```sh
@@ -454,6 +495,46 @@ and ordinary empty tensors. Applications loading model weights must supply
 values for the metadata-only names. Use `preserve_metadata=True` in
 `migrate_legacy_archive` to request the same behavior in Python.
 [PyTorch meta device](https://pytorch.org/docs/stable/meta.html)
+
+## Export a Tensorizer wire v5 checkpoint
+
+```sh
+tensorizer export-legacy model.tza checkpoint.tensors weight bias
+```
+
+`export_legacy_archive("model.tza", "checkpoint.tensors")` streams an indexed
+archive into a checkpoint readable by CoreWeave's wire v5 reader. It verifies
+each selected source tensor, writes legacy checksums, and replaces the local
+destination only after the complete export succeeds. Use `names=` to select
+records and pass `http=True`, `s3=True`, or `redis=True` for a remote source.
+[Upstream writer and reader](https://github.com/coreweave/tensorizer/blob/27ecd6d44e7cad112070ce8ab2660a48213a63f0/tensorizer/serialization.py)
+
+Dotted names are literal by default. Pass
+`tensor_paths={"layer.0.weight": ["layer", 0, "weight"]}` to place selected
+tensors in upstream mappings and sequences. Sequence indexes must be
+consecutive from zero. Each branch uses one key type and each leaf has a
+unique path. The CLI accepts the same mapping as a JSON file through
+`--tensor-paths`. The file contains a state dictionary, whose wire
+representation has no fields for the indexed archive's module version metadata.
+
+Metadata-only records imported from a legacy checkpoint can be exported as
+zero-byte descriptors with `preserve_metadata=True`. Upstream fills their
+values with zeros when loading to CPU. This option preserves the wire
+descriptors, so select only materialized tensors if downstream training
+expects usable weights. Wire v5 requires at least one tensor, and the
+upstream reader rejects zero-byte records with opaque dtypes such as
+`bfloat16`.
+
+Install `tensorizer[legacy-encryption]` for raw-key encrypted output with
+2 MiB XSalsa20-Poly1305 blocks. An encrypted indexed source retains
+encryption with its source key by default. Set `encryption_key=` to choose a
+different raw destination key, or `plaintext_output=True` to explicitly
+write plaintext. The CLI takes separate `--key-file` and `--output-key-file`
+arguments, with `--plaintext-output` for a plaintext destination. The
+1 MiB index and 128 KiB tensor header budgets also
+bound the number of encrypted blocks per tensor. Wire v5 authenticates
+payload blocks and stores the tensor paths and descriptors in plaintext.
+[Upstream encryption format](https://github.com/coreweave/tensorizer/blob/27ecd6d44e7cad112070ce8ab2660a48213a63f0/docs/encryption.md)
 
 ## Tests
 

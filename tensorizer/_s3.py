@@ -30,12 +30,17 @@ def _object_parameters(uri):
         raise ValueError("Expected an S3 archive URI with a bucket name")
     try:
         key = unquote(parsed.path[1:], errors="strict")
-        query = parse_qsl(
-            parsed.query,
-            strict_parsing=True,
-            keep_blank_values=True,
-            errors="strict",
-            max_num_fields=1,
+        # Python 3.10 treats an empty query as a malformed field in strict mode.
+        query = (
+            parse_qsl(
+                parsed.query,
+                strict_parsing=True,
+                keep_blank_values=True,
+                errors="strict",
+                max_num_fields=1,
+            )
+            if parsed.query
+            else []
         )
     except ValueError:
         raise ValueError(

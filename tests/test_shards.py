@@ -1,0 +1,332 @@
+import hashlib
+import json
+import os
+import threading
+from collections import OrderedDict
+
+import pytest
+import torch
+
+from tensorizer import (
+    ArchiveError,
+    ArchiveReader,
+    IntegrityError,
+    save_state_dict,
+)
+from tensorizer.shards import (
+    ShardedArchiveReader,
+    ShardPublicationCancelled,
+    split_archive,
+)
+
+
+@pytest.fixture
+def small_archive(tmp_path):
+    path = tmp_path / "source.tza"
+    state = OrderedDict(
+        left=torch.arange(3, dtype=torch.float32),
+        scalar=torch.tensor(7),
+        empty=torch.empty((0, 2), dtype=torch.int16),
+        right=torch.tensor(2, dtype=torch.float32),
+        wide=torch.arange(4, dtype=torch.float32),
+    )
+    state._metadata = {"": {"version": 1}}
+    save_state_dict(state, path)
+    return path, state
+
+
+@pytest.mark.parametrize("compression", ["raw", "zlib"])
+def test_split_uses_deterministic_budget_and_native_independent_shards(
+    tmp_path, small_archive, compression
+):
+    path, original = small_archive
+    first, second = tmp_path / "first.tzm", tmp_path / "second.tzm"
+    for manifest in first, second:
+        assert (
+            split_archive(
+                path, manifest, max_shard_bytes=20, compression=compression
+            )
+            == manifest
+        )
+    left, right = (json.loads(path.read_text()) for path in (first, second))
+    assert left.pop("directory") != right.pop("directory")
+    assert left == right
+    assert [
+        [tensor["name"] for tensor in shard["tensors"]]
+        for shard in left["shards"]
+    ] == [["left", "scalar", "empty"], ["right", "wide"]]
+
+    with ShardedArchiveReader(first) as reader:
+        assert list(reader) == list(original)
+        assert reader.state_metadata == original._metadata
+        state = reader.load_state_dict(["wide", "left", "scalar", "wide"])
+        assert list(state) == ["wide", "left", "scalar"]
+        assert state._metadata == original._metadata
+        reader.verify()
+        for name, tensor in state.items():
+            torch.testing.assert_close(tensor, original[name], rtol=0, atol=0)
+        for path, entry in zip(reader.shard_files, left["shards"]):
+            assert (
+                hashlib.sha256(path.read_bytes()).hexdigest() == entry["sha256"]
+            )
+            with ArchiveReader(path) as native:
+                assert list(native) == [
+                    tensor["name"] for tensor in entry["tensors"]
+                ]
+                assert native.state_metadata is None
+                for name in native:
+                    torch.testing.assert_close(
+                        native[name], original[name], rtol=0, atol=0
+                    )
+
+
+def test_streaming_split_does_not_allocate_tensor_and_reader_limit_is_separate(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "large.tza"
+    manifest = tmp_path / "large.tzm"
+    count = (2 << 20) + 19
+    save_state_dict({"large": torch.zeros(count, dtype=torch.uint8)}, source)
+
+    def cannot_allocate(*args, **kwargs):
+        pytest.fail(
+            "Streaming sharding and verification cannot allocate a tensor"
+        )
+
+    monkeypatch.setattr(torch, "empty", cannot_allocate)
+    split_archive(source, manifest, max_shard_bytes=count)
+    with ShardedArchiveReader(manifest, max_tensor_bytes=100) as reader:
+        digest = hashlib.sha256()
+        for chunk in reader.iter_bytes("large", chunk_bytes=65537):
+            assert 0 < len(chunk) <= 65537
+            digest.update(chunk)
+        assert digest.hexdigest() == reader.info("large").sha256
+        with pytest.raises(ArchiveError, match="materialization limit"):
+            reader.read("large")
+
+
+def test_manifest_publication_preserves_racing_destination_and_unrelated_files(
+    tmp_path, small_archive, monkeypatch
+):
+    source, _ = small_archive
+    manifest = tmp_path / "model.tzm"
+    link = os.link
+
+    def race(staged, destination):
+        manifest.write_bytes(b"winner from a separate publisher")
+        return link(staged, destination)
+
+    monkeypatch.setattr(os, "link", race)
+    with pytest.raises(FileExistsError):
+        split_archive(source, manifest, max_shard_bytes=20)
+    assert manifest.read_bytes() == b"winner from a separate publisher"
+    assert sorted(tmp_path.iterdir()) == [manifest, source]
+
+
+def test_interruption_at_publication_keeps_acknowledged_shards(
+    tmp_path, small_archive, monkeypatch
+):
+    source, original = small_archive
+    manifest = tmp_path / "interrupted.tzm"
+    link = os.link
+
+    def interrupted(staged, destination):
+        link(staged, destination)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "link", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        split_archive(source, manifest, max_shard_bytes=20)
+    with ShardedArchiveReader(manifest) as reader:
+        reader.verify()
+        torch.testing.assert_close(reader["left"], original["left"])
+
+
+def test_stage_failure_or_cancellation_keeps_destination_absent(
+    tmp_path, small_archive, monkeypatch
+):
+    source, _ = small_archive
+    manifest = tmp_path / "model.tzm"
+    with pytest.raises(ArchiveError, match="exceeds the shard byte budget"):
+        split_archive(source, manifest, max_shard_bytes=11)
+    with pytest.raises(ArchiveError, match="selected more than once"):
+        split_archive(
+            source, manifest, names=["left", "left"], max_shard_bytes=20
+        )
+
+    cancel = threading.Event()
+    link = os.link
+
+    def must_not_publish(*args):
+        pytest.fail("A cancelled shard set must never reach publication")
+
+    def cancelled(*args, **kwargs):
+        for data in iter_bytes(*args, **kwargs):
+            cancel.set()
+            yield data
+
+    iter_bytes = ArchiveReader.iter_bytes
+    with monkeypatch.context() as patch:
+        patch.setattr(ArchiveReader, "iter_bytes", cancelled)
+        patch.setattr(os, "link", must_not_publish)
+        with pytest.raises(ShardPublicationCancelled):
+            split_archive(source, manifest, max_shard_bytes=20, cancel=cancel)
+
+    assert os.link is link
+    assert list(tmp_path.iterdir()) == [source]
+    with ArchiveReader(source) as reader:
+        offset = reader.info("wide").offset
+    with source.open("r+b") as file:
+        file.seek(offset)
+        file.write(b"\x01")
+    with pytest.raises(IntegrityError, match="SHA-256"):
+        split_archive(source, manifest, max_shard_bytes=20)
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_empty_selection_and_manifest_size_bound(
+    tmp_path, small_archive, monkeypatch
+):
+    source, original = small_archive
+    manifest = tmp_path / "empty.tzm"
+    split_archive(source, manifest, names=[], max_shard_bytes=20)
+    with ShardedArchiveReader(manifest) as reader:
+        assert reader.shard_files == ()
+        assert list(reader) == []
+        assert reader.load_state_dict()._metadata == original._metadata
+    monkeypatch.setattr("tensorizer.shards.MAX_INDEX_BYTES", 16)
+    with pytest.raises(ArchiveError, match="manifest exceeds its size limit"):
+        ShardedArchiveReader(manifest)
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("directory", "Unsafe shard directory"),
+        ("filename", "file names must match"),
+        ("duplicate", "Duplicate tensor name"),
+        ("budget", "placement disagrees"),
+        ("version", "format or version"),
+        ("tensor_length", "length disagrees"),
+        ("hash", "Invalid SHA-256"),
+    ],
+)
+def test_manifest_rejects_invalid_schema_before_loading_shards(
+    tmp_path, small_archive, field, message
+):
+    path, _ = small_archive
+    manifest = tmp_path / "model.tzm"
+    split_archive(path, manifest, max_shard_bytes=20)
+    data = json.loads(manifest.read_text())
+    if field == "directory":
+        data["directory"] = "../elsewhere"
+    elif field == "filename":
+        data["shards"][0]["file"] = "/elsewhere/file"
+    elif field == "duplicate":
+        data["shards"][1]["tensors"][0]["name"] = "left"
+    elif field == "budget":
+        data["max_shard_bytes"] = 100
+    elif field == "version":
+        data["version"] = True
+    elif field == "tensor_length":
+        data["shards"][0]["tensors"][0]["nbytes"] = True
+    elif field == "hash":
+        data["shards"][0]["sha256"] = "abc"
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(ArchiveError, match=message):
+        ShardedArchiveReader(manifest)
+
+
+def test_reader_catches_shard_corruption_and_wrong_tensor_placement(
+    tmp_path, small_archive
+):
+    path, original = small_archive
+    manifest = tmp_path / "model.tzm"
+    split_archive(path, manifest, max_shard_bytes=20)
+    with ShardedArchiveReader(manifest) as reader:
+        shard = reader.shard_files[1]
+        with shard.open("r+b") as file:
+            file.seek(15)
+            value = file.read(1)
+            file.seek(15)
+            file.write(bytes([value[0] ^ 1]))
+        torch.testing.assert_close(reader["left"], original["left"])
+        with pytest.raises(IntegrityError, match="SHA-256 verification"):
+            reader.verify("wide")
+
+    data = json.loads(manifest.read_text())
+    data["shards"][0]["tensors"][0]["name"] = "other"
+    manifest.write_text(json.dumps(data))
+    with ShardedArchiveReader(manifest) as reader:
+        with pytest.raises(IntegrityError, match="different tensor order"):
+            reader.read("other")
+
+
+def test_open_reader_keeps_old_generation_after_manifest_replacement(
+    tmp_path, small_archive
+):
+    path, original = small_archive
+    manifest = tmp_path / "model.tzm"
+    newer, replacement = tmp_path / "new.tza", tmp_path / "new.tzm"
+    changed = {"left": torch.zeros_like(original["left"])}
+    save_state_dict(changed, newer)
+    split_archive(path, manifest, max_shard_bytes=20)
+    split_archive(newer, replacement, max_shard_bytes=20)
+
+    with ShardedArchiveReader(manifest) as old_reader:
+        replacement.replace(manifest)
+        with ShardedArchiveReader(manifest) as new_reader:
+            torch.testing.assert_close(new_reader["left"], changed["left"])
+        torch.testing.assert_close(old_reader["left"], original["left"])
+
+
+@pytest.mark.skipif(
+    os.open not in os.supports_dir_fd or not hasattr(os, "symlink"),
+    reason="requires directory-relative opens and symbolic links",
+)
+def test_open_directory_is_pinned_and_new_readers_refuse_symlink_shards(
+    tmp_path, small_archive
+):
+    path, original = small_archive
+    manifest = tmp_path / "model.tzm"
+    split_archive(path, manifest, max_shard_bytes=20)
+    with ShardedArchiveReader(manifest) as reader:
+        directory = reader.shard_files[0].parent
+        elsewhere = tmp_path / "elsewhere"
+        directory.rename(elsewhere)
+        directory.symlink_to(elsewhere, target_is_directory=True)
+        torch.testing.assert_close(reader["left"], original["left"])
+        with pytest.raises(ArchiveError, match="real shard directory"):
+            ShardedArchiveReader(manifest)
+
+
+@pytest.mark.parametrize("rotate_key", [False, True])
+def test_split_encrypted_manifest_and_native_shard_support_key_rotation(
+    tmp_path, rotate_key
+):
+    pytest.importorskip("tensorizer._aead")
+    path, manifest = tmp_path / "encrypted.tze", tmp_path / "encrypted.tzm"
+    old_key, alternate_key = bytes(range(32)), bytes(reversed(range(32)))
+    expected_key = alternate_key if rotate_key else old_key
+    wrong_key = old_key if rotate_key else alternate_key
+    original = {"sensitive-tensor-name": torch.tensor([17, 19])}
+    save_state_dict(original, path, encryption_key=old_key)
+    split_archive(
+        path,
+        manifest,
+        max_shard_bytes=16,
+        source_encryption_key=old_key,
+        destination_encryption_key=alternate_key if rotate_key else None,
+    )
+    assert b"sensitive-tensor-name" not in manifest.read_bytes()
+    with pytest.raises(ArchiveError, match="matching key option"):
+        ShardedArchiveReader(manifest)
+    with pytest.raises(IntegrityError, match="authentication failed"):
+        ShardedArchiveReader(manifest, encryption_key=wrong_key)
+    with ShardedArchiveReader(manifest, encryption_key=expected_key) as reader:
+        expected = reader.load_state_dict()
+        (shard,) = reader.shard_files
+    with ArchiveReader(shard, encryption_key=expected_key) as native:
+        torch.testing.assert_close(
+            native["sensitive-tensor-name"], expected["sensitive-tensor-name"]
+        )
