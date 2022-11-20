@@ -12,7 +12,7 @@ import tempfile
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
@@ -24,6 +24,7 @@ from .archive import (
     ArchiveWriter,
     _encrypted_archive,
     _positive_integer,
+    _separate_paths,
     _write,
 )
 from .format import (
@@ -79,6 +80,14 @@ def _cancel_if_requested(cancel):
         )
 
 
+def _validate_cancel(cancel):
+    if cancel is not None and not callable(getattr(cancel, "is_set", None)):
+        raise TypeError(
+            "Shard cancellation requires an event with an is_set method"
+        )
+    _cancel_if_requested(cancel)
+
+
 def _filename(number, encrypted):
     return f"shard-{number:05d}.{'tze' if encrypted else 'tza'}"
 
@@ -115,7 +124,17 @@ def _identity(metadata):
 
 
 def _revision(metadata):
-    return _identity(metadata), metadata.st_size, metadata.st_mtime_ns
+    return (
+        _identity(metadata),
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
+
+
+def _assert_unchanged(file, initial, message):
+    if _revision(os.fstat(file.fileno())) != _revision(initial):
+        raise IntegrityError(message)
 
 
 class _ShardDirectory:
@@ -165,7 +184,6 @@ class _ShardDirectory:
 
 
 def _file_digest(file, metadata, cancel=None):
-    revision = _revision(metadata)
     digest = hashlib.sha256()
     remaining = metadata.st_size
     while remaining:
@@ -176,8 +194,9 @@ def _file_digest(file, metadata, cancel=None):
             raise IntegrityError("Truncated shard file")
         digest.update(data)
         remaining -= width
-    if _revision(os.fstat(file.fileno())) != revision:
-        raise IntegrityError("Shard changed during SHA-256 verification")
+    _assert_unchanged(
+        file, metadata, "Shard changed during SHA-256 verification"
+    )
     return digest.hexdigest()
 
 
@@ -294,36 +313,40 @@ def _decode_manifest(data, encrypted):
 
 
 def _manifest(path, key):
-    file, _ = _regular_file(path)
-    with file:
+    file, metadata = _regular_file(path)
+    with file, ExitStack() as cleanup:
         encrypted = file.read(len(ENCRYPTED_MAGIC)) == ENCRYPTED_MAGIC
         file.seek(0)
         if encrypted != (key is not None):
             raise ArchiveError(
                 "Shard manifest encryption requires the matching key option"
             )
+        reader = file
         if encrypted:
-            with closing(
-                _encrypted_archive().EncryptedReader(file, key)
-            ) as reader:
-                if reader.seek(0, os.SEEK_END) > MAX_INDEX_BYTES:
-                    raise ArchiveError("Shard manifest exceeds its size limit")
-                reader.seek(0)
-                data = reader.read(MAX_INDEX_BYTES + 1)
-        else:
-            data = file.read(MAX_INDEX_BYTES + 1)
+            reader = cleanup.enter_context(
+                closing(_encrypted_archive().EncryptedReader(file, key))
+            )
+            if reader.seek(0, os.SEEK_END) > MAX_INDEX_BYTES:
+                raise ArchiveError("Shard manifest exceeds its size limit")
+            reader.seek(0)
+        data = reader.read(MAX_INDEX_BYTES + 1)
+        _assert_unchanged(file, metadata, "Shard manifest changed during read")
         if len(data) > MAX_INDEX_BYTES:
             raise ArchiveError("Shard manifest exceeds its size limit")
     return _decode_manifest(data, encrypted)
 
 
+def _tensor_signature(info):
+    return info.dtype, info.shape, info.nbytes, info.sha256
+
+
 @contextmanager
-def _verified_shard(directory, shard, key, max_tensor_bytes):
+def _verified_shard(directory, shard, key, max_tensor_bytes, cancel=None):
     file, metadata = directory.open(shard.file)
     with file:
         if (
             metadata.st_size != shard.size
-            or _file_digest(file, metadata) != shard.sha256
+            or _file_digest(file, metadata, cancel) != shard.sha256
         ):
             raise IntegrityError(
                 f"Shard file {shard.file!r} failed size or SHA-256 verification"
@@ -340,22 +363,17 @@ def _verified_shard(directory, shard, key, max_tensor_bytes):
                 )
             for expected in shard.tensors:
                 actual = reader.info(expected.name)
-                if (
-                    actual.dtype,
-                    actual.shape,
-                    actual.nbytes,
-                    actual.sha256,
-                ) != (
-                    expected.dtype,
-                    expected.shape,
-                    expected.nbytes,
-                    expected.sha256,
-                ):
+                if _tensor_signature(actual) != _tensor_signature(expected):
                     raise IntegrityError(
                         f"Shard tensor {expected.name!r} disagrees with its manifest"
                     )
             reader._max_tensor_bytes = max_tensor_bytes
             yield reader
+            _assert_unchanged(
+                file,
+                metadata,
+                f"Shard file {shard.file!r} changed during read",
+            )
 
 
 class ShardedArchiveReader(Mapping):
@@ -410,12 +428,16 @@ class ShardedArchiveReader(Mapping):
         )
 
     @contextmanager
-    def _open(self, filename):
+    def _open(self, filename, *, cancel=None):
         with self._lock:
             if self._closed:
                 raise ValueError("Sharded archive reader is closed")
             with _verified_shard(
-                self._directory, self._shards[filename], self._key, self._limit
+                self._directory,
+                self._shards[filename],
+                self._key,
+                self._limit,
+                cancel,
             ) as archive:
                 yield archive
 
@@ -487,10 +509,25 @@ def _pack(archive, names, budget, cancel):
     return groups
 
 
-def _chunks(archive, name, cancel):
-    for chunk in archive.iter_bytes(name, verify=False):
+def _chunks(archive, name, cancel, chunk_bytes=CHUNK_BYTES, *, verify=False):
+    for chunk in archive.iter_bytes(
+        name, chunk_bytes=chunk_bytes, verify=verify
+    ):
         _cancel_if_requested(cancel)
         yield chunk
+
+
+def _copy_tensor(writer, archive, info, cancel, chunk_bytes=CHUNK_BYTES):
+    _cancel_if_requested(cancel)
+    writer._check_entry(info.name)
+    writer._append(
+        info.name,
+        info.dtype,
+        info.shape,
+        info.nbytes,
+        _chunks(archive, info.name, cancel, chunk_bytes),
+        expected_sha256=info.sha256,
+    )
 
 
 def _write_shard(path, archive, inputs, compression, key, cancel):
@@ -498,16 +535,7 @@ def _write_shard(path, archive, inputs, compression, key, cancel):
         path, compression=compression, encryption_key=key
     ) as writer:
         for info in inputs:
-            _cancel_if_requested(cancel)
-            writer._check_entry(info.name)
-            writer._append(
-                info.name,
-                info.dtype,
-                info.shape,
-                info.nbytes,
-                _chunks(archive, info.name, cancel),
-                expected_sha256=info.sha256,
-            )
+            _copy_tensor(writer, archive, info, cancel)
     file, metadata = _regular_file(path)
     with file:
         digest = _file_digest(file, metadata, cancel)
@@ -589,11 +617,7 @@ def split_archive(
         )
     if compression not in CODECS:
         raise ValueError(f"Compression must be one of {CODECS}")
-    if cancel is not None and not callable(getattr(cancel, "is_set", None)):
-        raise TypeError(
-            "Shard cancellation requires an event with an is_set method"
-        )
-    _cancel_if_requested(cancel)
+    _validate_cancel(cancel)
     manifest = Path(manifest)
     if os.path.lexists(manifest):
         raise FileExistsError(f"Shard manifest already exists: {manifest}")
@@ -652,3 +676,139 @@ def split_archive(
         with suppress(OSError):
             staged.unlink()
     return manifest
+
+
+def _merge_names(reader, names, cancel):
+    if isinstance(names, str):
+        names = (names,)
+    selected, seen = [], set()
+    for name in reader if names is None else names:
+        _cancel_if_requested(cancel)
+        check_name(name)
+        if name in seen:
+            raise ArchiveError(f"Tensor {name!r} was selected more than once")
+        seen.add(name)
+        selected.append(reader.info(name))
+    return selected
+
+
+def _check_merge_destination(manifest, reader, destination):
+    _separate_paths(manifest, destination)
+    if destination.resolve().is_relative_to(reader._directory.path.resolve()):
+        raise ArchiveError(
+            "Merge destination must be outside the source shard directory"
+        )
+    if destination.is_file() and destination.stat().st_nlink > 1:
+        if any(
+            shard.is_file() and shard.samefile(destination)
+            for shard in reader.shard_files
+        ):
+            raise ArchiveError(
+                "Merge destination must not refer to a source shard"
+            )
+
+
+def _verify_merge(staged, expected, metadata, key, chunk_bytes, cancel):
+    file, initial = _regular_file(staged)
+    with file, ArchiveReader._from_stream(file, key) as archive:
+        if archive.state_metadata != metadata or tuple(archive) != tuple(
+            info.name for info in expected
+        ):
+            raise IntegrityError(
+                "Merged archive index disagrees with the source selection"
+            )
+        for info in expected:
+            _cancel_if_requested(cancel)
+            if _tensor_signature(archive.info(info.name)) != _tensor_signature(
+                info
+            ):
+                raise IntegrityError(
+                    f"Merged tensor {info.name!r} disagrees with the source"
+                )
+            for _ in _chunks(
+                archive, info.name, cancel, chunk_bytes, verify=True
+            ):
+                pass
+        _assert_unchanged(
+            file, initial, "Merged archive changed during verification"
+        )
+    return _revision(initial)
+
+
+def merge_sharded_archive(
+    manifest,
+    destination,
+    *,
+    names=None,
+    compression="raw",
+    source_encryption_key=None,
+    destination_encryption_key=None,
+    plaintext_output=False,
+    chunk_bytes=CHUNK_BYTES,
+    cancel=None,
+):
+    """Stream a snapshot of selected shards into one verified indexed archive."""
+    _validate_cancel(cancel)
+    chunk_bytes = _positive_integer(chunk_bytes, "Merge chunk size")
+    if chunk_bytes > CHUNK_BYTES:
+        raise ValueError(
+            f"Merge chunk size must be at most {CHUNK_BYTES} bytes"
+        )
+    if compression not in CODECS:
+        raise ValueError(f"Compression must be one of {CODECS}")
+    if plaintext_output:
+        if destination_encryption_key is not None:
+            raise ValueError(
+                "Plaintext output cannot also have an encryption key"
+            )
+    elif destination_encryption_key is None:
+        destination_encryption_key = source_encryption_key
+
+    manifest, destination = Path(manifest), Path(destination)
+    staged = None
+    try:
+        with ShardedArchiveReader(
+            manifest, encryption_key=source_encryption_key
+        ) as reader:
+            _check_merge_destination(manifest, reader, destination)
+            selected = _merge_names(reader, names, cancel)
+            metadata = reader.state_metadata
+            with tempfile.NamedTemporaryFile(
+                dir=destination.parent,
+                prefix=".tensorizer-merge-",
+                delete=False,
+            ) as placeholder:
+                staged = Path(placeholder.name)
+            with ArchiveWriter(
+                staged,
+                compression=compression,
+                state_metadata=metadata,
+                encryption_key=destination_encryption_key,
+            ) as writer:
+                for filename, group in groupby(
+                    selected, key=lambda item: item.shard
+                ):
+                    with reader._open(filename, cancel=cancel) as archive:
+                        for info in group:
+                            _copy_tensor(
+                                writer, archive, info, cancel, chunk_bytes
+                            )
+            revision = _verify_merge(
+                staged,
+                selected,
+                metadata,
+                destination_encryption_key,
+                chunk_bytes,
+                cancel,
+            )
+            _check_merge_destination(manifest, reader, destination)
+        _cancel_if_requested(cancel)
+        if _revision(staged.lstat()) != revision:
+            raise IntegrityError("Merged archive changed before publication")
+        os.replace(staged, destination)
+    except BaseException:
+        if staged is not None:
+            with suppress(OSError):
+                staged.unlink(missing_ok=True)
+        raise
+    return destination

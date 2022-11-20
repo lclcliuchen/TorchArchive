@@ -105,3 +105,20 @@ def test_cli_exports_legacy_and_verifies_sharded_archive(tmp_path, capsys):
     with ShardedArchiveReader(manifest) as reader:
         for name, tensor in weights.items():
             torch.testing.assert_close(reader[name], tensor)
+    assembled = tmp_path / "assembled.tza"
+    main(
+        [
+            "merge-shards",
+            str(manifest),
+            str(assembled),
+            "second",
+            "first",
+            "--compression",
+            "zlib",
+        ]
+    )
+    with ArchiveReader(assembled) as reader:
+        assert list(reader) == ["second", "first"]
+        reader.verify()
+        for name, tensor in weights.items():
+            torch.testing.assert_close(reader[name], tensor)

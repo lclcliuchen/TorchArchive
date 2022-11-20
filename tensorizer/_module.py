@@ -224,6 +224,10 @@ def _copy_to_device(reader, name, original, device):
             destination[offset : offset + chunk.numel()].copy_(chunk)
             offset += chunk.numel()
 
+    return _replacement(original, tensor)
+
+
+def _replacement(original, tensor):
     if tensor.stride() != original.stride():
         tensor = tensor.as_strided(original.shape, original.stride())
     if type(original) is torch.nn.Parameter:

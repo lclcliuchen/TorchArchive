@@ -288,6 +288,22 @@ def _verify_shards(args):
         )
 
 
+def _merge_shards(args):
+    from .shards import merge_sharded_archive
+
+    merge_sharded_archive(
+        args.manifest,
+        args.destination,
+        names=args.names or None,
+        compression=args.compression,
+        source_encryption_key=_key_file(args.key_file, output=args.destination),
+        destination_encryption_key=_key_file(
+            args.output_key_file, output=args.destination
+        ),
+        plaintext_output=args.plaintext_output,
+    )
+
+
 def _key_option(parser):
     parser.add_argument(
         "--key-file",
@@ -411,6 +427,27 @@ def main(argv=None):
     verify_shards.add_argument("names", nargs="*")
     _key_option(verify_shards)
     verify_shards.set_defaults(run=_verify_shards)
+
+    merge = commands.add_parser(
+        "merge-shards", help="reassemble indexed shards into a verified archive"
+    )
+    merge.add_argument("manifest", type=Path)
+    merge.add_argument("destination", type=Path)
+    merge.add_argument("names", nargs="*")
+    merge.add_argument("--compression", choices=CODECS, default="raw")
+    _key_option(merge)
+    merge_output = merge.add_mutually_exclusive_group()
+    merge_output.add_argument(
+        "--output-key-file",
+        type=Path,
+        help="32-byte key for the assembled archive",
+    )
+    merge_output.add_argument(
+        "--plaintext-output",
+        action="store_true",
+        help="write an unencrypted archive",
+    )
+    merge.set_defaults(run=_merge_shards)
 
     publish = commands.add_parser(
         "publish-redis", help="cache a verified archive in Redis"

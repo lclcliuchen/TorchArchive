@@ -25,6 +25,7 @@ from .shards import (
     ShardedArchiveReader,
     ShardPublicationCancelled,
     ShardTensorInfo,
+    merge_sharded_archive,
     split_archive,
 )
 
@@ -44,6 +45,7 @@ __all__ = [
     "__version__",
     "export_legacy_archive",
     "load_state_dict",
+    "merge_sharded_archive",
     "migrate_legacy_archive",
     "publish_redis_archive",
     "publish_s3_archive",

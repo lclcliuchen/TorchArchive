@@ -18,6 +18,7 @@ import torch
 
 from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile
 from ._module import hydrate_module as _hydrate_module
+from ._module_select import load_into_module as _load_into_module
 from ._prefetch import (
     MAX_PREFETCH_WORKERS,
     LocalSnapshot,
@@ -384,6 +385,7 @@ class ArchiveReader(Mapping):
     def _initialize(self, file, encryption_key, prefetch_workers=1):
         self._file = file
         self._lock = threading.RLock()
+        self._encrypted = encryption_key is not None
         self._prefetch_workers = prefetch_workers
         self._prefetch_fork = None
         self._active_prefetch = None
@@ -697,6 +699,27 @@ class ArchiveReader(Mapping):
         """Materialize and publish verified weights for a fresh meta module."""
         return _hydrate_module(
             self, module, device=device, device_map=device_map
+        )
+
+    def load_into_module(
+        self,
+        module,
+        *,
+        names=None,
+        prefixes=None,
+        dtype_policy="exact",
+        device=None,
+        device_map=None,
+    ):
+        """Load selected existing or meta state after verifying all chosen payloads."""
+        return _load_into_module(
+            self,
+            module,
+            names=names,
+            prefixes=prefixes,
+            dtype_policy=dtype_policy,
+            device=device,
+            device_map=device_map,
         )
 
     def close(self):
