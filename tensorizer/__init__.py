@@ -21,6 +21,7 @@ from .legacy import (
     migrate_legacy_archive,
 )
 from .legacy_export import export_legacy_archive
+from .safetensors_io import export_safetensors, import_safetensors
 from .shards import (
     ShardedArchiveReader,
     ShardPublicationCancelled,
@@ -44,6 +45,8 @@ __all__ = [
     "TensorInfo",
     "__version__",
     "export_legacy_archive",
+    "export_safetensors",
+    "import_safetensors",
     "load_state_dict",
     "merge_sharded_archive",
     "migrate_legacy_archive",

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
 
+from ._module_select import load_into_module as _load_into_module
 from .archive import (
     CHUNK_BYTES,
     DEFAULT_MAX_TENSOR_BYTES,
@@ -386,7 +387,9 @@ class ShardedArchiveReader(Mapping):
         encryption_key=None,
         max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
     ):
-        self._limit = _positive_integer(max_tensor_bytes, "Tensor byte limit")
+        self._max_tensor_bytes = _positive_integer(
+            max_tensor_bytes, "Tensor byte limit"
+        )
         path = Path(manifest)
         directory, self._metadata, self._shards = _manifest(
             path, encryption_key
@@ -422,6 +425,10 @@ class ShardedArchiveReader(Mapping):
         return copy.deepcopy(self._metadata)
 
     @property
+    def _encrypted(self):
+        return self._key is not None
+
+    @property
     def shard_files(self):
         return tuple(
             self._directory.path / filename for filename in self._shards
@@ -436,7 +443,7 @@ class ShardedArchiveReader(Mapping):
                 self._directory,
                 self._shards[filename],
                 self._key,
-                self._limit,
+                self._max_tensor_bytes,
                 cancel,
             ) as archive:
                 yield archive
@@ -474,6 +481,38 @@ class ShardedArchiveReader(Mapping):
         if self._metadata is not None:
             state._metadata = self.state_metadata
         return state
+
+    def _visit_module_payloads(self, names, visit):
+        # Selection arrives in manifest order, so each admitted shard opens once.
+        for filename, group in self._groups(names):
+            with self._open(filename) as archive:
+                for name in group:
+                    visit(archive, name)
+
+    def load_into_module(
+        self,
+        module,
+        *,
+        names=None,
+        prefixes=None,
+        dtype_policy="exact",
+        device=None,
+        device_map=None,
+    ):
+        """Load selected existing or meta state after verifying its shards."""
+        with self._lock:
+            if self._closed:
+                raise ValueError("Sharded archive reader is closed")
+            return _load_into_module(
+                self,
+                module,
+                names=names,
+                prefixes=prefixes,
+                dtype_policy=dtype_policy,
+                device=device,
+                device_map=device_map,
+                visit_payloads=self._visit_module_payloads,
+            )
 
     def close(self):
         with self._lock:

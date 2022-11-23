@@ -200,6 +200,21 @@ Encrypted source archives carry their key to the destination by default.
 Set `destination_encryption_key` to rotate the key or encrypt plaintext
 input. The resulting manifest and all shards use the same key.
 
+### Load module weights directly from shards
+
+```python
+with ShardedArchiveReader("model.tzm") as checkpoint:
+    checkpoint.load_into_module(model, prefixes="encoder", device="cpu")
+```
+
+The sharded reader uses the same selection, dtype, placement, and rollback
+rules as [loading module weights from one archive](#select-and-load-module-weights).
+It verifies each required shard's file digest once, streams the selected tensor
+payloads with one shard open at a time, and waits for all checks before updating
+the model. Tied keys can require additional shards even when only one key was
+selected. Other shards need not be read. Encrypted checkpoints protect the
+temporary files used to prepare and roll back in-place updates.
+
 ### Assemble shards into one archive
 
 ```sh
@@ -593,6 +608,27 @@ arguments, with `--plaintext-output` for a plaintext destination. The
 bound the number of encrypted blocks per tensor. Wire v5 authenticates
 payload blocks and stores the tensor paths and descriptors in plaintext.
 [Upstream encryption format](https://github.com/coreweave/tensorizer/blob/27ecd6d44e7cad112070ce8ab2660a48213a63f0/docs/encryption.md)
+
+## Convert local Safetensors files
+
+```sh
+tensorizer import-safetensors model.safetensors model.tza --compression zlib
+tensorizer export-safetensors model.tza selected.safetensors layer.weight layer.bias
+```
+
+Both commands stream payloads and preserve dtype, shape, exact little-endian
+bytes, and the Safetensors string metadata map. With no selection, they use
+lexicographic tensor-name order. A native archive created by importing a
+Safetensors file retains the original string metadata for re-export. The
+Safetensors format requires materialized tensors. Resolve meta descriptors
+to actual weights before exporting them.
+
+`--key-file` encrypts the native destination on import and opens the native
+source on export. Export of a protected native archive requires
+`--plaintext-output`. The conversion checks the index and streamed bytes
+before replacing the destination. In Python, use `import_safetensors` and
+`export_safetensors`. The export API also accepts a replacement string metadata
+mapping. [Safetensors wire format](https://github.com/huggingface/safetensors#format)
 
 ## Tests
 

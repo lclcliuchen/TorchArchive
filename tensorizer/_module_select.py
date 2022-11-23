@@ -5,6 +5,7 @@ import sys
 import tempfile
 from collections import OrderedDict
 from collections.abc import Mapping
+from functools import partial
 
 import torch
 
@@ -152,8 +153,12 @@ def _validate_tensor(reader, slot, name, dtype_policy):
         )
     if str(tensor.dtype).removeprefix("torch.") not in DTYPES:
         raise ArchiveError(f"Unsupported module tensor dtype {tensor.dtype}")
-    reader._check_materialization_limit(info)
-    if tensor.numel() * tensor.element_size() > reader._max_tensor_bytes:
+    limit = reader._max_tensor_bytes
+    if info.nbytes > limit:
+        raise ArchiveError(
+            f"Tensor {name!r} exceeds the materialization limit of {limit} bytes"
+        )
+    if tensor.numel() * tensor.element_size() > limit:
         raise ArchiveError(
             f"Target tensor {name!r} exceeds the materialization limit"
         )
@@ -418,17 +423,17 @@ def _signature(tensor):
     )
 
 
-def _prepare(reader, names, slots, groups, journal):
+def _prepare(reader, names, slots, groups, journal, visit_payloads):
     pending, replacements = {}, {}
 
-    def visit(name):
+    def visit(source, name):
         identifier = id(slots[name].tensor)
         if identifier in pending or identifier in replacements:
-            reader._verify_tensor(name)
+            source._verify_tensor(name)
             return
         group = groups[identifier]
         original = group.original
-        chunks = _value_chunks(reader, name, original.dtype)
+        chunks = _value_chunks(source, name, original.dtype)
         if _in_place(group):
             size = original.numel() * original.element_size()
             pending[identifier] = journal.put(chunks, size)
@@ -439,7 +444,10 @@ def _prepare(reader, names, slots, groups, journal):
             _copy_into(data, chunks)
             replacements[identifier] = _replacement(original, data)
 
-    reader._visit_payloads(names, visit)
+    if visit_payloads is None:
+        reader._visit_payloads(names, partial(visit, reader))
+    else:
+        visit_payloads(names, visit)
     journal.seal()
     return pending, replacements
 
@@ -474,7 +482,15 @@ def _publish(groups, pending, replacements, prepared, undo, originals):
 
 
 def load_into_module(
-    reader, module, *, names, prefixes, dtype_policy, device, device_map
+    reader,
+    module,
+    *,
+    names,
+    prefixes,
+    dtype_policy,
+    device,
+    device_map,
+    visit_payloads=None,
 ):
     slots, groups, payload_names = _plan(
         reader, module, names, prefixes, dtype_policy, device, device_map
@@ -503,7 +519,7 @@ def load_into_module(
     ):
         prepared, undo = _Journal(candidate_file, key), _Journal(undo_file, key)
         pending, replacements = _prepare(
-            reader, payload_names, slots, groups, prepared
+            reader, payload_names, slots, groups, prepared, visit_payloads
         )
         check_unchanged()
         originals = {

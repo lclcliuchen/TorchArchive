@@ -1,0 +1,439 @@
+"""Stream local Safetensors files and indexed archives through their wire formats."""
+
+import json
+import os
+import stat
+import struct
+from collections.abc import Mapping
+from contextlib import ExitStack, suppress
+from dataclasses import dataclass
+from pathlib import Path
+
+from .archive import (
+    CHUNK_BYTES,
+    ArchiveReader,
+    ArchiveWriter,
+    _AtomicFile,
+    _positive_integer,
+    _separate_paths,
+    _write,
+)
+from .format import (
+    MAX_OFFSET,
+    ArchiveError,
+    IntegrityError,
+    _no_duplicate_fields,
+    check_name,
+    tensor_nbytes,
+)
+from .legacy import _LEGACY_METADATA
+
+_HEADER_BYTES = struct.Struct("<Q")
+_MAX_HEADER_BYTES = 100_000_000
+_MAX_UNSIGNED = (1 << 64) - 1
+_METADATA = "__metadata__"
+_NATIVE_METADATA = "__tensorizer_safetensors__"
+_METADATA_FORMAT = "safetensors-string-map-v1"
+_DTYPE_FROM_WIRE = {
+    "BOOL": "bool",
+    "U8": "uint8",
+    "U16": "uint16",
+    "U32": "uint32",
+    "U64": "uint64",
+    "I8": "int8",
+    "I16": "int16",
+    "I32": "int32",
+    "I64": "int64",
+    "F16": "float16",
+    "BF16": "bfloat16",
+    "F32": "float32",
+    "F64": "float64",
+    "C64": "complex64",
+    "F8_E4M3": "float8_e4m3fn",
+    "F8_E5M2": "float8_e5m2",
+    "F8_E4M3FNUZ": "float8_e4m3fnuz",
+    "F8_E5M2FNUZ": "float8_e5m2fnuz",
+}
+_DTYPE_TO_WIRE = {dtype: wire for wire, dtype in _DTYPE_FROM_WIRE.items()}
+
+
+@dataclass(frozen=True, slots=True)
+class _TensorRange:
+    dtype: str
+    shape: tuple[int, ...]
+    start: int
+    end: int
+
+
+def _revision(metadata):
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
+
+
+def _open_local(path):
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(path, flags)
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ArchiveError(
+                "Safetensors conversion requires a regular input file"
+            )
+        return os.fdopen(descriptor, "rb"), metadata
+    except BaseException:
+        with suppress(OSError):
+            os.close(descriptor)
+        raise
+
+
+def _verify_source(file, path, initial):
+    try:
+        current = path.stat()
+    except FileNotFoundError:
+        raise IntegrityError(
+            "Input file was removed during conversion"
+        ) from None
+    revision = _revision(initial)
+    if (
+        _revision(os.fstat(file.fileno())) != revision
+        or _revision(current) != revision
+    ):
+        raise IntegrityError("Input file changed during conversion")
+
+
+def _chunk_size(value):
+    size = _positive_integer(value, "Conversion chunk size")
+    if size > CHUNK_BYTES:
+        raise ValueError(
+            f"Conversion chunk size must be at most {CHUNK_BYTES} bytes"
+        )
+    return size
+
+
+def _read_exact(file, size, part):
+    data = file.read(size)
+    if len(data) != size:
+        raise ArchiveError(f"Truncated Safetensors {part}")
+    return data
+
+
+def _check_utf8(value, label):
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        raise ArchiveError(f"Safetensors {label} must be valid UTF-8") from None
+
+
+def _name(name):
+    check_name(name)
+    if name == _METADATA:
+        raise ArchiveError(
+            f"Safetensors reserves the name {_METADATA!r} for metadata"
+        )
+    _check_utf8(name, "tensor name")
+    return name
+
+
+def _string_metadata(value):
+    if not isinstance(value, Mapping):
+        raise ArchiveError(
+            "Safetensors metadata must be a string-to-string mapping"
+        )
+    result = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not isinstance(item, str):
+            raise ArchiveError(
+                "Safetensors metadata must be a string-to-string mapping"
+            )
+        _check_utf8(key, "metadata key")
+        _check_utf8(item, "metadata value")
+        result[key] = item
+    return result
+
+
+def _safetensors_nbytes(dtype, shape):
+    nbytes = tensor_nbytes(dtype, shape)
+    elements = 1
+    for dimension in shape:
+        elements *= dimension
+        if elements > _MAX_UNSIGNED:
+            raise ArchiveError(
+                "Safetensors shape exceeds its element count limit"
+            )
+    if nbytes > _MAX_UNSIGNED // 8:
+        raise ArchiveError("Safetensors tensor exceeds its bit count limit")
+    return nbytes
+
+
+def _header_integer(value):
+    if len(value) > 20 or value.startswith("-"):
+        raise ArchiveError(
+            "Safetensors header integers must be nonnegative and bounded"
+        )
+    return int(value)
+
+
+def _noninteger_number(_):
+    raise ArchiveError("Safetensors header numbers must be integers")
+
+
+def _read_header(file, file_size):
+    (length,) = _HEADER_BYTES.unpack(
+        _read_exact(file, _HEADER_BYTES.size, "prefix")
+    )
+    if not 2 <= length <= _MAX_HEADER_BYTES:
+        raise ArchiveError(
+            "Safetensors header length exceeds its supported bounds"
+        )
+    payload_offset = _HEADER_BYTES.size + length
+    if not payload_offset <= file_size <= MAX_OFFSET:
+        raise ArchiveError("Safetensors header or file size is invalid")
+    encoded = _read_exact(file, length, "header")
+    try:
+        header = encoded.decode("utf-8")
+        if not header.startswith("{"):
+            raise ArchiveError(
+                "Safetensors header must start with a JSON object"
+            )
+        items, stop = json.JSONDecoder(
+            object_pairs_hook=_no_duplicate_fields,
+            parse_int=_header_integer,
+            parse_float=_noninteger_number,
+            parse_constant=_noninteger_number,
+        ).raw_decode(header)
+        if header[stop:].strip(" "):
+            raise ArchiveError(
+                "Safetensors header has invalid trailing padding"
+            )
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
+        raise ArchiveError(
+            f"Invalid Safetensors JSON header: {error}"
+        ) from None
+
+    metadata = (
+        _string_metadata(items.pop(_METADATA)) if _METADATA in items else None
+    )
+    records = {}
+    for name, value in items.items():
+        _name(name)
+        if not isinstance(value, dict) or value.keys() != {
+            "dtype",
+            "shape",
+            "data_offsets",
+        }:
+            raise ArchiveError(f"Invalid Safetensors descriptor for {name!r}")
+        wire, shape, offsets = (
+            value["dtype"],
+            value["shape"],
+            value["data_offsets"],
+        )
+        dtype = _DTYPE_FROM_WIRE.get(wire) if isinstance(wire, str) else None
+        if dtype is None:
+            raise ArchiveError(f"Unsupported Safetensors dtype for {name!r}")
+        nbytes = _safetensors_nbytes(dtype, shape)
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or any(
+                type(offset) is not int or not 0 <= offset <= MAX_OFFSET
+                for offset in offsets
+            )
+            or offsets[1] - offsets[0] != nbytes
+        ):
+            raise ArchiveError(
+                f"Safetensors byte offsets disagree with the shape of {name!r}"
+            )
+        records[name] = _TensorRange(dtype, tuple(shape), *offsets)
+
+    end = 0
+    for record in sorted(
+        records.values(), key=lambda item: (item.start, item.end)
+    ):
+        if record.start != end:
+            raise ArchiveError(
+                "Safetensors data offsets contain a gap or overlap"
+            )
+        end = record.end
+    if end != file_size - payload_offset:
+        raise ArchiveError("Safetensors data offsets do not cover the payload")
+    return records, metadata, payload_offset
+
+
+def _selected_names(records, names):
+    if names is None:
+        yield from sorted(records)
+        return
+    if isinstance(names, str):
+        names = (names,)
+    seen = set()
+    for name in names:
+        _name(name)
+        if name in seen:
+            raise ArchiveError(f"Tensor {name!r} was selected more than once")
+        if name not in records:
+            raise KeyError(name)
+        seen.add(name)
+        yield name
+
+
+def _range_chunks(file, start, length, chunk_bytes):
+    file.seek(start)
+    while length:
+        size = min(length, chunk_bytes)
+        yield _read_exact(file, size, "payload")
+        length -= size
+
+
+def _export_metadata(state_metadata, metadata):
+    if metadata is not None:
+        return _string_metadata(metadata)
+    section = (state_metadata or {}).get(_NATIVE_METADATA, {})
+    if section.get("format") != _METADATA_FORMAT:
+        return None
+    if section.keys() != {"format", "strings"}:
+        raise ArchiveError("Invalid indexed Safetensors metadata section")
+    return _string_metadata(section["strings"])
+
+
+def _output_header(reader, names, metadata):
+    items = {}
+    if metadata is not None:
+        items[_METADATA] = {key: metadata[key] for key in sorted(metadata)}
+    offset = 0
+    for name in names:
+        _name(name)
+        info = reader.info(name)
+        wire = _DTYPE_TO_WIRE.get(info.dtype)
+        if wire is None:
+            raise ArchiveError(
+                f"Tensor {name!r} has no supported Safetensors dtype"
+            )
+        end = offset + _safetensors_nbytes(info.dtype, info.shape)
+        items[name] = {
+            "dtype": wire,
+            "shape": info.shape,
+            "data_offsets": (offset, end),
+        }
+        offset = end
+    header = json.dumps(
+        items, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    header += b" " * (-len(header) % _HEADER_BYTES.size)
+    if len(header) > _MAX_HEADER_BYTES:
+        raise ArchiveError("Safetensors output header exceeds its size limit")
+    if _HEADER_BYTES.size + len(header) + offset > MAX_OFFSET:
+        raise ArchiveError(
+            "Safetensors output exceeds the signed file length limit"
+        )
+    return header
+
+
+def import_safetensors(
+    source,
+    destination,
+    *,
+    names=None,
+    compression="raw",
+    encryption_key=None,
+    chunk_bytes=CHUNK_BYTES,
+):
+    """Convert selected local Safetensors values to an atomic indexed archive."""
+    chunk_bytes = _chunk_size(chunk_bytes)
+    source, destination = Path(source), Path(destination)
+    _separate_paths(source, destination)
+    file, initial = _open_local(source)
+    with ExitStack() as inputs:
+        inputs.enter_context(file)
+        records, metadata, base = _read_header(file, initial.st_size)
+        selected = tuple(_selected_names(records, names))
+        state_metadata = None
+        if metadata is not None:
+            state_metadata = {
+                _NATIVE_METADATA: {
+                    "format": _METADATA_FORMAT,
+                    "strings": metadata,
+                }
+            }
+        with ArchiveWriter(
+            destination,
+            compression=compression,
+            encryption_key=encryption_key,
+            state_metadata=state_metadata,
+        ) as writer:
+            for name in selected:
+                record = records[name]
+                length = record.end - record.start
+                writer._check_entry(name)
+                writer._append(
+                    name,
+                    record.dtype,
+                    record.shape,
+                    length,
+                    _range_chunks(
+                        file, base + record.start, length, chunk_bytes
+                    ),
+                )
+            _verify_source(file, source, initial)
+            _separate_paths(source, destination)
+            inputs.close()
+    return destination
+
+
+def export_safetensors(
+    source,
+    destination,
+    *,
+    names=None,
+    source_encryption_key=None,
+    plaintext_output=False,
+    metadata=None,
+    chunk_bytes=CHUNK_BYTES,
+):
+    """Write verified little-endian values to an atomically replaced Safetensors file."""
+    if type(plaintext_output) is not bool:
+        raise ValueError("Plaintext output must be a boolean")
+    if source_encryption_key is not None and not plaintext_output:
+        raise ValueError(
+            "Exporting an encrypted archive requires plaintext_output=True"
+        )
+    chunk_bytes = _chunk_size(chunk_bytes)
+    source, destination = Path(source), Path(destination)
+    _separate_paths(source, destination)
+    file, initial = _open_local(source)
+    with ExitStack() as inputs:
+        inputs.enter_context(file)
+        reader = inputs.enter_context(
+            ArchiveReader._from_stream(file, source_encryption_key)
+        )
+        state_metadata = reader.state_metadata
+        legacy = (state_metadata or {}).get(_LEGACY_METADATA, {})
+        if (
+            names is None
+            and legacy.get("wire_version") in (4, 5)
+            and legacy.get("metadata_only")
+        ):
+            raise ArchiveError(
+                "Safetensors cannot export metadata-only tensors. "
+                "Select materialized tensor names explicitly."
+            )
+        selected = tuple(_selected_names(reader, names))
+        header = _output_header(
+            reader, selected, _export_metadata(state_metadata, metadata)
+        )
+        with _AtomicFile(destination) as output:
+            _write(output.file, _HEADER_BYTES.pack(len(header)))
+            _write(output.file, header)
+            for name in selected:
+                for chunk in reader.iter_bytes(name, chunk_bytes=chunk_bytes):
+                    _write(output.file, chunk)
+            _verify_source(file, source, initial)
+            _separate_paths(source, destination)
+            inputs.close()
+            output.commit()
+    return destination

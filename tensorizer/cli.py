@@ -271,6 +271,30 @@ def _split(args):
     )
 
 
+def _import_safetensors(args):
+    from .safetensors_io import import_safetensors
+
+    import_safetensors(
+        args.source,
+        args.destination,
+        names=args.names or None,
+        compression=args.compression,
+        encryption_key=_key_file(args.key_file, output=args.destination),
+    )
+
+
+def _export_safetensors(args):
+    from .safetensors_io import export_safetensors
+
+    export_safetensors(
+        args.source,
+        args.destination,
+        names=args.names or None,
+        source_encryption_key=_key_file(args.key_file, output=args.destination),
+        plaintext_output=args.plaintext_output,
+    )
+
+
 def _verify_shards(args):
     from .shards import ShardedArchiveReader
 
@@ -398,6 +422,28 @@ def main(argv=None):
         help="write an unencrypted checkpoint",
     )
     legacy_export.set_defaults(run=_export_legacy)
+
+    safe_import = commands.add_parser(
+        "import-safetensors",
+        help="stream a local Safetensors file into an archive",
+    )
+    safe_export = commands.add_parser(
+        "export-safetensors",
+        help="stream an archive into a local Safetensors file",
+    )
+    for command in (safe_import, safe_export):
+        command.add_argument("source", type=Path)
+        command.add_argument("destination", type=Path)
+        command.add_argument("names", nargs="*")
+        _key_option(command)
+    safe_import.add_argument("--compression", choices=CODECS, default="raw")
+    safe_import.set_defaults(run=_import_safetensors)
+    safe_export.add_argument(
+        "--plaintext-output",
+        action="store_true",
+        help="permit unencrypted output from a protected archive",
+    )
+    safe_export.set_defaults(run=_export_safetensors)
 
     split = commands.add_parser(
         "split-archive", help="write indexed shards and a new manifest"
