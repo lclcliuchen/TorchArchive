@@ -295,6 +295,73 @@ def _export_safetensors(args):
     )
 
 
+def _import_safetensors_index(args):
+    from .safetensors_index import import_safetensors_index
+
+    import_safetensors_index(
+        args.index,
+        args.destination,
+        names=args.names or None,
+        compression=args.compression,
+        encryption_key=_key_file(args.key_file, output=args.destination),
+    )
+
+
+def _export_safetensors_index(args):
+    from .safetensors_index import export_safetensors_index
+
+    export_safetensors_index(
+        args.source,
+        args.index,
+        max_shard_bytes=args.max_shard_bytes,
+        names=args.names or None,
+        source_encryption_key=_key_file(args.key_file, output=args.index),
+        plaintext_output=args.plaintext_output,
+    )
+
+
+def _create_delta(args):
+    from .delta import create_delta
+
+    create_delta(
+        args.base,
+        args.target,
+        args.destination,
+        compression=args.compression,
+        base_encryption_key=_key_file(
+            args.base_key_file, output=args.destination
+        ),
+        target_encryption_key=_key_file(
+            args.target_key_file, output=args.destination
+        ),
+        destination_encryption_key=_key_file(
+            args.output_key_file, output=args.destination
+        ),
+        plaintext_output=args.plaintext_output,
+    )
+
+
+def _apply_delta(args):
+    from .delta import apply_delta
+
+    apply_delta(
+        args.base,
+        args.delta,
+        args.destination,
+        compression=args.compression,
+        base_encryption_key=_key_file(
+            args.base_key_file, output=args.destination
+        ),
+        delta_encryption_key=_key_file(
+            args.delta_key_file, output=args.destination
+        ),
+        destination_encryption_key=_key_file(
+            args.output_key_file, output=args.destination
+        ),
+        plaintext_output=args.plaintext_output,
+    )
+
+
 def _verify_shards(args):
     from .shards import ShardedArchiveReader
 
@@ -334,6 +401,30 @@ def _key_option(parser):
         type=Path,
         help="file containing a raw 32-byte archive key",
     )
+
+
+def _delta_options(parser, source):
+    parser.add_argument("base", type=Path)
+    parser.add_argument(source, type=Path)
+    parser.add_argument("destination", type=Path)
+    parser.add_argument("--compression", choices=CODECS, default="raw")
+    parser.add_argument(
+        "--base-key-file",
+        type=Path,
+        help="raw 32-byte key for the base archive",
+    )
+    parser.add_argument(
+        f"--{source}-key-file",
+        type=Path,
+        help=f"raw 32-byte key for the {source} archive",
+    )
+    destination = parser.add_mutually_exclusive_group()
+    destination.add_argument(
+        "--output-key-file",
+        type=Path,
+        help="raw 32-byte key for the output archive",
+    )
+    destination.add_argument("--plaintext-output", action="store_true")
 
 
 def main(argv=None):
@@ -444,6 +535,46 @@ def main(argv=None):
         help="permit unencrypted output from a protected archive",
     )
     safe_export.set_defaults(run=_export_safetensors)
+
+    index_import = commands.add_parser(
+        "import-safetensors-index",
+        help="stream a checkpoint listed by a local Safetensors index",
+    )
+    index_import.add_argument("index", type=Path)
+    index_import.add_argument("destination", type=Path)
+    index_import.add_argument("names", nargs="*")
+    index_import.add_argument("--compression", choices=CODECS, default="raw")
+    _key_option(index_import)
+    index_import.set_defaults(run=_import_safetensors_index)
+
+    index_export = commands.add_parser(
+        "export-safetensors-index",
+        help="publish content-addressed shards and a local Safetensors index",
+    )
+    index_export.add_argument("source", type=Path)
+    index_export.add_argument("index", type=Path)
+    index_export.add_argument("names", nargs="*")
+    index_export.add_argument(
+        "--max-shard-bytes",
+        type=int,
+        required=True,
+        help="logical tensor payload limit per shard",
+    )
+    index_export.add_argument("--plaintext-output", action="store_true")
+    _key_option(index_export)
+    index_export.set_defaults(run=_export_safetensors_index)
+
+    delta = commands.add_parser(
+        "create-delta", help="store added and changed checkpoint tensors"
+    )
+    _delta_options(delta, "target")
+    delta.set_defaults(run=_create_delta)
+    apply = commands.add_parser(
+        "apply-delta",
+        help="reconstruct a verified checkpoint from its base and delta",
+    )
+    _delta_options(apply, "delta")
+    apply.set_defaults(run=_apply_delta)
 
     split = commands.add_parser(
         "split-archive", help="write indexed shards and a new manifest"

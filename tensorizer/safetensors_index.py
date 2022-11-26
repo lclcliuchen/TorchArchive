@@ -1,0 +1,616 @@
+"""Verified local checkpoints described by a Hugging Face Safetensors index."""
+
+import errno
+import hashlib
+import json
+import os
+import stat
+import tempfile
+from collections import defaultdict
+from contextlib import ExitStack
+from dataclasses import dataclass
+from itertools import groupby
+from pathlib import Path
+
+from .archive import (
+    CHUNK_BYTES,
+    ArchiveReader,
+    ArchiveWriter,
+    _AtomicFile,
+    _positive_integer,
+    _separate_paths,
+    _write,
+)
+from .format import (
+    MAX_INDEX_BYTES,
+    MAX_OFFSET,
+    ArchiveError,
+    IntegrityError,
+    _no_duplicate_fields,
+)
+from .safetensors_io import (
+    _append_range,
+    _check_plaintext_output,
+    _check_utf8,
+    _chunk_size,
+    _export_selection,
+    _header_integer,
+    _name,
+    _native_metadata,
+    _noninteger_number,
+    _open_local,
+    _output_header,
+    _range_chunks,
+    _read_exact,
+    _read_header,
+    _revision,
+    _selected_names,
+    _string_metadata,
+    _verify_source,
+    _write_checkpoint,
+)
+from .shards import _sync_directory
+
+_MAX_SHARDS = 10_000
+_MAX_TOTAL_HEADERS = 100_000_000
+
+
+@dataclass(frozen=True, slots=True)
+class _Shard:
+    records: dict
+    start: int
+    snapshot: os.stat_result
+
+
+def _shard_path(name):
+    if not isinstance(name, str):
+        raise ArchiveError("Safetensors shard paths must be relative strings")
+    _check_utf8(name, "shard path")
+    parts = tuple(name.split("/"))
+    if (
+        len(parts) > 32
+        or any(part in ("", ".", "..") for part in parts)
+        or any(part.rstrip(" .") != part for part in parts)
+        or any(mark in name for mark in ("\\", ":", "\0"))
+        or not parts[-1].endswith(".safetensors")
+        or parts[-1] == ".safetensors"
+    ):
+        raise ArchiveError(f"Unsafe Safetensors shard path {name!r}")
+    return parts
+
+
+def _identity(metadata):
+    return metadata.st_dev, metadata.st_ino
+
+
+def _check_directory(metadata):
+    if not stat.S_ISDIR(metadata.st_mode) or _is_reparse_point(metadata):
+        raise ArchiveError(
+            "Safetensors shard directories cannot be symbolic links"
+        )
+
+
+def _check_file(metadata):
+    if not stat.S_ISREG(metadata.st_mode) or _is_reparse_point(metadata):
+        raise ArchiveError("Safetensors index and shards must be regular files")
+
+
+def _is_reparse_point(metadata):
+    return getattr(metadata, "st_file_attributes", 0) & getattr(
+        stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
+    )
+
+
+def _supports_relative_files():
+    return (
+        os.open in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
+    )
+
+
+class _CheckpointDirectory:
+    """Open a contained member without following shard-path symlinks."""
+
+    def __init__(self, path):
+        self.path = path
+        metadata = path.lstat()
+        _check_directory(metadata)
+        self.identity = _identity(metadata)
+
+    def _check_root(self):
+        metadata = self.path.lstat()
+        _check_directory(metadata)
+        if _identity(metadata) != self.identity:
+            raise IntegrityError("Safetensors checkpoint directory changed")
+
+    def _stat_member(self, parts):
+        self._check_root()
+        path = self.path
+        for component in parts[:-1]:
+            path /= component
+            _check_directory(path.lstat())
+        metadata = (path / parts[-1]).lstat()
+        _check_file(metadata)
+        return metadata
+
+    def open(self, parts):
+        if _supports_relative_files():
+            return self._open_relative(parts)
+        before = self._stat_member(parts)
+        file, opened = _open_local(self.path.joinpath(*parts))
+        try:
+            if _revision(before) != _revision(opened) or _revision(
+                self._stat_member(parts)
+            ) != _revision(opened):
+                raise IntegrityError(
+                    "Safetensors shard path changed during open"
+                )
+        except BaseException:
+            file.close()
+            raise
+        return file, opened
+
+    def _open_root(self):
+        self._check_root()
+        descriptor = os.open(
+            self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
+        if _identity(os.fstat(descriptor)) != self.identity:
+            os.close(descriptor)
+            raise IntegrityError("Safetensors checkpoint directory changed")
+        return descriptor
+
+    def _open_relative(self, parts):
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        with ExitStack() as directories:
+            parent = self._open_root()
+            directories.callback(os.close, parent)
+            for component in parts[:-1]:
+                before = os.stat(
+                    component, dir_fd=parent, follow_symlinks=False
+                )
+                _check_directory(before)
+                parent = os.open(component, directory_flags, dir_fd=parent)
+                directories.callback(os.close, parent)
+                if _identity(before) != _identity(os.fstat(parent)):
+                    raise IntegrityError(
+                        "Safetensors shard directory changed during open"
+                    )
+            name = parts[-1]
+            before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            _check_file(before)
+            flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+            descriptor = os.open(name, flags, dir_fd=parent)
+            try:
+                opened = os.fstat(descriptor)
+                _check_file(opened)
+                if _revision(before) != _revision(opened):
+                    raise IntegrityError(
+                        "Safetensors shard changed during open"
+                    )
+                return os.fdopen(descriptor, "rb"), opened
+            except BaseException:
+                os.close(descriptor)
+                raise
+
+
+def _check_fstat(file, snapshot):
+    if _revision(os.fstat(file.fileno())) != _revision(snapshot):
+        raise IntegrityError("Safetensors input changed during conversion")
+
+
+def _require_member(directory, path, expected):
+    file, actual = directory.open(path)
+    if _revision(actual) != _revision(expected):
+        file.close()
+        raise IntegrityError(f"Safetensors input {'/'.join(path)!r} changed")
+    return file
+
+
+def _check_destination_alias(destination, sources):
+    try:
+        target = _identity(destination.stat())
+    except FileNotFoundError:
+        return
+    if any(_identity(source) == target for source in sources):
+        raise ValueError("Input and output must be separate files")
+
+
+def _read_index(file, initial):
+    if not 2 <= initial.st_size <= MAX_INDEX_BYTES:
+        raise ArchiveError(
+            "Safetensors index exceeds its supported size bounds"
+        )
+    try:
+        value = json.loads(
+            _read_exact(file, initial.st_size, "index").decode("utf-8"),
+            object_pairs_hook=_no_duplicate_fields,
+            parse_int=_header_integer,
+            parse_float=_noninteger_number,
+            parse_constant=_noninteger_number,
+        )
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
+        raise ArchiveError(f"Invalid Safetensors index JSON: {error}") from None
+    if (
+        not isinstance(value, dict)
+        or not value.keys() <= {"weight_map", "metadata"}
+        or not isinstance(value.get("weight_map"), dict)
+    ):
+        raise ArchiveError("Safetensors index requires a weight_map object")
+    fields = value.get("metadata", {})
+    if not isinstance(fields, dict):
+        raise ArchiveError("Safetensors index metadata must be an object")
+    total_size = None
+    if "total_size" in fields:
+        total_size = fields.pop("total_size")
+        if type(total_size) is not int or not 0 <= total_size <= MAX_OFFSET:
+            raise ArchiveError("Invalid total_size in Safetensors index")
+    if "total_parameters" in fields:
+        parameters = fields.pop("total_parameters")
+        if type(parameters) is not int or not 0 <= parameters <= MAX_OFFSET:
+            raise ArchiveError("Invalid total_parameters in Safetensors index")
+    strings = _string_metadata(fields)
+    weights, sources = {}, defaultdict(set)
+    for name, shard in value["weight_map"].items():
+        _name(name)
+        path = _shard_path(shard)
+        weights[name] = path
+        sources[path].add(name)
+    if len(sources) > _MAX_SHARDS:
+        raise ArchiveError("Safetensors index references too many shards")
+    _check_fstat(file, initial)
+    return weights, sources, strings, total_size
+
+
+def _plan_import(directory, sources, index_strings, total_size):
+    remaining = _MAX_TOTAL_HEADERS
+    shard_strings, identities, plans = None, set(), {}
+    physical_payload = 0
+    for path, expected in sources.items():
+        file, metadata = directory.open(path)
+        with file:
+            identity = _identity(metadata)
+            if identity in identities:
+                raise ArchiveError("Safetensors index aliases a shard file")
+            identities.add(identity)
+            records, strings, start = _read_header(
+                file, metadata.st_size, remaining_header_bytes=remaining
+            )
+            if records.keys() != expected:
+                raise ArchiveError(
+                    f"Safetensors weight_map disagrees with {'/'.join(path)!r}"
+                )
+            if plans and strings != shard_strings:
+                raise ArchiveError(
+                    "Safetensors shard string metadata differs between files"
+                )
+            shard_strings = strings
+            remaining -= start
+            physical_payload += metadata.st_size - start
+            if physical_payload > MAX_OFFSET:
+                raise ArchiveError(
+                    "Safetensors checkpoint exceeds the signed file length limit"
+                )
+            _check_fstat(file, metadata)
+        plans[path] = _Shard(records, start, metadata)
+    if total_size is not None and total_size != physical_payload:
+        raise ArchiveError(
+            "Safetensors index total_size disagrees with the shard payloads"
+        )
+    output_strings = shard_strings
+    if index_strings:
+        output_strings = dict(shard_strings or {})
+        for key, item in index_strings.items():
+            if key in output_strings and output_strings[key] != item:
+                raise ArchiveError(
+                    "Safetensors index and shard string metadata disagree"
+                )
+            output_strings[key] = item
+    return plans, output_strings
+
+
+def import_safetensors_index(
+    index,
+    destination,
+    *,
+    names=None,
+    compression="raw",
+    encryption_key=None,
+    chunk_bytes=CHUNK_BYTES,
+):
+    """Stream a verified local Safetensors index and its shards into an archive."""
+    chunk_bytes = _chunk_size(chunk_bytes)
+    index, destination = Path(index), Path(destination)
+    _separate_paths(index, destination)
+    directory = _CheckpointDirectory(index.parent.resolve(strict=True))
+    index_member = (index.name,)
+    file, initial = directory.open(index_member)
+    with file:
+        weights, sources, index_strings, total_size = _read_index(file, initial)
+
+    selected = tuple(_selected_names(weights, names))
+    shards, strings = _plan_import(
+        directory, sources, index_strings, total_size
+    )
+    snapshots = {path: shard.snapshot for path, shard in shards.items()}
+    snapshots[index_member] = initial
+    _check_destination_alias(destination, snapshots.values())
+    with ArchiveWriter(
+        destination,
+        compression=compression,
+        encryption_key=encryption_key,
+        state_metadata=_native_metadata(strings),
+    ) as writer:
+        for path, group in groupby(selected, key=weights.__getitem__):
+            shard = shards[path]
+            with _require_member(directory, path, shard.snapshot) as file:
+                for name in group:
+                    _append_range(
+                        writer,
+                        name,
+                        shard.records[name],
+                        file,
+                        shard.start,
+                        chunk_bytes,
+                    )
+                _check_fstat(file, shard.snapshot)
+        for path, snapshot in snapshots.items():
+            with _require_member(directory, path, snapshot):
+                pass
+        if index.parent.resolve(strict=True) != directory.path:
+            raise IntegrityError(
+                "Safetensors index directory changed during conversion"
+            )
+        _check_destination_alias(destination, snapshots.values())
+    return destination
+
+
+def _shard_groups(reader, names, budget):
+    group, groups, used = [], [], 0
+    for name in names:
+        nbytes = reader.info(name).nbytes
+        if nbytes > budget:
+            raise ArchiveError(
+                f"Tensor {name!r} exceeds the Safetensors shard byte budget"
+            )
+        if group and used + nbytes > budget:
+            groups.append(group)
+            group, used = [], 0
+        group.append(name)
+        used += nbytes
+    if group:
+        groups.append(group)
+    if not groups or len(groups) > _MAX_SHARDS:
+        raise ArchiveError(
+            "Safetensors sharded export requires between 1 and 10000 shards"
+        )
+    return groups
+
+
+def _digest_range(file, start, length, chunk_bytes, *digests):
+    for chunk in _range_chunks(file, start, length, chunk_bytes):
+        for digest in digests:
+            digest.update(chunk)
+
+
+def _verify_written_shard(path, reader, names, metadata, chunk_bytes):
+    file, snapshot = _open_local(path)
+    with file:
+        records, strings, base = _read_header(file, snapshot.st_size)
+        if tuple(records) != tuple(names) or strings != metadata:
+            raise IntegrityError(
+                "Staged Safetensors shard index or metadata disagrees"
+            )
+        digest = hashlib.sha256()
+        _digest_range(file, 0, base, chunk_bytes, digest)
+        position = 0
+        for name in names:
+            record, info = records[name], reader.info(name)
+            end = position + info.nbytes
+            if (record.dtype, record.shape, record.start, record.end) != (
+                info.dtype,
+                info.shape,
+                position,
+                end,
+            ):
+                raise IntegrityError(
+                    f"Staged Safetensors tensor {name!r} descriptor disagrees"
+                )
+            payload = hashlib.sha256()
+            _digest_range(
+                file,
+                base + position,
+                info.nbytes,
+                chunk_bytes,
+                payload,
+                digest,
+            )
+            if payload.hexdigest() != info.sha256:
+                raise IntegrityError(
+                    f"Staged Safetensors tensor {name!r} SHA-256 disagrees"
+                )
+            position = end
+        _verify_source(file, path, snapshot)
+    return digest.hexdigest(), snapshot
+
+
+def _existing_generation(directory, fingerprints, chunk_bytes):
+    existing = _CheckpointDirectory(directory)
+    verified = {}
+    for name, (expected, _) in fingerprints.items():
+        file, snapshot = existing.open((name,))
+        with file:
+            digest = hashlib.sha256()
+            _digest_range(file, 0, snapshot.st_size, chunk_bytes, digest)
+            _check_fstat(file, snapshot)
+            if digest.hexdigest() != expected:
+                raise IntegrityError(
+                    f"Safetensors generation shard {name!r} has changed"
+                )
+        verified[name] = snapshot
+    return verified
+
+
+def _publish_generation(staged, destination, fingerprints, chunk_bytes):
+    if not os.path.lexists(destination):
+        try:
+            os.rename(staged, destination)
+        except OSError as error:
+            if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
+        else:
+            return {
+                name: snapshot for name, (_, snapshot) in fingerprints.items()
+            }
+    return _existing_generation(destination, fingerprints, chunk_bytes)
+
+
+def _commit_index(output, parent, generation):
+    if not _supports_relative_files() or os.rename not in os.supports_dir_fd:
+        output.commit()
+        return
+    descriptor = parent._open_root()
+    try:
+        generated = os.stat(
+            generation.path.name, dir_fd=descriptor, follow_symlinks=False
+        )
+        _check_directory(generated)
+        if _identity(generated) != generation.identity:
+            raise IntegrityError(
+                "Safetensors shard generation changed before publication"
+            )
+        output.file.flush()
+        os.fsync(output.file.fileno())
+        staged = os.stat(
+            output.stage.name, dir_fd=descriptor, follow_symlinks=False
+        )
+        _check_file(staged)
+        if _identity(staged) != _identity(os.fstat(output.file.fileno())):
+            raise IntegrityError(
+                "Safetensors staged index changed before publication"
+            )
+        output.file.close()
+        os.replace(
+            output.stage.name,
+            output.path.name,
+            src_dir_fd=descriptor,
+            dst_dir_fd=descriptor,
+        )
+        output.committed = True
+    finally:
+        os.close(descriptor)
+
+
+def export_safetensors_index(
+    source,
+    index,
+    *,
+    max_shard_bytes,
+    names=None,
+    source_encryption_key=None,
+    plaintext_output=False,
+    metadata=None,
+    chunk_bytes=CHUNK_BYTES,
+):
+    """Publish verified sharded Safetensors files through an atomic index."""
+    _check_plaintext_output(source_encryption_key, plaintext_output)
+    chunk_bytes = _chunk_size(chunk_bytes)
+    budget = _positive_integer(max_shard_bytes, "Safetensors shard byte budget")
+    if budget > MAX_OFFSET:
+        raise ValueError(
+            "Safetensors shard byte budget exceeds the signed file length limit"
+        )
+    source, index = Path(source), Path(index)
+    _separate_paths(source, index)
+    output_directory = _CheckpointDirectory(index.parent.resolve(strict=True))
+    index_target = output_directory.path / index.name
+    file, initial = _open_local(source)
+    with ExitStack() as inputs:
+        inputs.enter_context(file)
+        reader = inputs.enter_context(
+            ArchiveReader._from_stream(file, source_encryption_key)
+        )
+        selected, strings = _export_selection(reader, names, metadata)
+        strings = {"format": "pt", **(strings or {})}
+        groups = _shard_groups(reader, selected, budget)
+        with tempfile.TemporaryDirectory(
+            dir=output_directory.path, prefix=".tensorizer-safetensors-"
+        ) as stage_path:
+            stage = Path(stage_path)
+            fingerprints, files = {}, {}
+            total_headers = 0
+            for ordinal, group in enumerate(groups, start=1):
+                name = f"model-{ordinal:05d}-of-{len(groups):05d}.safetensors"
+                path = stage / name
+                header = _output_header(reader, group, strings)
+                total_headers += 8 + len(header)
+                if total_headers > _MAX_TOTAL_HEADERS:
+                    raise ArchiveError(
+                        "Combined Safetensors headers exceed their size limit"
+                    )
+                with path.open("xb") as output:
+                    _write_checkpoint(
+                        output, reader, group, header, chunk_bytes
+                    )
+                    output.flush()
+                    os.fsync(output.fileno())
+                fingerprints[name] = _verify_written_shard(
+                    path, reader, group, strings, chunk_bytes
+                )
+                files.update((key, name) for key in group)
+            digest = hashlib.sha256()
+            for fingerprint, _ in fingerprints.values():
+                digest.update(bytes.fromhex(fingerprint))
+            generation = f"model-shards-{digest.hexdigest()}"
+            manifest = (
+                json.dumps(
+                    {
+                        "metadata": {
+                            "total_size": sum(
+                                reader.info(name).nbytes for name in selected
+                            )
+                        },
+                        "weight_map": {
+                            key: f"{generation}/{filename}"
+                            for key, filename in files.items()
+                        },
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                + b"\n"
+            )
+            if len(manifest) > MAX_INDEX_BYTES:
+                raise ArchiveError(
+                    "Safetensors output index exceeds its size limit"
+                )
+            _verify_source(file, source, initial)
+            _separate_paths(source, index)
+            inputs.close()
+            _sync_directory(stage)
+            output_directory._check_root()
+            if index.parent.resolve(strict=True) != output_directory.path:
+                raise IntegrityError(
+                    "Safetensors index directory changed during export"
+                )
+            published = output_directory.path / generation
+            snapshots = _publish_generation(
+                stage, published, fingerprints, chunk_bytes
+            )
+            _sync_directory(output_directory.path)
+            with _AtomicFile(index_target) as output:
+                _write(output.file, manifest)
+                directory = _CheckpointDirectory(published)
+                for name, snapshot in snapshots.items():
+                    with _require_member(directory, (name,), snapshot):
+                        pass
+                output_directory._check_root()
+                if index.parent.resolve(strict=True) != output_directory.path:
+                    raise IntegrityError(
+                        "Safetensors index directory changed during export"
+                    )
+                _commit_index(output, output_directory, directory)
+    return index

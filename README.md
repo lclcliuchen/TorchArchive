@@ -630,6 +630,42 @@ before replacing the destination. In Python, use `import_safetensors` and
 `export_safetensors`. The export API also accepts a replacement string metadata
 mapping. [Safetensors wire format](https://github.com/huggingface/safetensors#format)
 
+### Import and export Safetensors shard indexes
+
+```sh
+tensorizer import-safetensors-index model.safetensors.index.json model.tza --compression zlib
+tensorizer export-safetensors-index model.tza model.safetensors.index.json \
+  --max-shard-bytes 67108864
+```
+
+The index uses the Hugging Face `weight_map` and `metadata.total_size` fields.
+Import validates relative paths and the tensor inventories of all referenced
+shards before copying selected ranges. Export packs whole tensors under the
+logical payload budget, verifies the completed shard group, and then replaces
+the index. Keep its relative shard directory together with the index when
+moving an export. Both commands accept selected tensor names. Use `--key-file`
+to read or create the native encrypted archive. Export from an encrypted
+archive requires `--plaintext-output`. The Python equivalents are
+`import_safetensors_index` and `export_safetensors_index`.
+
+## Create incremental checkpoints
+
+```sh
+tensorizer create-delta base.tza target.tza update.tza
+tensorizer apply-delta base.tza update.tza restored.tza
+```
+
+The delta stores added or changed tensor payloads and a versioned description
+of the target's order, metadata, shapes, dtypes, and digests. An omitted tensor
+is deleted during reconstruction. A logical checkpoint fingerprint identifies
+the exact base independent of archive compression and framing. Apply verifies
+that base and the complete staged output before replacing the destination.
+
+Use `--base-key-file` and `--target-key-file` or `--delta-key-file` for encrypted
+inputs. A single input key or matching input keys are carried to the destination
+by default. When input keys differ, set `--output-key-file` or explicitly select
+`--plaintext-output`. Use `create_delta` and `apply_delta` in Python.
+
 ## Tests
 
 ```sh

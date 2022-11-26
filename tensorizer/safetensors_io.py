@@ -183,7 +183,7 @@ def _noninteger_number(_):
     raise ArchiveError("Safetensors header numbers must be integers")
 
 
-def _read_header(file, file_size):
+def _read_header(file, file_size, *, remaining_header_bytes=None):
     (length,) = _HEADER_BYTES.unpack(
         _read_exact(file, _HEADER_BYTES.size, "prefix")
     )
@@ -192,6 +192,13 @@ def _read_header(file, file_size):
             "Safetensors header length exceeds its supported bounds"
         )
     payload_offset = _HEADER_BYTES.size + length
+    if (
+        remaining_header_bytes is not None
+        and payload_offset > remaining_header_bytes
+    ):
+        raise ArchiveError(
+            "Combined Safetensors headers exceed their size limit"
+        )
     if not payload_offset <= file_size <= MAX_OFFSET:
         raise ArchiveError("Safetensors header or file size is invalid")
     encoded = _read_exact(file, length, "header")
@@ -290,6 +297,24 @@ def _range_chunks(file, start, length, chunk_bytes):
         length -= size
 
 
+def _native_metadata(metadata):
+    if metadata is None:
+        return None
+    return {_NATIVE_METADATA: {"format": _METADATA_FORMAT, "strings": metadata}}
+
+
+def _append_range(writer, name, record, file, base, chunk_bytes):
+    length = record.end - record.start
+    writer._check_entry(name)
+    writer._append(
+        name,
+        record.dtype,
+        record.shape,
+        length,
+        _range_chunks(file, base + record.start, length, chunk_bytes),
+    )
+
+
 def _export_metadata(state_metadata, metadata):
     if metadata is not None:
         return _string_metadata(metadata)
@@ -299,6 +324,32 @@ def _export_metadata(state_metadata, metadata):
     if section.keys() != {"format", "strings"}:
         raise ArchiveError("Invalid indexed Safetensors metadata section")
     return _string_metadata(section["strings"])
+
+
+def _check_plaintext_output(source_encryption_key, plaintext_output):
+    if type(plaintext_output) is not bool:
+        raise ValueError("Plaintext output must be a boolean")
+    if source_encryption_key is not None and not plaintext_output:
+        raise ValueError(
+            "Exporting an encrypted archive requires plaintext_output=True"
+        )
+
+
+def _export_selection(reader, names, metadata):
+    state_metadata = reader.state_metadata
+    legacy = (state_metadata or {}).get(_LEGACY_METADATA, {})
+    if (
+        names is None
+        and legacy.get("wire_version") in (4, 5)
+        and legacy.get("metadata_only")
+    ):
+        raise ArchiveError(
+            "Safetensors cannot export metadata-only tensors. "
+            "Select materialized tensor names explicitly."
+        )
+    return tuple(_selected_names(reader, names)), _export_metadata(
+        state_metadata, metadata
+    )
 
 
 def _output_header(reader, names, metadata):
@@ -334,6 +385,14 @@ def _output_header(reader, names, metadata):
     return header
 
 
+def _write_checkpoint(file, reader, names, header, chunk_bytes):
+    _write(file, _HEADER_BYTES.pack(len(header)))
+    _write(file, header)
+    for name in names:
+        for chunk in reader.iter_bytes(name, chunk_bytes=chunk_bytes):
+            _write(file, chunk)
+
+
 def import_safetensors(
     source,
     destination,
@@ -352,32 +411,15 @@ def import_safetensors(
         inputs.enter_context(file)
         records, metadata, base = _read_header(file, initial.st_size)
         selected = tuple(_selected_names(records, names))
-        state_metadata = None
-        if metadata is not None:
-            state_metadata = {
-                _NATIVE_METADATA: {
-                    "format": _METADATA_FORMAT,
-                    "strings": metadata,
-                }
-            }
         with ArchiveWriter(
             destination,
             compression=compression,
             encryption_key=encryption_key,
-            state_metadata=state_metadata,
+            state_metadata=_native_metadata(metadata),
         ) as writer:
             for name in selected:
-                record = records[name]
-                length = record.end - record.start
-                writer._check_entry(name)
-                writer._append(
-                    name,
-                    record.dtype,
-                    record.shape,
-                    length,
-                    _range_chunks(
-                        file, base + record.start, length, chunk_bytes
-                    ),
+                _append_range(
+                    writer, name, records[name], file, base, chunk_bytes
                 )
             _verify_source(file, source, initial)
             _separate_paths(source, destination)
@@ -396,12 +438,7 @@ def export_safetensors(
     chunk_bytes=CHUNK_BYTES,
 ):
     """Write verified little-endian values to an atomically replaced Safetensors file."""
-    if type(plaintext_output) is not bool:
-        raise ValueError("Plaintext output must be a boolean")
-    if source_encryption_key is not None and not plaintext_output:
-        raise ValueError(
-            "Exporting an encrypted archive requires plaintext_output=True"
-        )
+    _check_plaintext_output(source_encryption_key, plaintext_output)
     chunk_bytes = _chunk_size(chunk_bytes)
     source, destination = Path(source), Path(destination)
     _separate_paths(source, destination)
@@ -411,27 +448,12 @@ def export_safetensors(
         reader = inputs.enter_context(
             ArchiveReader._from_stream(file, source_encryption_key)
         )
-        state_metadata = reader.state_metadata
-        legacy = (state_metadata or {}).get(_LEGACY_METADATA, {})
-        if (
-            names is None
-            and legacy.get("wire_version") in (4, 5)
-            and legacy.get("metadata_only")
-        ):
-            raise ArchiveError(
-                "Safetensors cannot export metadata-only tensors. "
-                "Select materialized tensor names explicitly."
-            )
-        selected = tuple(_selected_names(reader, names))
-        header = _output_header(
-            reader, selected, _export_metadata(state_metadata, metadata)
-        )
+        selected, output_metadata = _export_selection(reader, names, metadata)
+        header = _output_header(reader, selected, output_metadata)
         with _AtomicFile(destination) as output:
-            _write(output.file, _HEADER_BYTES.pack(len(header)))
-            _write(output.file, header)
-            for name in selected:
-                for chunk in reader.iter_bytes(name, chunk_bytes=chunk_bytes):
-                    _write(output.file, chunk)
+            _write_checkpoint(
+                output.file, reader, selected, header, chunk_bytes
+            )
             _verify_source(file, source, initial)
             _separate_paths(source, destination)
             inputs.close()

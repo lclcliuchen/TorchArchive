@@ -14,6 +14,7 @@ from .archive import (
     repack_archive,
     save_state_dict,
 )
+from .delta import apply_delta, create_delta
 from .format import ArchiveError, IntegrityError, TensorInfo
 from .legacy import (
     LegacyArchiveReader,
@@ -21,6 +22,10 @@ from .legacy import (
     migrate_legacy_archive,
 )
 from .legacy_export import export_legacy_archive
+from .safetensors_index import (
+    export_safetensors_index,
+    import_safetensors_index,
+)
 from .safetensors_io import export_safetensors, import_safetensors
 from .shards import (
     ShardedArchiveReader,
@@ -44,9 +49,13 @@ __all__ = [
     "ShardedArchiveReader",
     "TensorInfo",
     "__version__",
+    "apply_delta",
+    "create_delta",
     "export_legacy_archive",
     "export_safetensors",
+    "export_safetensors_index",
     "import_safetensors",
+    "import_safetensors_index",
     "load_state_dict",
     "merge_sharded_archive",
     "migrate_legacy_archive",
