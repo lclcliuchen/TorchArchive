@@ -18,6 +18,8 @@ from itertools import groupby
 from pathlib import Path
 
 from ._module_select import load_into_module as _load_into_module
+from ._prefetch import MAX_PREFETCH_WORKERS
+from ._shard_prefetch import visit_prefetched_shards
 from .archive import (
     CHUNK_BYTES,
     DEFAULT_MAX_TENSOR_BYTES,
@@ -313,28 +315,42 @@ def _decode_manifest(data, encrypted):
     return directory, state_metadata(raw["state_metadata"]), shards
 
 
-def _manifest(path, key):
-    file, metadata = _regular_file(path)
-    with file, ExitStack() as cleanup:
-        encrypted = file.read(len(ENCRYPTED_MAGIC)) == ENCRYPTED_MAGIC
+@contextmanager
+def _read_manifest(file, key):
+    with ExitStack() as cleanup:
+        physical_size = file.seek(0, os.SEEK_END)
         file.seek(0)
+        prefix = file.read(min(physical_size, len(ENCRYPTED_MAGIC)))
+        encrypted = prefix == ENCRYPTED_MAGIC
         if encrypted != (key is not None):
             raise ArchiveError(
                 "Shard manifest encryption requires the matching key option"
             )
-        reader = file
         if encrypted:
+            file.seek(0)
             reader = cleanup.enter_context(
                 closing(_encrypted_archive().EncryptedReader(file, key))
             )
-            if reader.seek(0, os.SEEK_END) > MAX_INDEX_BYTES:
+            size = reader.seek(0, os.SEEK_END)
+            if size > MAX_INDEX_BYTES:
                 raise ArchiveError("Shard manifest exceeds its size limit")
             reader.seek(0)
-        data = reader.read(MAX_INDEX_BYTES + 1)
+            data = reader.read(size)
+        else:
+            size = physical_size
+            if size > MAX_INDEX_BYTES:
+                raise ArchiveError("Shard manifest exceeds its size limit")
+            data = prefix + file.read(size - len(prefix))
+        if len(data) != size:
+            raise ArchiveError("Truncated shard manifest")
+        yield _decode_manifest(data, encrypted)
+
+
+def _manifest(path, key):
+    file, metadata = _regular_file(path)
+    with file, _read_manifest(file, key) as manifest:
         _assert_unchanged(file, metadata, "Shard manifest changed during read")
-        if len(data) > MAX_INDEX_BYTES:
-            raise ArchiveError("Shard manifest exceeds its size limit")
-    return _decode_manifest(data, encrypted)
+        return manifest
 
 
 def _tensor_signature(info):
@@ -342,7 +358,7 @@ def _tensor_signature(info):
 
 
 @contextmanager
-def _verified_shard(directory, shard, key, max_tensor_bytes, cancel=None):
+def _admitted_shard(directory, shard, cancel=None):
     file, metadata = directory.open(shard.file)
     with file:
         if (
@@ -352,33 +368,56 @@ def _verified_shard(directory, shard, key, max_tensor_bytes, cancel=None):
             raise IntegrityError(
                 f"Shard file {shard.file!r} failed size or SHA-256 verification"
             )
-        file.seek(0)
-        with ArchiveReader._from_stream(file, key) as reader:
-            if reader.state_metadata is not None:
-                raise IntegrityError(
-                    f"Shard file {shard.file!r} contains unexpected module metadata"
-                )
-            if tuple(reader) != tuple(tensor.name for tensor in shard.tensors):
-                raise IntegrityError(
-                    f"Shard file {shard.file!r} contains a different tensor order"
-                )
-            for expected in shard.tensors:
-                actual = reader.info(expected.name)
-                if _tensor_signature(actual) != _tensor_signature(expected):
-                    raise IntegrityError(
-                        f"Shard tensor {expected.name!r} disagrees with its manifest"
-                    )
-            reader._max_tensor_bytes = max_tensor_bytes
-            yield reader
-            _assert_unchanged(
-                file,
-                metadata,
-                f"Shard file {shard.file!r} changed during read",
+        yield file, metadata
+
+
+def _check_shard_index(reader, shard):
+    if reader.state_metadata is not None:
+        raise IntegrityError(
+            f"Shard file {shard.file!r} contains unexpected module metadata"
+        )
+    if tuple(reader) != tuple(tensor.name for tensor in shard.tensors):
+        raise IntegrityError(
+            f"Shard file {shard.file!r} contains a different tensor order"
+        )
+    for expected in shard.tensors:
+        actual = reader.info(expected.name)
+        if _tensor_signature(actual) != _tensor_signature(expected):
+            raise IntegrityError(
+                f"Shard tensor {expected.name!r} disagrees with its manifest"
             )
 
 
+@contextmanager
+def _read_shard(file, metadata, shard, key, max_tensor_bytes):
+    _assert_unchanged(
+        file,
+        metadata,
+        f"Shard file {shard.file!r} changed after SHA-256 verification",
+    )
+    file.seek(0)
+    with ArchiveReader._from_stream(file, key) as reader:
+        _check_shard_index(reader, shard)
+        reader._max_tensor_bytes = max_tensor_bytes
+        yield reader
+        _assert_unchanged(
+            file,
+            metadata,
+            f"Shard file {shard.file!r} changed during read",
+        )
+
+
+@contextmanager
+def _verified_shard(directory, shard, key, max_tensor_bytes, cancel=None):
+    with _admitted_shard(directory, shard, cancel) as (file, metadata):
+        with _read_shard(
+            file, metadata, shard, key, max_tensor_bytes
+        ) as reader:
+            yield reader
+
+
 class ShardedArchiveReader(Mapping):
-    """Read verified shards with one shard file open per bulk reader operation."""
+    """Read verified shards and optionally prefetch shards for module loading."""
 
     def __init__(
         self,
@@ -386,10 +425,18 @@ class ShardedArchiveReader(Mapping):
         *,
         encryption_key=None,
         max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
+        prefetch_workers=1,
     ):
         self._max_tensor_bytes = _positive_integer(
             max_tensor_bytes, "Tensor byte limit"
         )
+        self._prefetch_workers = _positive_integer(
+            prefetch_workers, "Prefetch worker count"
+        )
+        if self._prefetch_workers > MAX_PREFETCH_WORKERS:
+            raise ValueError(
+                f"Prefetch supports at most {MAX_PREFETCH_WORKERS} workers"
+            )
         path = Path(manifest)
         directory, self._metadata, self._shards = _manifest(
             path, encryption_key
@@ -484,7 +531,28 @@ class ShardedArchiveReader(Mapping):
 
     def _visit_module_payloads(self, names, visit):
         # Selection arrives in manifest order, so each admitted shard opens once.
-        for filename, group in self._groups(names):
+        groups = self._groups(names)
+        if self._prefetch_workers > 1 and names:
+
+            def admit(filename, *, cancel):
+                return _admitted_shard(
+                    self._directory, self._shards[filename], cancel
+                )
+
+            def consume(filename, source, group):
+                file, metadata = source
+                shard = self._shards[filename]
+                with _read_shard(
+                    file, metadata, shard, self._key, self._max_tensor_bytes
+                ) as archive:
+                    for name in group:
+                        visit(archive, name)
+
+            visit_prefetched_shards(
+                groups, admit, consume, self._prefetch_workers
+            )
+            return
+        for filename, group in groups:
             with self._open(filename) as archive:
                 for name in group:
                     visit(archive, name)

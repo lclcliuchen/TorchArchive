@@ -209,11 +209,37 @@ with ShardedArchiveReader("model.tzm") as checkpoint:
 
 The sharded reader uses the same selection, dtype, placement, and rollback
 rules as [loading module weights from one archive](#select-and-load-module-weights).
-It verifies each required shard's file digest once, streams the selected tensor
-payloads with one shard open at a time, and waits for all checks before updating
-the model. Tied keys can require additional shards even when only one key was
-selected. Other shards need not be read. Encrypted checkpoints protect the
-temporary files used to prepare and roll back in-place updates.
+It verifies each required shard's file digest once and waits for all checks
+before updating the model. Tied keys can require additional shards even when
+only one key was selected. Encrypted checkpoints protect the temporary files
+used to prepare and roll back in-place updates.
+
+Pass `prefetch_workers=3` to `ShardedArchiveReader` to check several local shard
+files concurrently during model loading. The reader still parses one shard
+index at a time and streams tensor ranges into the existing transactional
+loader. The default uses one worker. Measure the effect on your filesystem,
+since hashing in parallel uses more CPU and may slow down already-cached reads.
+
+### Open a sharded checkpoint over HTTP or S3
+
+```python
+from tensorizer import RemoteShardedArchiveReader
+
+with RemoteShardedArchiveReader("https://storage.example/model.tzm", http=True) as checkpoint:
+    checkpoint.load_into_module(model, prefixes="encoder", device="cpu")
+```
+
+Use `s3=True` for an `s3://` manifest. A requested tensor first causes its shard
+to be streamed to a bounded temporary spool. The reader checks the full shard
+digest and its tensor index before exposing values. Untouched shards require no
+reads. Keep the shard generation directory next to the manifest and use a
+trusted manifest or a shared encryption key to establish the expected digests.
+Set `max_shard_bytes` to cap a single download and `spool_memory_bytes` to choose
+when spooling moves from memory to a temporary file.
+
+```sh
+tensorizer verify-shards https://storage.example/model.tzm encoder.weight --http
+```
 
 ### Assemble shards into one archive
 

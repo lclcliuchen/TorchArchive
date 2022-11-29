@@ -1,7 +1,8 @@
 import hashlib
 import json
+from contextlib import contextmanager
 from queue import Queue
-from threading import Thread
+from threading import Barrier, Event, Lock, Thread, current_thread
 
 import pytest
 import torch
@@ -89,8 +90,10 @@ def test_partial_hydration_scans_each_admitted_shard_once(
     )
 
 
+@pytest.mark.parametrize("prefetch_workers", [1, 2])
 def test_late_alias_payload_corruption_does_not_publish_and_releases_reader(
     tmp_path,
+    prefetch_workers,
 ):
     manifest, _ = _checkpoint(tmp_path, compression="raw")
     target = _Model(meta=True)
@@ -115,7 +118,9 @@ def test_late_alias_payload_corruption_does_not_publish_and_releases_reader(
     ] = hashlib.sha256(path.read_bytes()).hexdigest()
     manifest.write_text(json.dumps(data))
 
-    with shards.ShardedArchiveReader(manifest) as reader:
+    with shards.ShardedArchiveReader(
+        manifest, prefetch_workers=prefetch_workers
+    ) as reader:
         with pytest.raises(IntegrityError, match="head.weight.*SHA-256"):
             reader.load_into_module(
                 target, names=["encoder.weight", "embedding.weight"]
@@ -144,6 +149,161 @@ def test_late_alias_payload_corruption_does_not_publish_and_releases_reader(
         assert result.get(timeout=3) is None
         peer.join(timeout=3)
         assert not peer.is_alive()
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_prefetch_hashes_concurrently_and_parses_only_one_selected_index(
+    tmp_path,
+    monkeypatch,
+    encrypted,
+):
+    if encrypted:
+        pytest.importorskip("tensorizer._aead")
+    key = bytes(range(32)) if encrypted else None
+    manifest, source = _checkpoint(tmp_path, key)
+    target = _Model(meta=True)
+    copier_thread = current_thread()
+    gate, lock = Barrier(2, timeout=5), Lock()
+    hashed, parsed, open_files = [], [], []
+    digest = shards._file_digest
+    open_file = shards._ShardDirectory.open
+    read_shard = shards._read_shard
+
+    def count_digest(file, metadata, cancel=None):
+        assert current_thread() is not copier_thread
+        with lock:
+            hashed.append(metadata.st_ino)
+            ordinal = len(hashed)
+        if ordinal <= 2:
+            gate.wait()
+        return digest(file, metadata, cancel)
+
+    def track_files(directory, name):
+        file, metadata = open_file(directory, name)
+        with lock:
+            open_files.append(file)
+            assert sum(not handle.closed for handle in open_files) <= 2
+        return file, metadata
+
+    @contextmanager
+    def track_parsing(file, metadata, shard, encryption_key, limit):
+        assert current_thread() is copier_thread
+        parsed.append(shard.file)
+        with read_shard(file, metadata, shard, encryption_key, limit) as reader:
+            yield reader
+
+    with shards.ShardedArchiveReader(
+        manifest, encryption_key=key, prefetch_workers=2
+    ) as reader:
+        first, embed, tied, unused = reader.shard_files
+        unused.write_bytes(b"unused shard can be damaged")
+        monkeypatch.setattr(shards, "_file_digest", count_digest)
+        monkeypatch.setattr(shards._ShardDirectory, "open", track_files)
+        monkeypatch.setattr(shards, "_read_shard", track_parsing)
+        reader.load_into_module(target, prefixes=["encoder", "head"])
+        assert parsed == [path.name for path in (first, embed, tied)]
+        assert sorted(hashed) == sorted(
+            path.stat().st_ino for path in (first, embed, tied)
+        )
+    assert all(file.closed for file in open_files)
+    assert (
+        target.head.weight is target.embedding.weight
+        and target.unused.weight.is_meta
+    )
+    torch.testing.assert_close(
+        target.encoder.weight, source.encoder.weight, rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        target.head.weight, source.head.weight, rtol=0, atol=0
+    )
+
+
+def test_prefetch_failure_interrupts_admission_and_closes_every_handle(
+    tmp_path, monkeypatch
+):
+    manifest, _ = _checkpoint(tmp_path)
+    target = _Model(meta=True)
+    weight, tied = target.encoder.weight, target.head.weight
+    prior = weight.detach().clone()
+    other_started, other_cancelled = Event(), Event()
+    open_files = []
+    with shards.ShardedArchiveReader(manifest, prefetch_workers=2) as reader:
+        bad, pending, _, _ = reader.shard_files
+        first_ino, other_ino = bad.stat().st_ino, pending.stat().st_ino
+
+        def fail_first(file, metadata, cancel=None):
+            open_files.append(file)
+            if metadata.st_ino == first_ino:
+                assert other_started.wait(5)
+                raise IntegrityError("synthetic first shard failure")
+            assert metadata.st_ino == other_ino
+            other_started.set()
+            assert cancel.wait(5)
+            other_cancelled.set()
+            shards._cancel_if_requested(cancel)
+
+        monkeypatch.setattr(shards, "_file_digest", fail_first)
+        with pytest.raises(
+            IntegrityError, match="synthetic first shard failure"
+        ):
+            reader.load_into_module(target, prefixes=["encoder", "head"])
+        assert other_cancelled.is_set()
+        assert len(open_files) == 2 and all(file.closed for file in open_files)
+    assert target.encoder.weight is weight
+    assert (
+        target.head.weight is target.embedding.weight is tied and tied.is_meta
+    )
+    torch.testing.assert_close(weight, prior, rtol=0, atol=0)
+
+
+def test_mutating_a_prefetched_shard_before_opening_its_index_is_rejected(
+    tmp_path, monkeypatch
+):
+    manifest, _ = _checkpoint(tmp_path)
+    target = _Model(meta=True)
+    before = target.encoder.weight.detach().clone()
+    tied = target.head.weight
+    ready = Event()
+    admit, read_shard = shards._admitted_shard, shards._read_shard
+    with shards.ShardedArchiveReader(manifest, prefetch_workers=2) as reader:
+        first, second, _, _ = reader.shard_files
+
+        @contextmanager
+        def announce(directory, shard, cancel=None):
+            with admit(directory, shard, cancel) as source:
+                if shard.file == second.name:
+                    ready.set()
+                yield source
+
+        @contextmanager
+        def mutate_after_admission(file, metadata, shard, key, limit):
+            if shard.file == first.name:
+                assert ready.wait(5)
+                with second.open("ab") as changed:
+                    changed.write(b"modified after digest verification")
+            with read_shard(file, metadata, shard, key, limit) as archive:
+                yield archive
+
+        monkeypatch.setattr(shards, "_admitted_shard", announce)
+        monkeypatch.setattr(shards, "_read_shard", mutate_after_admission)
+        with pytest.raises(
+            IntegrityError, match="changed after SHA-256 verification"
+        ):
+            reader.load_into_module(target, prefixes=["encoder", "head"])
+    assert (
+        target.head.weight is target.embedding.weight is tied and tied.is_meta
+    )
+    torch.testing.assert_close(target.encoder.weight, before, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("workers", [False, 0, 9])
+def test_shard_prefetch_worker_limit_validates_before_opening_manifest(
+    tmp_path, workers
+):
+    with pytest.raises(ValueError, match="Prefetch"):
+        shards.ShardedArchiveReader(
+            tmp_path / "missing.tzm", prefetch_workers=workers
+        )
 
 
 def test_authenticated_shard_hydration_uses_protected_private_journals(

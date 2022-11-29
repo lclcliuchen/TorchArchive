@@ -363,11 +363,21 @@ def _apply_delta(args):
 
 
 def _verify_shards(args):
+    from .remote_shards import RemoteShardedArchiveReader
     from .shards import ShardedArchiveReader
 
-    with ShardedArchiveReader(
-        args.manifest, encryption_key=_key_file(args.key_file)
-    ) as reader:
+    key = _key_file(args.key_file)
+    if args.http or args.s3:
+        source = RemoteShardedArchiveReader(
+            args.manifest,
+            encryption_key=key,
+            http=args.http,
+            s3=args.s3,
+            timeout=args.timeout,
+        )
+    else:
+        source = ShardedArchiveReader(args.manifest, encryption_key=key)
+    with source as reader:
         reader.verify(args.names or None)
         print(
             json.dumps(
@@ -600,8 +610,16 @@ def main(argv=None):
     verify_shards = commands.add_parser(
         "verify-shards", help="verify a manifest and tensor payloads"
     )
-    verify_shards.add_argument("manifest", type=Path)
+    verify_shards.add_argument("manifest")
     verify_shards.add_argument("names", nargs="*")
+    shard_transport = verify_shards.add_mutually_exclusive_group()
+    shard_transport.add_argument(
+        "--http", action="store_true", help="read an HTTP(S) manifest URL"
+    )
+    shard_transport.add_argument(
+        "--s3", action="store_true", help="read an S3 manifest URI"
+    )
+    _timeout_option(verify_shards)
     _key_option(verify_shards)
     verify_shards.set_defaults(run=_verify_shards)
 

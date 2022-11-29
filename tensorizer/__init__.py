@@ -22,6 +22,7 @@ from .legacy import (
     migrate_legacy_archive,
 )
 from .legacy_export import export_legacy_archive
+from .remote_shards import RemoteShardedArchiveReader
 from .safetensors_index import (
     export_safetensors_index,
     import_safetensors_index,
@@ -42,6 +43,7 @@ __all__ = [
     "IntegrityError",
     "LegacyArchiveReader",
     "LegacyTensorInfo",
+    "RemoteShardedArchiveReader",
     "S3Publication",
     "S3PublicationCancelled",
     "ShardPublicationCancelled",
