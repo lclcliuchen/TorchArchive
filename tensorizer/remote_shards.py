@@ -8,7 +8,7 @@ import threading
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from functools import partial
-from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlunsplit
 
 from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile, _endpoint
 from ._s3 import S3RangeFile, _object_parameters, _open_s3_client
