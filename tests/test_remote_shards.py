@@ -299,9 +299,7 @@ def test_remote_size_and_inner_index_agree_with_manifest(tmp_path):
     with _endpoint(manifest, files) as (origin, paths, data, _, requests):
         old = data[paths[1]]
         data[paths[1]] = old[:-1]
-        with RemoteShardedArchiveReader(
-            origin + paths[0], http=True
-        ) as reader:
+        with RemoteShardedArchiveReader(origin + paths[0], http=True) as reader:
             with pytest.raises(IntegrityError, match="manifest size"):
                 reader.verify("left")
         assert [row[4] for row in requests if row[1] == paths[1]] == [1]
@@ -310,9 +308,7 @@ def test_remote_size_and_inner_index_agree_with_manifest(tmp_path):
     metadata["shards"][0]["tensors"][0]["dtype"] = "int32"
     manifest.write_text(json.dumps(metadata))
     with _endpoint(manifest, files) as (origin, paths, _, _, _):
-        with RemoteShardedArchiveReader(
-            origin + paths[0], http=True
-        ) as reader:
+        with RemoteShardedArchiveReader(origin + paths[0], http=True) as reader:
             with pytest.raises(
                 IntegrityError, match="disagrees with its manifest"
             ):
@@ -356,6 +352,7 @@ def test_s3_uses_local_endpoint_and_manifest_version_only(
 ):
     boto3 = pytest.importorskip("boto3")
     from botocore.config import Config
+
     from tensorizer import remote_shards
 
     manifest, files, expected = _fixture(tmp_path)

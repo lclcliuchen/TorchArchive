@@ -64,9 +64,7 @@ def _manifest_location(manifest, s3):
     try:
         _safe_components(unquote(part, errors="strict") for part in parts)
     except UnicodeError:
-        raise ValueError(
-            "Invalid UTF-8 in remote shard manifest URL"
-        ) from None
+        raise ValueError("Invalid UTF-8 in remote shard manifest URL") from None
     parent = parsed.path.rsplit("/", 1)[0]
     return parsed.scheme, parsed.netloc, parent + "/"
 
