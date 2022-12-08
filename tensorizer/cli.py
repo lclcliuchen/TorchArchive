@@ -26,6 +26,7 @@ from .archive import (
     save_state_dict,
 )
 from .format import CODECS, KEY_BYTES, MAX_INDEX_BYTES
+from .rows import TensorRowReader, build_row_index
 
 
 def _key_file(path, *, output=None):
@@ -109,6 +110,28 @@ def _unpack(args):
         output.commit()
 
 
+def _build_row_index(args):
+    options = (
+        {"page_bytes": args.page_bytes} if args.page_bytes is not None else {}
+    )
+    digest = build_row_index(
+        args.source, args.index, names=args.names or None, **options
+    )
+    print(json.dumps({"sha256": digest}))
+
+
+def _read_rows(args):
+    _separate_paths(args.index, args.destination)
+    if not (args.http or args.s3):
+        _separate_paths(Path(args.archive), args.destination)
+    with _reader(args, output=args.destination) as reader:
+        rows = TensorRowReader(
+            reader, args.index, expected_sha256=args.index_sha256
+        )
+        tensor = rows.read_rows(args.tensor, args.start, args.stop)
+    save_state_dict({args.tensor: tensor}, args.destination)
+
+
 def _repack(args):
     repack_archive(
         args.source,
@@ -127,7 +150,7 @@ def _repack(args):
     )
 
 
-def _archive_input(parser, name="archive"):
+def _archive_input(parser, name="archive", *, supports_redis=True):
     parser.add_argument(name)
     _key_option(parser)
     transport = parser.add_mutually_exclusive_group()
@@ -139,9 +162,14 @@ def _archive_input(parser, name="archive"):
     transport.add_argument(
         "--s3", action="store_true", help="read the archive from an S3 URI"
     )
-    transport.add_argument(
-        "--redis", action="store_true", help="read the archive from a Redis URI"
-    )
+    if supports_redis:
+        transport.add_argument(
+            "--redis",
+            action="store_true",
+            help="read the archive from a Redis URI",
+        )
+    else:
+        parser.set_defaults(redis=False)
     _timeout_option(parser)
 
 
@@ -187,6 +215,52 @@ def _publish_s3(args):
         encryption_key=_key_file(args.key_file),
     )
     print(json.dumps(asdict(result)))
+
+
+def _publish_s3_shards(args):
+    from .s3_shards import publish_s3_shards
+
+    result = publish_s3_shards(
+        args.manifest,
+        args.destination,
+        if_match=args.if_match,
+        multipart_threshold=args.multipart_threshold_mib << 20,
+        part_size=args.part_size_mib << 20,
+        timeout=args.timeout,
+        encryption_key=_key_file(args.key_file),
+    )
+    print(
+        json.dumps(
+            {
+                **asdict(result),
+                "reused_shards": result.reused_shards,
+                "reused_manifest": result.reused_manifest,
+            }
+        )
+    )
+
+
+def _s3_publication_options(command):
+    command.add_argument("destination")
+    command.add_argument(
+        "--if-match", metavar="ETAG", help="replace only a matching object ETag"
+    )
+    command.add_argument(
+        "--multipart-threshold-mib",
+        type=int,
+        default=DEFAULT_MULTIPART_THRESHOLD >> 20,
+        metavar="MIB",
+        help="use multipart above this object size (default: %(default)s MiB)",
+    )
+    command.add_argument(
+        "--part-size-mib",
+        type=int,
+        default=DEFAULT_PART_SIZE >> 20,
+        metavar="MIB",
+        help="target multipart part size (default: %(default)s MiB)",
+    )
+    _timeout_option(command)
+    _key_option(command)
 
 
 def _import_legacy(args):
@@ -574,6 +648,29 @@ def main(argv=None):
     _key_option(index_export)
     index_export.set_defaults(run=_export_safetensors_index)
 
+    row_index = commands.add_parser(
+        "build-row-index",
+        help="build a trusted page index for raw tensor ranges",
+    )
+    row_index.add_argument("source", type=Path)
+    row_index.add_argument("index", type=Path)
+    row_index.add_argument("names", nargs="*")
+    row_index.add_argument("--page-bytes", type=int)
+    row_index.set_defaults(run=_build_row_index)
+
+    read_rows = commands.add_parser(
+        "read-rows",
+        help="verify a first-axis slice and save it as a tensor archive",
+    )
+    _archive_input(read_rows, supports_redis=False)
+    read_rows.add_argument("index", type=Path)
+    read_rows.add_argument("tensor")
+    read_rows.add_argument("start", type=int)
+    read_rows.add_argument("stop", type=int)
+    read_rows.add_argument("destination", type=Path)
+    read_rows.add_argument("--index-sha256", required=True)
+    read_rows.set_defaults(run=_read_rows)
+
     delta = commands.add_parser(
         "create-delta", help="store added and changed checkpoint tensors"
     )
@@ -660,27 +757,16 @@ def main(argv=None):
         "publish-s3", help="conditionally publish and verify an archive in S3"
     )
     publish_s3.add_argument("source", type=Path)
-    publish_s3.add_argument("destination")
-    publish_s3.add_argument(
-        "--if-match", metavar="ETAG", help="replace only a matching object ETag"
-    )
-    publish_s3.add_argument(
-        "--multipart-threshold-mib",
-        type=int,
-        default=DEFAULT_MULTIPART_THRESHOLD >> 20,
-        metavar="MIB",
-        help="use multipart above this archive size (default: %(default)s MiB)",
-    )
-    publish_s3.add_argument(
-        "--part-size-mib",
-        type=int,
-        default=DEFAULT_PART_SIZE >> 20,
-        metavar="MIB",
-        help="target multipart part size (default: %(default)s MiB)",
-    )
-    _timeout_option(publish_s3)
-    _key_option(publish_s3)
+    _s3_publication_options(publish_s3)
     publish_s3.set_defaults(run=_publish_s3)
+
+    publish_s3_shards = commands.add_parser(
+        "publish-s3-shards",
+        help="publish verified immutable shards and conditionally update their S3 manifest",
+    )
+    publish_s3_shards.add_argument("manifest", type=Path)
+    _s3_publication_options(publish_s3_shards)
+    publish_s3_shards.set_defaults(run=_publish_s3_shards)
 
     listing = commands.add_parser(
         "list", help="inspect the index without reading tensors"

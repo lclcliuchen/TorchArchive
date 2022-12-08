@@ -405,3 +405,36 @@ def test_weak_head_tag_fails_before_get_and_closes_owned_client(monkeypatch):
 def test_s3_archive_uri_validation(uri):
     with pytest.raises(ValueError):
         _object_parameters(uri)
+
+
+def test_verified_rows_use_the_existing_versioned_s3_byte_ranges(
+    tmp_path, make_endpoint
+):
+    from tensorizer.rows import TensorRowReader, build_row_index
+
+    source, index = tmp_path / "source.tza", tmp_path / "source.tzr"
+    tensor = torch.arange(1024 * 256, dtype=torch.int32).reshape(256, 1024)
+    save_state_dict({"rows": tensor}, source)
+    page_bytes = 64 << 10
+    anchor = build_row_index(source, index, page_bytes=page_bytes)
+    client, logged = make_endpoint(source.read_bytes())
+    try:
+        with ArchiveReader(
+            _VERSIONED_URI, s3=True, s3_client=client
+        ) as archive:
+            rows = TensorRowReader(archive, index, expected_sha256=anchor)
+            begin = len(logged)
+            torch.testing.assert_close(
+                rows.read_rows("rows", 20, 21), tensor[20:21]
+            )
+            [(method, path, byte_range, condition)] = logged[begin:]
+            page_start = archive.info("rows").offset + page_bytes
+            assert method == "GET"
+            assert (
+                byte_range
+                == f"bytes={page_start}-{page_start + page_bytes - 1}"
+            )
+            assert condition == _ETAG
+            assert parse_qs(urlsplit(path).query) == {"versionId": [_VERSION]}
+    finally:
+        client.close()

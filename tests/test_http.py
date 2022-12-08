@@ -467,3 +467,47 @@ def test_http_rejects_invalid_timeouts_without_connecting(endpoint, timeout):
     with pytest.raises(ValueError, match="positive finite number"):
         ArchiveReader(endpoint.url, http=True, timeout=timeout)
     assert not endpoint.requests
+
+
+def test_verified_http_rows_transfer_only_covering_pages_and_pin_revision(
+    tmp_path, endpoint
+):
+    from tensorizer.rows import TensorRowReader, build_row_index
+
+    source, index = tmp_path / "rows.tza", tmp_path / "rows.tzr"
+    tensor = torch.arange(1024 * 1024, dtype=torch.int32).reshape(1024, 1024)
+    save_state_dict({"rows": tensor}, source)
+    page_bytes = 64 << 10
+    anchor = build_row_index(source, index, page_bytes=page_bytes)
+    endpoint.archive = source.read_bytes()
+    with ArchiveReader(endpoint.url, http=True) as archive:
+        rows = TensorRowReader(archive, index, expected_sha256=anchor)
+        begin = len(endpoint.requests)
+        torch.testing.assert_close(
+            rows.read_rows("rows", 15, 18), tensor[15:18]
+        )
+        first, second = endpoint.requests[begin:]
+        offset = archive.info("rows").offset
+        assert first[:2] == (offset, offset + page_bytes - 1)
+        assert second[:2] == (offset + page_bytes, offset + 2 * page_bytes - 1)
+        assert first[2] == second[2] == endpoint.etag
+
+        begin = len(endpoint.requests)
+        assert rows.read_rows("rows", 4, 4).shape == (0, 1024)
+        assert len(endpoint.requests) == begin
+        torch.testing.assert_close(archive.read("rows"), tensor)
+        assert (
+            sum(end - start + 1 for start, end, *_ in endpoint.requests[begin:])
+            == tensor.nbytes
+        )
+
+        pinned = endpoint.etag
+        endpoint.etag = '"new-version"'
+        with pytest.raises(IntegrityError, match="changed since"):
+            rows.read_rows("rows", 16, 17)
+        endpoint.etag = pinned
+        altered = bytearray(endpoint.archive)
+        altered[offset + page_bytes + 15] ^= 1
+        endpoint.archive = bytes(altered)
+        with pytest.raises(IntegrityError, match="page 1 SHA-256"):
+            rows.read_rows("rows", 16, 17)

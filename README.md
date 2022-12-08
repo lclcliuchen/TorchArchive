@@ -342,6 +342,24 @@ tensorizer repack https://storage.example/model.tza weights.tza weight --http
 applies to individual socket operations and defaults to 30 seconds. Writes
 remain local.
 
+### Verify a tensor row selection
+
+Build a page index from a trusted local checkpoint and keep the SHA-256 value
+printed by the command. Use that value when opening the same archive locally
+or over HTTP/S3.
+
+```sh
+tensorizer build-row-index model.tza model.rows encoder.weight --page-bytes 65536
+tensorizer read-rows https://storage.example/model.tza model.rows encoder.weight \
+  127 130 selected.tza --http --index-sha256 "$EXPECTED_ROW_INDEX_SHA256"
+```
+
+The reader uses the half-open first-axis range `[127, 130)` and checks the
+index digest, its binding to the exact archive layout, and every page needed
+for the selected rows. It allocates the selected tensor, and `read-rows` saves
+it under the original name. The page reader supports unencrypted, raw entries
+with a row axis. Use `build_row_index` and `TensorRowReader` from Python.
+
 ### Prefetch ranges in parallel
 
 Bulk loading, verification, and meta model hydration support opt-in range
@@ -431,6 +449,35 @@ multipart requests. A running SDK request can finish before cancellation takes
 effect. If multipart publication stops before completion, the publisher
 aborts the upload by its ID.
 [S3 multipart abort behavior](https://docs.aws.amazon.com/AmazonS3/latest/API/API_AbortMultipartUpload.html)
+
+### Publish a sharded checkpoint to S3
+
+```sh
+tensorizer publish-s3-shards model.tzm s3://example-models/checkpoints/model.tzm
+tensorizer verify-shards s3://example-models/checkpoints/model.tzm weight --s3
+```
+
+The publisher stages one shard at a time. It checks the shard bytes and tensor
+index against the local manifest, uploads each shard with a create-only
+condition, and verifies the resulting object by reading it back. The manifest
+retains its original relative directory and is published after the shard
+checks finish. Its default condition is create-only, with verified reuse of
+an existing byte-identical manifest. Use `--if-match` with the manifest's
+current quoted ETag to publish a different generation at the same URI.
+`--key-file` verifies encrypted sources while preserving their ciphertext.
+
+An error before the final manifest write leaves the destination manifest in
+place. Successfully uploaded generation objects can remain after an error
+and can be reused after exact readback on retry. Older manifests and readers
+can still reference their own shard generations. A lost response or failed
+readback after the final write leaves its outcome unconfirmed, so a retry
+checks the current object before writing.
+[S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+
+In Python, `publish_s3_shards` returns the manifest's verified identity and
+the ordered shard identities, including each object's byte length, SHA-256,
+ETag and version ID when recorded. Use `reused_shards` and `reused_manifest`
+to inspect verified objects reused by the publication.
 
 ## Cache an archive in Redis
 

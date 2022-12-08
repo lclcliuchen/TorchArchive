@@ -3,6 +3,7 @@
 from ._s3_publish import (
     S3Publication,
     S3PublicationCancelled,
+    S3PublicationConflict,
     publish_s3_archive,
 )
 from ._version import __version__
@@ -23,6 +24,8 @@ from .legacy import (
 )
 from .legacy_export import export_legacy_archive
 from .remote_shards import RemoteShardedArchiveReader
+from .rows import TensorRowReader, build_row_index
+from .s3_shards import S3ShardedPublication, publish_s3_shards
 from .safetensors_index import (
     export_safetensors_index,
     import_safetensors_index,
@@ -46,12 +49,16 @@ __all__ = [
     "RemoteShardedArchiveReader",
     "S3Publication",
     "S3PublicationCancelled",
+    "S3PublicationConflict",
+    "S3ShardedPublication",
     "ShardPublicationCancelled",
     "ShardTensorInfo",
     "ShardedArchiveReader",
     "TensorInfo",
+    "TensorRowReader",
     "__version__",
     "apply_delta",
+    "build_row_index",
     "create_delta",
     "export_legacy_archive",
     "export_safetensors",
@@ -63,6 +70,7 @@ __all__ = [
     "migrate_legacy_archive",
     "publish_redis_archive",
     "publish_s3_archive",
+    "publish_s3_shards",
     "repack_archive",
     "save_state_dict",
     "split_archive",

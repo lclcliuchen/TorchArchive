@@ -44,6 +44,10 @@ class S3PublicationCancelled(ArchiveError):
     """Publication stopped before its final conditional request."""
 
 
+class S3PublicationConflict(ArchiveError):
+    """An S3 object failed a required identity or write condition."""
+
+
 def _cancel_if_requested(cancel):
     if cancel is not None and cancel.is_set():
         raise S3PublicationCancelled("S3 archive publication was cancelled")
@@ -91,7 +95,13 @@ class _FileSlice:
 
 
 def _revision(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
 
 
 def _open_source(source):
@@ -113,38 +123,45 @@ def _open_source(source):
         raise
 
 
-def _stage_archive(source, staged, encryption_key, cancel):
+def _stage_file(file, metadata, staged, cancel):
     digest = hashlib.sha256()
-    file, metadata = _open_source(source)
-    with file:
-        size = metadata.st_size
-        if not 0 < size <= _MAX_PART_SIZE * _MAX_PARTS:
-            raise ArchiveError(
-                "S3 archive source is outside object size limits"
-            )
-        remaining = size
-        while remaining:
-            _cancel_if_requested(cancel)
-            width = min(remaining, MAX_RANGE_BYTES)
-            data = file.read(width)
-            if len(data) != width:
-                raise IntegrityError(
-                    "Local archive changed while staging for S3"
-                )
-            if staged.write(data) != width:
-                raise OSError("Short write while staging S3 archive")
-            digest.update(data)
-            remaining -= width
-        if _revision(os.fstat(file.fileno())) != _revision(metadata):
+    size = metadata.st_size
+    if not 0 < size <= _MAX_PART_SIZE * _MAX_PARTS:
+        raise ArchiveError("S3 archive source is outside object size limits")
+    remaining = size
+    while remaining:
+        _cancel_if_requested(cancel)
+        width = min(remaining, MAX_RANGE_BYTES)
+        data = file.read(width)
+        if len(data) != width:
             raise IntegrityError("Local archive changed while staging for S3")
-
+        if staged.write(data) != width:
+            raise OSError("Short write while staging S3 archive")
+        digest.update(data)
+        remaining -= width
+    if _revision(os.fstat(file.fileno())) != _revision(metadata):
+        raise IntegrityError("Local archive changed while staging for S3")
     _cancel_if_requested(cancel)
     staged.flush()
+    return size, digest
+
+
+def _verify_staged_archive(staged, encryption_key, cancel, check_index=None):
+    staged.seek(0)
     with os.fdopen(os.dup(staged.fileno()), "rb") as view:
         with ArchiveReader._from_stream(view, encryption_key) as archive:
+            if check_index is not None:
+                check_index(archive)
             for name in archive:
                 for _ in archive.iter_bytes(name):
                     _cancel_if_requested(cancel)
+
+
+def _stage_archive(source, staged, encryption_key, cancel):
+    file, metadata = _open_source(source)
+    with file:
+        size, digest = _stage_file(file, metadata, staged, cancel)
+    _verify_staged_archive(staged, encryption_key, cancel)
     return size, digest
 
 
@@ -181,7 +198,9 @@ class _Publisher:
         self.sdk_error = sdk_error
         self.client_error = client_error
 
-    def request(self, operation, expected_status=200, **options):
+    def request(
+        self, operation, expected_status=200, *, missing_ok=False, **options
+    ):
         try:
             response = getattr(self.client, operation)(
                 **self.parameters, **options
@@ -190,6 +209,8 @@ class _Publisher:
             metadata = error.response.get("ResponseMetadata", {})
             status = metadata.get("HTTPStatusCode")
             code = error.response.get("Error", {}).get("Code")
+            if missing_ok and operation == "head_object" and status == 404:
+                return None
             if operation == "abort_multipart_upload" and code == "NoSuchUpload":
                 return {}
             if operation in _COMMIT and metadata.get("RetryAttempts", 0):
@@ -200,7 +221,7 @@ class _Publisher:
                 status in (409, 412)
                 or code in ("PreconditionFailed", "ConditionalRequestConflict")
             ):
-                raise ArchiveError(
+                raise S3PublicationConflict(
                     "S3 archive destination condition failed"
                 ) from None
             if operation in _COMMIT and type(status) is int and status >= 500:
@@ -288,36 +309,44 @@ class _Publisher:
         return response, len(parts)
 
 
+def _verify_object(
+    destination, response, size, digest, parts, timeout, client, cancel=None
+):
+    etag = strong_etag(response.get("ETag"), "S3 publication")
+    version = response.get("VersionId")
+    if version is not None and (
+        not isinstance(version, str)
+        or not version
+        or any(ord(char) < 32 for char in version)
+    ):
+        raise ArchiveError("S3 publication returned an invalid version ID")
+    uri = (
+        destination
+        if version is None
+        else f"{destination}?versionId={quote(version, safe='')}"
+    )
+    remote_digest = hashlib.sha256()
+    with closing(S3RangeFile(uri, timeout=timeout, client=client)) as remote:
+        if remote._etag != etag or remote.seek(0, os.SEEK_END) != size:
+            raise IntegrityError(
+                "acknowledged S3 object identity or length changed"
+            )
+        remote.seek(0)
+        while data := remote.read(MAX_RANGE_BYTES):
+            _cancel_if_requested(cancel)
+            remote_digest.update(data)
+    if remote_digest.digest() != digest.digest():
+        raise IntegrityError(
+            "published archive SHA-256 differs from the local archive"
+        )
+    return S3Publication(size, digest.hexdigest(), etag, version, parts)
+
+
 def _readback(destination, response, size, digest, parts, timeout, client):
     try:
-        etag = strong_etag(response.get("ETag"), "S3 publication")
-        version = response.get("VersionId")
-        if version is not None and (
-            not isinstance(version, str)
-            or not version
-            or any(ord(char) < 32 for char in version)
-        ):
-            raise ArchiveError("S3 publication returned an invalid version ID")
-        uri = (
-            destination
-            if version is None
-            else f"{destination}?versionId={quote(version, safe='')}"
+        return _verify_object(
+            destination, response, size, digest, parts, timeout, client
         )
-        remote_digest = hashlib.sha256()
-        with closing(
-            S3RangeFile(uri, timeout=timeout, client=client)
-        ) as remote:
-            if remote._etag != etag or remote.seek(0, os.SEEK_END) != size:
-                raise IntegrityError(
-                    "acknowledged S3 object identity or length changed"
-                )
-            remote.seek(0)
-            while data := remote.read(MAX_RANGE_BYTES):
-                remote_digest.update(data)
-        if remote_digest.digest() != digest.digest():
-            raise IntegrityError(
-                "published archive SHA-256 differs from the local archive"
-            )
     except (ArchiveError, OSError, KeyboardInterrupt) as error:
         detail = (
             str(error)
@@ -327,22 +356,11 @@ def _readback(destination, response, size, digest, parts, timeout, client):
         raise IntegrityError(
             f"S3 accepted the publication, but readback did not verify ({detail})"
         ) from error
-    return S3Publication(size, digest.hexdigest(), etag, version, parts)
 
 
-def publish_s3_archive(
-    source,
-    destination,
-    *,
-    if_match=None,
-    multipart_threshold=DEFAULT_MULTIPART_THRESHOLD,
-    part_size=DEFAULT_PART_SIZE,
-    s3_client=None,
-    timeout=DEFAULT_RANGE_TIMEOUT,
-    encryption_key=None,
-    cancel=None,
+def _publication_options(
+    destination, if_match, multipart_threshold, part_size, timeout, cancel
 ):
-    """Verify and conditionally publish an archive, then verify its exact S3 bytes."""
     parameters = _object_parameters(destination)
     if "VersionId" in parameters:
         raise ValueError(
@@ -366,41 +384,84 @@ def publish_s3_archive(
         raise TypeError(
             "S3 cancellation requires an event with an is_set method"
         )
+    return parameters, condition, threshold, part_size
+
+
+def _publish_verified(
+    staged,
+    size,
+    digest,
+    destination,
+    publisher,
+    condition,
+    threshold,
+    part_size,
+    timeout,
+    cancel,
+):
+    multipart = size > threshold
+    _require_sdk_support(publisher.client, next(iter(condition)), multipart)
+    _cancel_if_requested(cancel)
+    if multipart:
+        part_size = max(part_size, (size + _MAX_PARTS - 1) // _MAX_PARTS)
+        response, parts = publisher.multipart(
+            staged, size, part_size, condition, cancel
+        )
+    else:
+        checksum = b64encode(digest.digest()).decode("ascii")
+        response = publisher.request(
+            "put_object",
+            Body=_FileSlice(staged, 0, size),
+            ContentLength=size,
+            ContentType="application/octet-stream",
+            ChecksumSHA256=checksum,
+            **condition,
+        )
+        if response.get("ChecksumSHA256", checksum) != checksum:
+            raise IntegrityError(
+                "S3 accepted the publication, but its returned SHA-256 did not verify"
+            )
+        parts = 1
+    return _readback(
+        destination, response, size, digest, parts, timeout, publisher.client
+    )
+
+
+def publish_s3_archive(
+    source,
+    destination,
+    *,
+    if_match=None,
+    multipart_threshold=DEFAULT_MULTIPART_THRESHOLD,
+    part_size=DEFAULT_PART_SIZE,
+    s3_client=None,
+    timeout=DEFAULT_RANGE_TIMEOUT,
+    encryption_key=None,
+    cancel=None,
+):
+    """Verify and conditionally publish an archive, then verify its exact S3 bytes."""
+    parameters, condition, threshold, part_size = _publication_options(
+        destination, if_match, multipart_threshold, part_size, timeout, cancel
+    )
 
     _cancel_if_requested(cancel)
     with tempfile.TemporaryFile(mode="w+b", prefix="tensorizer-s3-") as staged:
         size, digest = _stage_archive(source, staged, encryption_key, cancel)
-        multipart = size > threshold
         _cancel_if_requested(cancel)
         client, sdk_error, client_error = _open_s3_client(
             timeout, s3_client, attempts=1, write=True
         )
         with closing(client) if s3_client is None else nullcontext(client):
-            _require_sdk_support(client, next(iter(condition)), multipart)
-            _cancel_if_requested(cancel)
             publisher = _Publisher(client, parameters, sdk_error, client_error)
-            if multipart:
-                part_size = max(
-                    part_size, (size + _MAX_PARTS - 1) // _MAX_PARTS
-                )
-                response, parts = publisher.multipart(
-                    staged, size, part_size, condition, cancel
-                )
-            else:
-                checksum = b64encode(digest.digest()).decode("ascii")
-                response = publisher.request(
-                    "put_object",
-                    Body=_FileSlice(staged, 0, size),
-                    ContentLength=size,
-                    ContentType="application/octet-stream",
-                    ChecksumSHA256=checksum,
-                    **condition,
-                )
-                if response.get("ChecksumSHA256", checksum) != checksum:
-                    raise IntegrityError(
-                        "S3 accepted the publication, but its returned SHA-256 did not verify"
-                    )
-                parts = 1
-            return _readback(
-                destination, response, size, digest, parts, timeout, client
+            return _publish_verified(
+                staged,
+                size,
+                digest,
+                destination,
+                publisher,
+                condition,
+                threshold,
+                part_size,
+                timeout,
+                cancel,
             )
