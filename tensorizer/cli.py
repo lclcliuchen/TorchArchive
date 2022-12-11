@@ -18,6 +18,7 @@ from ._s3_publish import (
 )
 from ._version import __version__
 from .archive import (
+    DEFAULT_MAX_TENSOR_BYTES,
     ArchiveReader,
     _AtomicFile,
     _separate_paths,
@@ -110,12 +111,40 @@ def _unpack(args):
         output.commit()
 
 
+def _import_torch_checkpoint(args):
+    from .torch_checkpoint import import_torch_checkpoint
+
+    import_torch_checkpoint(
+        args.source,
+        args.destination,
+        compression=args.compression,
+        encryption_key=_key_file(args.key_file, output=args.destination),
+        max_storage_bytes=args.max_storage_bytes,
+    )
+
+
+def _export_torch_checkpoint(args):
+    from .torch_checkpoint import export_torch_checkpoint
+
+    export_torch_checkpoint(
+        args.source,
+        args.destination,
+        encryption_key=_key_file(args.key_file, output=args.destination),
+        plaintext_output=args.plaintext_output,
+        max_storage_bytes=args.max_storage_bytes,
+    )
+
+
 def _build_row_index(args):
     options = (
         {"page_bytes": args.page_bytes} if args.page_bytes is not None else {}
     )
     digest = build_row_index(
-        args.source, args.index, names=args.names or None, **options
+        args.source,
+        args.index,
+        names=args.names or None,
+        encryption_key=_key_file(args.key_file, output=args.index),
+        **options,
     )
     print(json.dumps({"sha256": digest}))
 
@@ -124,12 +153,22 @@ def _read_rows(args):
     _separate_paths(args.index, args.destination)
     if not (args.http or args.s3):
         _separate_paths(Path(args.archive), args.destination)
-    with _reader(args, output=args.destination) as reader:
+    key = _key_file(args.key_file, output=args.destination)
+    with ArchiveReader(
+        args.archive,
+        http=args.http,
+        s3=args.s3,
+        timeout=args.timeout,
+        encryption_key=key,
+    ) as reader:
         rows = TensorRowReader(
-            reader, args.index, expected_sha256=args.index_sha256
+            reader,
+            args.index,
+            expected_sha256=args.index_sha256,
+            encryption_key=key,
         )
         tensor = rows.read_rows(args.tensor, args.start, args.stop)
-    save_state_dict({args.tensor: tensor}, args.destination)
+    save_state_dict({args.tensor: tensor}, args.destination, encryption_key=key)
 
 
 def _repack(args):
@@ -656,6 +695,7 @@ def main(argv=None):
     row_index.add_argument("index", type=Path)
     row_index.add_argument("names", nargs="*")
     row_index.add_argument("--page-bytes", type=int)
+    _key_option(row_index)
     row_index.set_defaults(run=_build_row_index)
 
     read_rows = commands.add_parser(
@@ -793,6 +833,26 @@ def main(argv=None):
     unpack.add_argument("destination", type=Path)
     unpack.add_argument("names", nargs="*")
     unpack.set_defaults(run=_unpack)
+
+    torch_import = commands.add_parser(
+        "import-torch-checkpoint",
+        help="import nested CPU state from a torch.save ZIP",
+    )
+    torch_export = commands.add_parser(
+        "export-torch-checkpoint",
+        help="export nested Tensorizer state as a torch.save ZIP",
+    )
+    for checkpoint in (torch_import, torch_export):
+        checkpoint.add_argument("source", type=Path)
+        checkpoint.add_argument("destination", type=Path)
+        checkpoint.add_argument("--key-file", type=Path)
+        checkpoint.add_argument(
+            "--max-storage-bytes", type=int, default=DEFAULT_MAX_TENSOR_BYTES
+        )
+    torch_import.add_argument("--compression", choices=CODECS, default="raw")
+    torch_import.set_defaults(run=_import_torch_checkpoint)
+    torch_export.add_argument("--plaintext-output", action="store_true")
+    torch_export.set_defaults(run=_export_torch_checkpoint)
 
     repack = commands.add_parser(
         "repack",

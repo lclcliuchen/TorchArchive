@@ -8,7 +8,7 @@ import re
 import stat
 import struct
 import sys
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import torch
@@ -19,6 +19,7 @@ from ._s3 import S3RangeFile
 from .archive import (
     ArchiveReader,
     _AtomicFile,
+    _encrypted_archive,
     _positive_integer,
     _separate_paths,
     _write,
@@ -37,9 +38,25 @@ from .format import (
 _HEADER = struct.Struct("<8sI")
 _MAGIC = b"TZROW1\r\n"
 _VERSION = 1
+_ENCRYPTED_VERSION = 2
 _MIN_PAGE_BYTES = 4 << 10
 _DIGEST_BYTES = hashlib.sha256().digest_size
 _SHA256 = re.compile(r"[0-9a-fA-F]{64}")
+
+
+class _DigestWriter:
+    def __init__(self, file):
+        self._file = file
+        self.digest = hashlib.sha256()
+
+    @property
+    def closed(self):
+        return self._file.closed
+
+    def write(self, data):
+        count = self._file.write(data)
+        self.digest.update(memoryview(data)[:count])
+        return count
 
 
 def _revision(metadata):
@@ -90,14 +107,15 @@ def _check_revision(file, revision):
 
 
 @contextmanager
-def _row_source(path):
+def _row_source(path, encryption_key):
     with _open_regular(path) as (file, revision):
-        if file.read(len(ENCRYPTED_MAGIC)) == ENCRYPTED_MAGIC:
+        encrypted = file.read(len(ENCRYPTED_MAGIC)) == ENCRYPTED_MAGIC
+        if encrypted != (encryption_key is not None):
             raise ArchiveError(
-                "Tensor row indexes require an unencrypted archive"
+                "Tensor row source encryption requires the matching key option"
             )
         file.seek(0)
-        with ArchiveReader._from_stream(file, None) as archive:
+        with ArchiveReader._from_stream(file, encryption_key) as archive:
             _check_revision(file, revision)
             yield archive, file, revision
 
@@ -155,24 +173,33 @@ def _selected(archive, names):
 
 
 def build_row_index(
-    source, destination, *, names=None, page_bytes=MAX_RANGE_BYTES
+    source,
+    destination,
+    *,
+    names=None,
+    page_bytes=MAX_RANGE_BYTES,
+    encryption_key=None,
 ):
     """Write a raw-page verification sidecar and return its SHA-256 trust anchor."""
     size = _page_bytes(page_bytes)
     source, destination = Path(source), Path(destination)
     _separate_paths(source, destination)
-    with _row_source(source) as (archive, file, revision):
+    with _row_source(source, encryption_key) as (archive, file, revision):
         selected = _selected(archive, names)
         records = [
             (name, _page_count(info, size)) for name, info in selected.items()
         ]
+        manifest = {
+            "version": _VERSION,
+            "page_bytes": size,
+            "archive_index_sha256": _archive_identity(archive),
+            "tensors": records,
+        }
+        if encryption_key is not None:
+            manifest["version"] = _ENCRYPTED_VERSION
+            manifest["archive_framing_sha256"] = archive._file._framing_sha256
         document = json.dumps(
-            {
-                "version": _VERSION,
-                "page_bytes": size,
-                "archive_index_sha256": _archive_identity(archive),
-                "tensors": records,
-            },
+            manifest,
             ensure_ascii=True,
             separators=(",", ":"),
         ).encode("ascii")
@@ -181,43 +208,101 @@ def build_row_index(
             raise ArchiveError("Tensor row index exceeds the 32 MiB size limit")
 
         prefix = _HEADER.pack(_MAGIC, len(document)) + document
-        fingerprint = hashlib.sha256(prefix)
         with _AtomicFile(destination) as output:
-            _write(output.file, prefix)
+            sink = _DigestWriter(output.file)
+            writer = sink
+            if encryption_key is not None:
+                writer = _encrypted_archive().EncryptedWriter(
+                    sink, encryption_key
+                )
+            _write(writer, prefix)
             for name, expected_pages in records:
                 pages = 0
                 for data in archive.iter_bytes(name, chunk_bytes=size):
                     digest = hashlib.sha256(data).digest()
-                    _write(output.file, digest)
-                    fingerprint.update(digest)
+                    _write(writer, digest)
                     pages += 1
                 if pages != expected_pages:
                     raise IntegrityError(
                         f"Incorrect page count while indexing tensor {name!r}"
                     )
+            if encryption_key is not None:
+                writer.finish()
             _check_revision(file, revision)
             output.commit()
-    return fingerprint.hexdigest()
+    return sink.digest.hexdigest()
 
 
-def _decode_index(path, expected_sha256):
+def _read_index_bytes(file, revision, expected_sha256, encryption_key):
+    physical_size = revision[2]
+    encrypted = file.read(len(ENCRYPTED_MAGIC)) == ENCRYPTED_MAGIC
+    if encrypted != (encryption_key is not None):
+        raise ArchiveError(
+            "Tensor row index encryption does not match the archive"
+        )
+    file.seek(0)
+    if not encrypted:
+        if not _HEADER.size <= physical_size <= MAX_INDEX_BYTES:
+            raise ArchiveError(
+                "Tensor row index is outside the supported size limit"
+            )
+        data = file.read(physical_size)
+        _check_revision(file, revision)
+        if len(data) != physical_size:
+            raise ArchiveError("Truncated tensor row index")
+        fingerprint = hashlib.sha256(data)
+    else:
+        encrypted_archive = _encrypted_archive()
+        if not (
+            encrypted_archive._physical_size(_HEADER.size)
+            <= physical_size
+            <= encrypted_archive._physical_size(MAX_INDEX_BYTES)
+        ):
+            raise ArchiveError(
+                "Encrypted tensor row index is outside the supported size limit"
+            )
+        fingerprint = hashlib.sha256()
+        for offset in range(0, physical_size, MAX_RANGE_BYTES):
+            width = min(MAX_RANGE_BYTES, physical_size - offset)
+            chunk = file.read(width)
+            if len(chunk) != width:
+                raise ArchiveError("Truncated encrypted tensor row index")
+            fingerprint.update(chunk)
+    if fingerprint.hexdigest() != expected_sha256.lower():
+        raise IntegrityError(
+            "Tensor row index SHA-256 does not match the trusted anchor"
+        )
+    if not encrypted:
+        return data
+
+    _check_revision(file, revision)
+    with closing(
+        encrypted_archive.EncryptedReader(file, encryption_key)
+    ) as reader:
+        size = reader.seek(0, os.SEEK_END)
+        if not _HEADER.size <= size <= MAX_INDEX_BYTES:
+            raise ArchiveError(
+                "Decrypted tensor row index is outside the supported size limit"
+            )
+        reader.seek(0)
+        data = bytearray()
+        while chunk := reader.read(MAX_RANGE_BYTES):
+            data.extend(chunk)
+        _check_revision(file, revision)
+        if len(data) != size:
+            raise IntegrityError("Truncated decrypted tensor row index")
+        return data
+
+
+def _decode_index(path, expected_sha256, encryption_key):
     if (
         not isinstance(expected_sha256, str)
         or _SHA256.fullmatch(expected_sha256) is None
     ):
         raise ValueError("A trusted hexadecimal row index SHA-256 is required")
     with _open_regular(Path(path)) as (file, revision):
-        if not _HEADER.size <= revision[2] <= MAX_INDEX_BYTES:
-            raise ArchiveError(
-                "Tensor row index is outside the supported size limit"
-            )
-        data = file.read(revision[2])
-        _check_revision(file, revision)
-        if len(data) != revision[2]:
-            raise ArchiveError("Truncated tensor row index")
-    if hashlib.sha256(data).hexdigest() != expected_sha256.lower():
-        raise IntegrityError(
-            "Tensor row index SHA-256 does not match the trusted anchor"
+        data = _read_index_bytes(
+            file, revision, expected_sha256, encryption_key
         )
     magic, length = _HEADER.unpack_from(data)
     start = _HEADER.size + length
@@ -229,14 +314,19 @@ def _decode_index(path, expected_sha256):
         )
     except (UnicodeError, ValueError, RecursionError) as error:
         raise ArchiveError("Invalid tensor row index manifest") from error
-    if not isinstance(manifest, dict) or manifest.keys() != {
+    fields = {
         "version",
         "page_bytes",
         "archive_index_sha256",
         "tensors",
-    }:
+    }
+    version = _VERSION
+    if encryption_key is not None:
+        fields.add("archive_framing_sha256")
+        version = _ENCRYPTED_VERSION
+    if not isinstance(manifest, dict) or manifest.keys() != fields:
         raise ArchiveError("Invalid tensor row index manifest fields")
-    if type(manifest["version"]) is not int or manifest["version"] != _VERSION:
+    if type(manifest["version"]) is not int or manifest["version"] != version:
         raise ArchiveError("Unsupported tensor row index version")
     try:
         size = _page_bytes(manifest["page_bytes"])
@@ -249,6 +339,13 @@ def _bind_index(archive, data, start, manifest, page_bytes):
     if manifest["archive_index_sha256"] != _archive_identity(archive):
         raise IntegrityError(
             "Tensor row index does not match the archive index identity"
+        )
+    if (
+        archive._encrypted
+        and manifest["archive_framing_sha256"] != archive._file._framing_sha256
+    ):
+        raise IntegrityError(
+            "Tensor row index does not match the encrypted archive framing identity"
         )
     records = manifest["tensors"]
     if not isinstance(records, list) or not records:
@@ -287,18 +384,25 @@ def _row_index(value):
 class TensorRowReader:
     """Read verified first-axis ranges using a trusted index and borrowed archive."""
 
-    def __init__(self, archive, index_path, *, expected_sha256):
+    def __init__(
+        self, archive, index_path, *, expected_sha256, encryption_key=None
+    ):
         if not isinstance(archive, ArchiveReader):
             raise TypeError("Tensor row access requires an ArchiveReader")
-        if archive._encrypted:
-            raise ArchiveError(
-                "Tensor row access requires an unencrypted archive"
-            )
-        data, start, manifest, size = _decode_index(index_path, expected_sha256)
         with archive._lock:
             file = archive._file
             if file.closed:
                 raise ValueError("Archive reader is closed")
+            if archive._encrypted != (encryption_key is not None):
+                raise ArchiveError(
+                    "Tensor row access requires the archive's matching key option"
+                )
+            if archive._encrypted:
+                if not file._matches_key(encryption_key):
+                    raise IntegrityError(
+                        "Tensor row index key does not match the opened archive key"
+                    )
+                file = file._file
             if isinstance(file, (HTTPRangeFile, S3RangeFile)):
                 self._revision = None
             else:
@@ -308,10 +412,14 @@ class TensorRowReader:
                     raise ArchiveError(
                         "Tensor row access supports regular local files, HTTP(S), and S3"
                     ) from error
+            data, start, manifest, size = _decode_index(
+                index_path, expected_sha256, encryption_key
+            )
             self._locations = _bind_index(archive, data, start, manifest, size)
             if self._revision is not None:
                 _check_revision(file, self._revision)
         self._archive = archive
+        self._source = file
         self._data = data
         self._page_bytes = size
 
@@ -367,7 +475,7 @@ class TensorRowReader:
                     "Tensor row access cannot run inside an active full-tensor prefetch"
                 )
             if self._revision is not None:
-                _check_revision(file, self._revision)
+                _check_revision(self._source, self._revision)
             try:
                 tensor = torch.empty(shape, dtype=dtype, device="cpu")
             except (RuntimeError, OverflowError) as error:
@@ -384,5 +492,5 @@ class TensorRowReader:
                 if sys.byteorder != "little" and lane > 1:
                     raw.view(f"u{lane}").byteswap(inplace=True)
             if self._revision is not None:
-                _check_revision(file, self._revision)
+                _check_revision(self._source, self._revision)
         return tensor

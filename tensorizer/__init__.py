@@ -38,6 +38,12 @@ from .shards import (
     merge_sharded_archive,
     split_archive,
 )
+from .torch_checkpoint import (
+    export_torch_checkpoint,
+    import_torch_checkpoint,
+    load_torch_checkpoint,
+    save_torch_checkpoint,
+)
 
 __all__ = [
     "ArchiveError",
@@ -63,9 +69,12 @@ __all__ = [
     "export_legacy_archive",
     "export_safetensors",
     "export_safetensors_index",
+    "export_torch_checkpoint",
     "import_safetensors",
     "import_safetensors_index",
+    "import_torch_checkpoint",
     "load_state_dict",
+    "load_torch_checkpoint",
     "merge_sharded_archive",
     "migrate_legacy_archive",
     "publish_redis_archive",
@@ -73,5 +82,6 @@ __all__ = [
     "publish_s3_shards",
     "repack_archive",
     "save_state_dict",
+    "save_torch_checkpoint",
     "split_archive",
 ]

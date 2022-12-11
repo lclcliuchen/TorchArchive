@@ -231,10 +231,10 @@ def test_rejects_compression_encryption_scalar_and_trailing_index_data(
     pytest.importorskip("tensorizer._aead")
     key = bytes(range(32))
     save_state_dict({"ranked": torch.arange(7)}, encrypted, encryption_key=key)
-    with pytest.raises(ArchiveError, match="unencrypted"):
+    with pytest.raises(ArchiveError, match="matching key option"):
         build_row_index(encrypted, index)
     with (
         ArchiveReader(encrypted, encryption_key=key) as archive,
-        pytest.raises(ArchiveError, match="unencrypted"),
+        pytest.raises(ArchiveError, match="matching key option"),
     ):
         TensorRowReader(archive, index, expected_sha256=anchor)

@@ -1,5 +1,7 @@
 """Authenticated random-access framing for a Tensorizer v2 byte stream."""
 
+import hashlib
+import hmac
 import operator
 import os
 import struct
@@ -180,6 +182,7 @@ class EncryptedReader:
             raise IntegrityError(
                 "Encrypted archive length does not match its footer"
             )
+        self._framing_sha256 = hashlib.sha256(header + footer).hexdigest()
 
     def fork(self, fork_source):
         """Reuse the authenticated framing with a separate block cache and cursor."""
@@ -193,7 +196,14 @@ class EncryptedReader:
         fork._cache_index = None
         fork._cache_block = None
         fork._size = self._size
+        fork._framing_sha256 = self._framing_sha256
         return fork
+
+    def _matches_key(self, key):
+        self._check_open()
+        return isinstance(key, bytes) and hmac.compare_digest(
+            self._keys.master_key, key
+        )
 
     def _read_exact(self, offset, size):
         self._file.seek(offset)

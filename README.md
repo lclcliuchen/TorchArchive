@@ -15,6 +15,9 @@ python -m pip install .
 
 ## Save and restore a model
 
+The [verified restore guide](docs/verified-restore.md) covers tied weights,
+integrity failure checks, and comparisons between local and remote loading.
+
 ```python
 import torch
 from tensorizer import ArchiveReader, load_state_dict, save_state_dict
@@ -271,6 +274,38 @@ tensorizer unpack model.tza weights.pt weight bias
 PyTorch's weights-only loader. `unpack` can accept tensor names to export a
 subset. The same commands are available through `python -m tensorizer`.
 
+### Convert a PyTorch training checkpoint
+
+Use the structured checkpoint commands for nested state such as a model's
+state dictionary, optimizer state, and training progress.
+
+```sh
+tensorizer import-torch-checkpoint training.pt training.tza --compression zlib
+tensorizer export-torch-checkpoint training.tza restored.pt
+```
+
+The Python APIs are `import_torch_checkpoint`, `export_torch_checkpoint`,
+`save_torch_checkpoint`, and `load_torch_checkpoint`. Native structured
+checkpoints use a versioned data-only graph with one payload per PyTorch
+storage. A round trip preserves dict and `OrderedDict` entries and order,
+module `_metadata`, lists, tuples, `torch.Size`, primitive values, repeated
+containers and tensors, and same-dtype strided tensor views. The importer
+moves serialized tensors to CPU. The native loader restores supported tensor
+dtypes, offsets, strides, and `requires_grad` flags. It allocates only the
+distinct shared storages, including storage bytes outside individual views.
+Use `--max-storage-bytes` or `max_storage_bytes` to limit their combined size.
+
+Import accepts uncompressed ZIP checkpoints written with the default
+`torch.save` pickle protocol. It checks references against PyTorch's built-in
+allowlist and uses `weights_only=True` on PyTorch 2.6 or later. PyTorch's
+weights-only loader still has resource and memory-safety
+limitations. Use a current patched release. [PyTorch serialization documentation](https://docs.pytorch.org/docs/2.15/notes/serialization.html#weights-only-security) · [PyTorch 2.6 security fix](https://github.com/pytorch/pytorch/security/advisories/GHSA-53q9-r3pm-6pq6)
+
+Cyclic graphs, arbitrary Python objects, tensor subclasses, mixed-dtype
+shared storage, and non-strided layouts are unsupported. Export writes a
+standard unencrypted PyTorch file. If the native input uses `--key-file`, add
+`--plaintext-output` to explicitly authorize that conversion.
+
 ## Encrypt an archive
 
 Install the optional encryption dependency to write and read encrypted archives.
@@ -357,8 +392,27 @@ tensorizer read-rows https://storage.example/model.tza model.rows encoder.weight
 The reader uses the half-open first-axis range `[127, 130)` and checks the
 index digest, its binding to the exact archive layout, and every page needed
 for the selected rows. It allocates the selected tensor, and `read-rows` saves
-it under the original name. The page reader supports unencrypted, raw entries
-with a row axis. Use `build_row_index` and `TensorRowReader` from Python.
+it under the original name. The page reader supports raw entries with a row
+axis in plaintext and AES-GCM archives.
+
+```sh
+tensorizer build-row-index model.tze model.rows encoder.weight \
+  --page-bytes 65536 --key-file model.key
+tensorizer read-rows https://storage.example/model.tze model.rows encoder.weight \
+  127 130 selected.tze --http --key-file model.key \
+  --index-sha256 "$EXPECTED_ROW_INDEX_SHA256"
+```
+
+For an encrypted source, both commands use the same 32-byte key. The row
+index and CLI output remain encrypted. The printed digest covers the stored
+index ciphertext, and the decrypted index binds its page digests to the
+archive's authenticated framing and logical tensor layout. Repacking or
+re-encrypting an archive requires a new row index. An invalid key fails
+authentication before a slice is written. The reader fetches the encrypted
+blocks needed to authenticate the selected pages.
+
+In Python, pass `encryption_key=` to `build_row_index`, `ArchiveReader`,
+and `TensorRowReader` for encrypted row access.
 
 ### Prefetch ranges in parallel
 
