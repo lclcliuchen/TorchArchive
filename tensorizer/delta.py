@@ -18,6 +18,7 @@ from .archive import (
 )
 from .format import (
     CODECS,
+    MAX_INDEX_BYTES,
     MAX_OFFSET,
     ArchiveError,
     IntegrityError,
@@ -84,7 +85,7 @@ def _revision(metadata):
 
 
 @contextmanager
-def _snapshot(path, key):
+def _snapshot(path, key, *, max_index_bytes=MAX_INDEX_BYTES):
     initial = path.stat()
     if not stat.S_ISREG(initial.st_mode):
         raise ArchiveError("Checkpoint deltas require regular local files")
@@ -103,7 +104,9 @@ def _snapshot(path, key):
             actual
         ):
             raise IntegrityError(f"Checkpoint {path} changed while opening")
-        with ArchiveReader._from_stream(file, key) as reader:
+        with ArchiveReader._from_stream(
+            file, key, max_index_bytes=max_index_bytes
+        ) as reader:
             snapshot = _Snapshot(reader, file, _revision(actual), path)
             snapshot.verify_revision()
             yield snapshot
@@ -246,14 +249,30 @@ def _changes(base, target):
     )
 
 
-def _options(
-    first_key, second_key, output_key, plaintext, chunk_bytes, compression
-):
+def _check_transition(prior, reader):
+    expected_base, target, changed = _decode_delta(reader)
+    if prior.identity() != expected_base:
+        raise IntegrityError(
+            "Checkpoint delta base identity does not match the supplied base"
+        )
+    if changed != _changes(prior.tensors, target.tensors):
+        raise IntegrityError(
+            "Checkpoint delta payload index does not match the target changes"
+        )
+    return target, changed
+
+
+def _chunk_size(chunk_bytes):
     chunk_bytes = _positive_integer(chunk_bytes, "Delta chunk size")
     if chunk_bytes > CHUNK_BYTES:
         raise ValueError(
             f"Delta chunk size must be at most {CHUNK_BYTES} bytes"
         )
+    return chunk_bytes
+
+
+def _options(source_keys, output_key, plaintext, chunk_bytes, compression):
+    chunk_bytes = _chunk_size(chunk_bytes)
     if compression not in CODECS:
         raise ValueError(f"Compression must be one of {CODECS}")
     if plaintext:
@@ -262,15 +281,14 @@ def _options(
                 "Plaintext output cannot also have an encryption key"
             )
     elif output_key is None:
-        if (
-            first_key is not None
-            and second_key is not None
-            and first_key != second_key
-        ):
-            raise ValueError(
-                "Different source keys require a destination key or explicit plaintext output"
-            )
-        output_key = first_key if first_key is not None else second_key
+        for key in source_keys:
+            if key is None:
+                continue
+            if output_key is not None and output_key != key:
+                raise ValueError(
+                    "Different source keys require a destination key or explicit plaintext output"
+                )
+            output_key = key
     return output_key, chunk_bytes
 
 
@@ -307,8 +325,7 @@ def create_delta(
 ):
     """Write added and changed payloads and their exact checkpoint identities."""
     key, chunk_bytes = _options(
-        base_encryption_key,
-        target_encryption_key,
+        (base_encryption_key, target_encryption_key),
         destination_encryption_key,
         plaintext_output,
         chunk_bytes,
@@ -355,8 +372,7 @@ def apply_delta(
 ):
     """Verify a pinned base and reconstruct the logical target atomically."""
     key, chunk_bytes = _options(
-        base_encryption_key,
-        delta_encryption_key,
+        (base_encryption_key, delta_encryption_key),
         destination_encryption_key,
         plaintext_output,
         chunk_bytes,
@@ -370,15 +386,7 @@ def apply_delta(
         _snapshot(delta, delta_encryption_key) as update,
     ):
         prior = _checkpoint(before.reader)
-        expected_base, target, changed = _decode_delta(update.reader)
-        if prior.identity() != expected_base:
-            raise IntegrityError(
-                "Checkpoint delta base identity does not match the supplied base"
-            )
-        if changed != _changes(prior.tensors, target.tensors):
-            raise IntegrityError(
-                "Checkpoint delta payload index does not match the target changes"
-            )
+        target, changed = _check_transition(prior, update.reader)
         changed_names = {tensor.name for tensor in changed}
         unchanged_names = {
             tensor.name

@@ -35,6 +35,7 @@ from .format import (
     HEADER,
     INDEX_MAGIC,
     MAGIC,
+    MAX_INDEX_BYTES,
     MAX_OFFSET,
     ArchiveError,
     IntegrityError,
@@ -68,6 +69,20 @@ def _positive_integer(value, label):
     if value <= 0:
         raise ValueError(f"{label} must be a positive integer")
     return value
+
+
+def _archive_read_limits(prefetch_workers, max_index_bytes):
+    workers = _positive_integer(prefetch_workers, "Prefetch worker count")
+    if workers > MAX_PREFETCH_WORKERS:
+        raise ValueError(
+            f"Prefetch supports at most {MAX_PREFETCH_WORKERS} workers"
+        )
+    index_bytes = _positive_integer(max_index_bytes, "Archive index byte limit")
+    if index_bytes > MAX_INDEX_BYTES:
+        raise ValueError(
+            f"Archive index byte limit is at most {MAX_INDEX_BYTES} bytes"
+        )
+    return workers, index_bytes
 
 
 class _AtomicFile:
@@ -340,6 +355,7 @@ class ArchiveReader(Mapping):
         timeout=DEFAULT_HTTP_TIMEOUT,
         encryption_key=None,
         prefetch_workers=1,
+        max_index_bytes=MAX_INDEX_BYTES,
     ):
         if sum((bool(http), bool(s3), bool(redis))) > 1:
             raise ValueError(
@@ -349,13 +365,9 @@ class ArchiveReader(Mapping):
             raise ValueError("An S3 client requires S3 archive transport")
         if redis_client is not None and not redis:
             raise ValueError("A Redis client requires Redis archive transport")
-        prefetch_workers = _positive_integer(
-            prefetch_workers, "Prefetch worker count"
+        prefetch_workers, max_index_bytes = _archive_read_limits(
+            prefetch_workers, max_index_bytes
         )
-        if prefetch_workers > MAX_PREFETCH_WORKERS:
-            raise ValueError(
-                f"Prefetch supports at most {MAX_PREFETCH_WORKERS} workers"
-            )
         if redis and prefetch_workers > 1:
             raise ValueError(
                 "Prefetch supports local, HTTP, and S3 archive sources"
@@ -373,16 +385,32 @@ class ArchiveReader(Mapping):
             )
         else:
             file = Path(path).open("rb")
-        self._initialize(file, encryption_key, prefetch_workers)
+        self._initialize(
+            file, encryption_key, prefetch_workers, max_index_bytes
+        )
 
     @classmethod
-    def _from_stream(cls, file, encryption_key):
+    def _from_stream(
+        cls,
+        file,
+        encryption_key,
+        *,
+        max_index_bytes=MAX_INDEX_BYTES,
+        prefetch_workers=1,
+    ):
+        prefetch_workers, max_index_bytes = _archive_read_limits(
+            prefetch_workers, max_index_bytes
+        )
         reader = cls.__new__(cls)
         reader._max_tensor_bytes = DEFAULT_MAX_TENSOR_BYTES
-        reader._initialize(file, encryption_key)
+        reader._initialize(
+            file, encryption_key, prefetch_workers, max_index_bytes
+        )
         return reader
 
-    def _initialize(self, file, encryption_key, prefetch_workers=1):
+    def _initialize(
+        self, file, encryption_key, prefetch_workers, max_index_bytes
+    ):
         self._file = file
         self._lock = threading.RLock()
         self._encrypted = encryption_key is not None
@@ -404,7 +432,9 @@ class ArchiveReader(Mapping):
                     self._prefetch_fork = partial(
                         self._file.fork, self._prefetch_fork
                     )
-            self._entries, self._metadata = read_index(self._file)
+            self._entries, self._metadata = read_index(
+                self._file, max_index_bytes=max_index_bytes
+            )
         except BaseException:
             self._file.close()
             raise

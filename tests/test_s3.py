@@ -438,3 +438,42 @@ def test_verified_rows_use_the_existing_versioned_s3_byte_ranges(
             assert parse_qs(urlsplit(path).query) == {"versionId": [_VERSION]}
     finally:
         client.close()
+
+
+def test_structured_checkpoint_uses_versioned_s3_ranges_for_typed_selection(
+    tmp_path, make_endpoint
+):
+    from tensorizer import TorchCheckpointReader, save_torch_checkpoint
+
+    source = tmp_path / "training.tza"
+    model = torch.arange(64).reshape(8, 8)
+    save_torch_checkpoint(
+        {
+            "model": {0: [model, model]},
+            "optimizer": torch.zeros(2 << 20, dtype=torch.uint8),
+        },
+        source,
+    )
+    client, logged = make_endpoint(source.read_bytes())
+    with ArchiveReader(source) as local:
+        info = local.info("storage/0")
+    try:
+        with TorchCheckpointReader(
+            _VERSIONED_URI, s3=True, s3_client=client
+        ) as reader:
+            begin = len(logged)
+            first, repeated = reader.read_many(
+                [("model", 0, 0), ("model", 0, 1)]
+            )
+            assert first is repeated
+            torch.testing.assert_close(first, model, rtol=0, atol=0)
+            [(method, path, byte_range, condition)] = logged[begin:]
+            assert method == "GET"
+            assert (
+                byte_range
+                == f"bytes={info.offset}-{info.offset + info.stored_nbytes - 1}"
+            )
+            assert condition == _ETAG
+            assert parse_qs(urlsplit(path).query) == {"versionId": [_VERSION]}
+    finally:
+        client.close()

@@ -231,7 +231,7 @@ def decode_index(index, offset):
     return entries, state_metadata(data["state_metadata"])
 
 
-def read_index(file):
+def read_index(file, *, max_index_bytes=MAX_INDEX_BYTES):
     file.seek(0, 2)
     size = file.tell()
     if size < HEADER.size + FOOTER.size:
@@ -263,6 +263,10 @@ def read_index(file):
         raise ArchiveError("Invalid archive index size or offset")
     if offset + length != size - FOOTER.size:
         raise ArchiveError("Archive index does not end at the footer")
+    if length > max_index_bytes:
+        raise ArchiveError(
+            f"Archive index exceeds the configured {max_index_bytes}-byte limit"
+        )
     file.seek(offset)
     index = file.read(length)
     if len(index) != length or hashlib.sha256(index).digest() != digest:

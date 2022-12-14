@@ -129,8 +129,18 @@ def _export_torch_checkpoint(args):
     export_torch_checkpoint(
         args.source,
         args.destination,
+        paths=(
+            None
+            if args.path is None
+            else tuple(json.loads(path) for path in args.path)
+        ),
         encryption_key=_key_file(args.key_file, output=args.destination),
         plaintext_output=args.plaintext_output,
+        http=args.http,
+        s3=args.s3,
+        timeout=args.timeout,
+        prefetch_workers=args.prefetch_workers,
+        max_index_bytes=args.max_index_bytes,
         max_storage_bytes=args.max_storage_bytes,
     )
 
@@ -475,6 +485,24 @@ def _apply_delta(args):
     )
 
 
+def _extract_delta(args):
+    from .delta_overlay import extract_delta
+
+    extract_delta(
+        args.base,
+        (args.delta, *args.next_delta),
+        args.destination,
+        names=args.names or None,
+        compression=args.compression,
+        base_encryption_key=_key_file(args.base_key_file, output=args.destination),
+        delta_encryption_key=_key_file(args.delta_key_file, output=args.destination),
+        destination_encryption_key=_key_file(args.output_key_file, output=args.destination),
+        plaintext_output=args.plaintext_output,
+        expected_target_sha256=args.target_sha256,
+        timeout=args.timeout,
+    )
+
+
 def _verify_shards(args):
     from .remote_shards import RemoteShardedArchiveReader
     from .shards import ShardedArchiveReader
@@ -526,9 +554,9 @@ def _key_option(parser):
     )
 
 
-def _delta_options(parser, source):
-    parser.add_argument("base", type=Path)
-    parser.add_argument(source, type=Path)
+def _delta_options(parser, source, *, source_type=Path):
+    parser.add_argument("base", type=source_type)
+    parser.add_argument(source, type=source_type)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--compression", choices=CODECS, default="raw")
     parser.add_argument(
@@ -722,6 +750,18 @@ def main(argv=None):
     )
     _delta_options(apply, "delta")
     apply.set_defaults(run=_apply_delta)
+    extract = commands.add_parser(
+        "extract-delta", help="read only selected final tensors from a base and its deltas"
+    )
+    _delta_options(extract, "delta", source_type=str)
+    extract.add_argument("names", nargs="*")
+    extract.add_argument(
+        "--next-delta", action="append", default=[],
+        help="append another local, HTTP(S), or S3 delta in checkpoint order",
+    )
+    extract.add_argument("--target-sha256", help="trusted final logical checkpoint fingerprint")
+    _timeout_option(extract)
+    extract.set_defaults(run=_extract_delta)
 
     split = commands.add_parser(
         "split-archive", help="write indexed shards and a new manifest"
@@ -842,15 +882,25 @@ def main(argv=None):
         "export-torch-checkpoint",
         help="export nested Tensorizer state as a torch.save ZIP",
     )
+    torch_import.add_argument("source", type=Path)
+    _key_option(torch_import)
+    _archive_input(torch_export, "source", supports_redis=False)
+    _prefetch_option(torch_export)
     for checkpoint in (torch_import, torch_export):
-        checkpoint.add_argument("source", type=Path)
         checkpoint.add_argument("destination", type=Path)
-        checkpoint.add_argument("--key-file", type=Path)
         checkpoint.add_argument(
             "--max-storage-bytes", type=int, default=DEFAULT_MAX_TENSOR_BYTES
         )
     torch_import.add_argument("--compression", choices=CODECS, default="raw")
     torch_import.set_defaults(run=_import_torch_checkpoint)
+    torch_export.add_argument(
+        "--path",
+        action="append",
+        help="JSON array of typed path components; repeat to export a tuple",
+    )
+    torch_export.add_argument(
+        "--max-index-bytes", type=int, default=MAX_INDEX_BYTES
+    )
     torch_export.add_argument("--plaintext-output", action="store_true")
     torch_export.set_defaults(run=_export_torch_checkpoint)
 

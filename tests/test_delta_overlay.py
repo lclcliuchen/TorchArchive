@@ -1,0 +1,516 @@
+import itertools
+import os
+from collections import OrderedDict
+from contextlib import closing, nullcontext
+from urllib.parse import quote
+
+import pytest
+import torch
+
+from tensorizer import (
+    ArchiveError,
+    ArchiveReader,
+    DeltaArchiveReader,
+    IntegrityError,
+    apply_delta,
+    create_delta,
+    extract_delta,
+    save_state_dict,
+)
+from tensorizer._http import HTTPRangeFile
+from tensorizer._s3 import S3RangeFile
+from tensorizer.archive import CHUNK_BYTES
+from tensorizer.cli import main
+from tensorizer.delta import _MARKER
+from tensorizer.format import ENCRYPTED_MAGIC
+from test_remote_shards import _endpoint
+
+_OLD_KEY = bytes(range(32))
+_NEW_KEY = bytes(reversed(_OLD_KEY))
+_OUT_KEY = b"o" * 32
+
+
+def _checkpoint(folder, *, encrypted=False, large=False, metadata=None):
+    folder.mkdir()
+    base, target, delta = (
+        folder / f"{name}.{'tze' if encrypted else 'tza'}"
+        for name in ("base", "target", "delta")
+    )
+    first = OrderedDict(
+        removed=torch.full(
+            (2 * CHUNK_BYTES + 23 if large else 13,), 5, dtype=torch.uint8
+        ),
+        same=torch.arange(5, dtype=torch.int16),
+        change=torch.tensor([1, 2], dtype=torch.float32),
+        large=torch.full(
+            (2 * CHUNK_BYTES + 91 if large else 9,), 19, dtype=torch.uint8
+        ),
+    )
+    last = OrderedDict(
+        change=torch.tensor([3, -2], dtype=torch.float32),
+        large=first["large"],
+        same=first["same"],
+        added=torch.tensor([4, 5], dtype=torch.int8),
+    )
+    if metadata is not None:
+        last._metadata = metadata
+    key = _OLD_KEY if encrypted else None
+    save_state_dict(first, base, encryption_key=key)
+    save_state_dict(last, target, encryption_key=key)
+    create_delta(
+        base, target, delta, base_encryption_key=key, target_encryption_key=key
+    )
+    return base, delta, first, last
+
+
+def _damage(path, name):
+    with ArchiveReader(path) as archive:
+        offset = archive.info(name).offset
+    with path.open("r+b") as file:
+        file.seek(offset)
+        data = file.read(1)
+        file.seek(offset)
+        file.write(bytes((data[0] ^ 1,)))
+
+
+def _bits(tensor):
+    return tensor.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+
+
+class _Module(torch.nn.Module):
+    def __init__(self, device="cpu"):
+        super().__init__()
+        self.register_buffer(
+            "same", torch.zeros(5, dtype=torch.int16, device=device)
+        )
+        self.register_buffer(
+            "change", torch.zeros(2, dtype=torch.float32, device=device)
+        )
+
+
+def test_order_metadata_info_and_names_match_target_without_rebuild(tmp_path):
+    metadata = {"": {"version": 2}, "custom": {"note": "retained"}}
+    base, delta, _, target = _checkpoint(tmp_path / "inputs", metadata=metadata)
+    with DeltaArchiveReader(base, delta) as overlay:
+        assert list(overlay) == list(target)
+        assert overlay.state_metadata == metadata
+        overlay.state_metadata[""]["version"] = 3
+        assert overlay.state_metadata == metadata
+        assert overlay.info("same").nbytes == target["same"].nbytes
+        assert "removed" not in overlay
+        with pytest.raises(KeyError, match="removed"):
+            overlay.read("removed")
+        overlay.verify()
+        assert torch.equal(overlay["change"], target["change"])
+        assert b"".join(overlay.iter_bytes("same", chunk_bytes=3)) == _bits(
+            target["same"]
+        )
+        state = overlay.load_state_dict(["same", "change", "added"])
+        assert list(state) == ["same", "change", "added"]
+        assert state._metadata == metadata
+        assert all(
+            torch.equal(value, target[name]) for name, value in state.items()
+        )
+        anchor = overlay.target_sha256
+    with pytest.raises(ValueError, match="closed"):
+        overlay.read("change")
+    with DeltaArchiveReader(
+        base, delta, expected_target_sha256=anchor.upper()
+    ) as overlay:
+        assert overlay.target_sha256 == anchor
+    with pytest.raises(IntegrityError, match="supplied target SHA-256"):
+        DeltaArchiveReader(base, delta, expected_target_sha256="0" * 64)
+    with pytest.raises(ValueError, match="64 hexadecimal"):
+        DeltaArchiveReader(base, delta, expected_target_sha256="garbage")
+
+
+def test_ordered_chain_removes_and_reintroduces_with_correct_source(tmp_path):
+    old, middle, new, first_delta, second_delta = (
+        tmp_path / name for name in ("old", "middle", "new", "first", "second")
+    )
+    prior = {
+        "again": torch.tensor(1),
+        "keep": torch.arange(2),
+        "removed": torch.ones(8),
+    }
+    move = {
+        "change": torch.tensor(2),
+        "keep": prior["keep"],
+        "gone": torch.ones(6),
+    }
+    final = {
+        "again": prior["again"],
+        "change": torch.tensor(3),
+        "keep": prior["keep"],
+    }
+    for path, state in zip((old, middle, new), (prior, move, final)):
+        save_state_dict(state, path)
+    create_delta(old, middle, first_delta)
+    create_delta(middle, new, second_delta)
+    with DeltaArchiveReader(old, iter((first_delta, second_delta))) as overlay:
+        assert list(overlay) == ["again", "change", "keep"]
+        assert all(
+            torch.equal(overlay[name], value) for name, value in final.items()
+        )
+        assert overlay._sources["again"] is overlay._sources["change"]
+        assert overlay._sources["keep"] is not overlay._sources["change"]
+        assert "gone" not in overlay and "removed" not in overlay
+        overlay.verify()
+    with pytest.raises(IntegrityError, match="base identity"):
+        DeltaArchiveReader(old, [second_delta, first_delta])
+    with pytest.raises(IntegrityError, match="base identity"):
+        DeltaArchiveReader(middle, first_delta)
+    with pytest.raises(ValueError, match="between 1 and 8"):
+        DeltaArchiveReader(old, itertools.repeat(first_delta))
+    with pytest.raises(ValueError, match="between 1 and 8"):
+        DeltaArchiveReader(old, [])
+    with pytest.raises(ValueError, match="one key option"):
+        DeltaArchiveReader(
+            old, [first_delta, second_delta], delta_encryption_keys=[None]
+        )
+    with pytest.raises(ValueError, match="shared delta key or per-delta"):
+        DeltaArchiveReader(
+            old,
+            first_delta,
+            delta_encryption_key=_OLD_KEY,
+            delta_encryption_keys=[None],
+        )
+
+
+def test_removals_and_overwritten_payloads_are_not_read(tmp_path):
+    base, delta, _, target = _checkpoint(tmp_path / "inputs")
+    _damage(base, "removed")
+    _damage(base, "change")
+    with DeltaArchiveReader(base, delta) as overlay:
+        overlay.verify()
+        assert all(
+            torch.equal(overlay[name], value) for name, value in target.items()
+        )
+    output = tmp_path / "output"
+    extract_delta(base, delta, output, names=["same", "change"])
+    with ArchiveReader(output) as archive:
+        assert list(archive) == ["same", "change"]
+        archive.verify()
+    with pytest.raises(IntegrityError, match="SHA-256"):
+        apply_delta(base, delta, tmp_path / "rebuilt")
+
+
+def test_module_hydration_rolls_back_on_corrupt_selected_delta(tmp_path):
+    base, delta, _, target = _checkpoint(tmp_path / "inputs")
+    with DeltaArchiveReader(base, delta) as overlay:
+        model = _Module(device="meta")
+        assert (
+            overlay.load_into_module(
+                model, names=("same", "change"), device="cpu"
+            )
+            is model
+        )
+        assert torch.equal(model.same, target["same"])
+        assert torch.equal(model.change, target["change"])
+
+    _damage(delta, "change")
+    model = _Module()
+    prior = {name: value.clone() for name, value in model.state_dict().items()}
+    with DeltaArchiveReader(base, delta) as overlay:
+        assert torch.equal(overlay.read("same"), target["same"])
+        with pytest.raises(IntegrityError, match="'change' SHA-256"):
+            b"".join(overlay.iter_bytes("change", chunk_bytes=3))
+        with pytest.raises(IntegrityError, match="'change' SHA-256"):
+            overlay.load_into_module(model, names=("same", "change"))
+    assert all(
+        torch.equal(model.state_dict()[name], value)
+        for name, value in prior.items()
+    )
+
+    output = tmp_path / "existing"
+    output.write_bytes(b"previous")
+    with pytest.raises(IntegrityError, match="'change' SHA-256"):
+        extract_delta(base, delta, output, names=("same", "change"))
+    assert output.read_bytes() == b"previous"
+    assert not list(tmp_path.glob(".tensorizer-*"))
+
+
+@pytest.mark.parametrize("which", ["base", "delta"])
+def test_revisions_including_unselected_local_input_stay_pinned(
+    tmp_path, which
+):
+    base, delta, _, _ = _checkpoint(tmp_path / "inputs")
+    with DeltaArchiveReader(base, delta) as overlay:
+        path, name = (base, "removed") if which == "base" else (delta, "added")
+        before = path.stat()
+        _damage(path, name)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with pytest.raises(
+            IntegrityError, match="changed during delta operation"
+        ):
+            overlay.read("same")
+
+
+@pytest.mark.parametrize("failure", ["target", "base_order", "changes"])
+def test_malformed_overlay_link_rejected_before_payload_access(
+    tmp_path, failure
+):
+    base, delta, prior, _ = _checkpoint(tmp_path / "inputs")
+    altered = tmp_path / "altered"
+    if failure == "base_order":
+        save_state_dict(OrderedDict(reversed(prior.items())), altered)
+        with pytest.raises(IntegrityError, match="base identity"):
+            DeltaArchiveReader(altered, delta)
+        return
+    with ArchiveReader(delta) as archive:
+        state = archive.load_state_dict()
+    if failure == "target":
+        state._metadata[_MARKER]["target_sha256"] = "0" * 64
+    else:
+        state["change"] = torch.tensor([-1, 2], dtype=torch.float32)
+    save_state_dict(state, altered)
+    with pytest.raises(IntegrityError, match="target identity|payload index"):
+        DeltaArchiveReader(base, altered)
+
+
+def test_source_alias_metadata_budget_and_invalid_selection_preserve_outputs(
+    tmp_path,
+):
+    base, delta, _, _ = _checkpoint(tmp_path / "inputs")
+    output, alias = tmp_path / "existing", tmp_path / "alias"
+    output.write_bytes(b"previous")
+    os.link(delta, alias)
+    for target in (base, delta, alias):
+        with pytest.raises(ValueError, match="separate files"):
+            extract_delta(base, delta, target)
+    with pytest.raises(ArchiveError, match="Duplicate target tensor"):
+        extract_delta(base, delta, output, names=("same", "same"))
+    with pytest.raises(KeyError, match="removed"):
+        extract_delta(base, delta, output, names=["removed"])
+    with pytest.raises(ArchiveError, match="configured .*byte limit"):
+        DeltaArchiveReader(base, delta, max_index_bytes=1)
+    assert output.read_bytes() == b"previous"
+
+
+def test_overlay_input_validation_and_closed_module_do_not_read_payloads(
+    tmp_path,
+):
+    base, delta, _, _ = _checkpoint(tmp_path / "inputs")
+    with pytest.raises(ValueError, match="local paths, HTTP"):
+        DeltaArchiveReader("ftp://example.test/base.tza", delta)
+    with pytest.raises(ValueError, match="exactly 32 raw bytes"):
+        DeltaArchiveReader(base, delta, base_encryption_key=b"short")
+    with pytest.raises(ValueError, match="at least one S3"):
+        DeltaArchiveReader(base, delta, s3_client=object())
+    with DeltaArchiveReader(base, delta) as overlay:
+        pass
+    with pytest.raises(ValueError, match="closed"):
+        overlay.load_into_module(_Module())
+
+
+def test_interrupted_selective_export_leaves_previous_output(
+    tmp_path, monkeypatch
+):
+    base, delta, _, _ = _checkpoint(tmp_path / "inputs")
+    output = tmp_path / "existing"
+    output.write_bytes(b"previous")
+    iter_bytes = ArchiveReader.iter_bytes
+
+    def interrupt(reader, name, **kwargs):
+        if name == "change":
+            raise KeyboardInterrupt
+        yield from iter_bytes(reader, name, **kwargs)
+
+    monkeypatch.setattr(ArchiveReader, "iter_bytes", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        extract_delta(base, delta, output, names=("same", "change"))
+    assert output.read_bytes() == b"previous"
+    assert not list(tmp_path.glob(".tensorizer-*"))
+
+
+def test_distinct_encrypted_sources_require_explicit_output_key(tmp_path):
+    pytest.importorskip("tensorizer._aead")
+    base, target, delta, output = (
+        tmp_path / name for name in ("base", "target", "delta", "output")
+    )
+    before = {"a": torch.arange(3), "b": torch.tensor(-1)}
+    after = {"a": before["a"], "b": torch.tensor(2)}
+    save_state_dict(before, base, encryption_key=_OLD_KEY)
+    save_state_dict(after, target, encryption_key=_NEW_KEY)
+    create_delta(
+        base,
+        target,
+        delta,
+        base_encryption_key=_OLD_KEY,
+        target_encryption_key=_NEW_KEY,
+        destination_encryption_key=_NEW_KEY,
+    )
+    options = {
+        "base_encryption_key": _OLD_KEY,
+        "delta_encryption_key": _NEW_KEY,
+    }
+    output.write_bytes(b"previous")
+    with pytest.raises(ValueError, match="Different source keys"):
+        extract_delta(base, delta, output, **options)
+    with pytest.raises(IntegrityError, match="authentication failed"):
+        DeltaArchiveReader(
+            base,
+            delta,
+            base_encryption_key=_OLD_KEY,
+            delta_encryption_key=_OLD_KEY,
+        )
+    assert output.read_bytes() == b"previous"
+    extract_delta(
+        base,
+        delta,
+        output,
+        names="b",
+        destination_encryption_key=_OUT_KEY,
+        **options,
+    )
+    assert output.read_bytes().startswith(ENCRYPTED_MAGIC)
+    with ArchiveReader(output, encryption_key=_OUT_KEY) as archive:
+        assert list(archive) == ["b"] and torch.equal(
+            archive.read("b"), after["b"]
+        )
+    extract_delta(
+        base, delta, output, names="a", plaintext_output=True, **options
+    )
+    with ArchiveReader(output) as archive:
+        assert list(archive) == ["a"] and torch.equal(
+            archive.read("a"), after["a"]
+        )
+
+
+def _download(location, path, client):
+    with (
+        closing(
+            HTTPRangeFile(location)
+            if client is None
+            else S3RangeFile(location, client=client)
+        ) as source,
+        path.open("wb") as output,
+    ):
+        while chunk := source.read(CHUNK_BYTES):
+            output.write(chunk)
+
+
+@pytest.mark.parametrize("transport", ["http", "s3"])
+def test_remote_selection_compared_with_download_apply_and_read(
+    tmp_path, transport
+):
+    pytest.importorskip("tensorizer._aead")
+    s3 = transport == "s3"
+    if s3:
+        boto3 = pytest.importorskip("boto3")
+        from botocore.config import Config
+    base, delta, _, target = _checkpoint(
+        tmp_path / "inputs", encrypted=True, large=True
+    )
+    with _endpoint(base, (delta,), s3=s3) as (origin, paths, _, _, requests):
+        if s3:
+            client = boto3.client(
+                "s3",
+                endpoint_url=origin,
+                region_name="us-east-1",
+                aws_access_key_id="fixture",
+                aws_secret_access_key="synthetic-only",
+                config=Config(proxies={}, s3={"addressing_style": "path"}),
+            )
+            sources = tuple(
+                "s3://"
+                + quote(path.lstrip("/"), safe="/")
+                + f"?versionId=version-{number}"
+                for number, path in enumerate(paths)
+            )
+        else:
+            client = None
+            sources = tuple(origin + path for path in paths)
+        with closing(client) if s3 else nullcontext():
+            key_options = {
+                "base_encryption_key": _OLD_KEY,
+                "delta_encryption_key": _OLD_KEY,
+            }
+            with DeltaArchiveReader(
+                *sources, s3_client=client, **key_options
+            ) as overlay:
+                model = _Module()
+                overlay.load_into_module(model, names=("same", "change"))
+                assert torch.equal(model.same, target["same"])
+                assert torch.equal(model.change, target["change"])
+            selected_bytes = sum(item[4] for item in requests)
+            start = len(requests)
+
+            raw_base, raw_delta, rebuilt = (
+                tmp_path / name for name in ("raw-base", "raw-delta", "rebuilt")
+            )
+            for href, target_file in zip(sources, (raw_base, raw_delta)):
+                _download(href, target_file, client)
+            apply_delta(raw_base, raw_delta, rebuilt, **key_options)
+            with ArchiveReader(rebuilt, encryption_key=_OLD_KEY) as archived:
+                for name in ("same", "change"):
+                    assert _bits(archived.read(name)) == _bits(
+                        model.state_dict()[name]
+                    )
+            full_bytes = sum(item[4] for item in requests[start:])
+            assert full_bytes >= base.stat().st_size + delta.stat().st_size
+            assert selected_bytes < full_bytes // 3
+
+
+def test_cli_selects_latest_values_and_retains_encryption(tmp_path):
+    pytest.importorskip("tensorizer._aead")
+    base, delta, _, target = _checkpoint(tmp_path / "inputs", encrypted=True)
+    output = tmp_path / "output"
+    key = tmp_path / "synthetic.key"
+    key.write_bytes(_OLD_KEY)
+    with DeltaArchiveReader(
+        base, delta, base_encryption_key=_OLD_KEY, delta_encryption_key=_OLD_KEY
+    ) as reader:
+        expected = reader.target_sha256
+    command = [
+        "extract-delta",
+        str(base),
+        str(delta),
+        str(output),
+        "change",
+        "--base-key-file",
+        str(key),
+        "--delta-key-file",
+        str(key),
+        "--target-sha256",
+    ]
+    main([*command, expected])
+    previous = output.read_bytes()
+    assert previous.startswith(ENCRYPTED_MAGIC)
+    with ArchiveReader(output, encryption_key=_OLD_KEY) as archive:
+        assert list(archive) == ["change"]
+        assert _bits(archive.read("change")) == _bits(target["change"])
+    with pytest.raises(SystemExit) as failure:
+        main([*command, "f" * 64])
+    assert failure.value.code == 1 and output.read_bytes() == previous
+
+
+def test_remote_revision_failure_during_module_hydration_preserves_state(
+    tmp_path,
+):
+    pytest.importorskip("tensorizer._aead")
+    base, delta, _, target = _checkpoint(
+        tmp_path / "inputs", encrypted=True, large=True
+    )
+    with _endpoint(base, (delta,)) as (origin, paths, _, faults, _):
+        with DeltaArchiveReader(
+            *(origin + path for path in paths),
+            base_encryption_key=_OLD_KEY,
+            delta_encryption_key=_OLD_KEY,
+        ) as overlay:
+            model = _Module()
+            prior = {
+                name: tensor.clone()
+                for name, tensor in model.state_dict().items()
+            }
+            faults[paths[0]] = "revision"
+            with pytest.raises(IntegrityError, match="changed since"):
+                overlay.load_into_module(model, names=("same", "change"))
+            assert all(
+                torch.equal(tensor, prior[name])
+                for name, tensor in model.state_dict().items()
+            )
+            del faults[paths[0]]
+            overlay.load_into_module(model, names=("same", "change"))
+            assert torch.equal(model.same, target["same"])
+            assert torch.equal(model.change, target["change"])

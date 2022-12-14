@@ -276,6 +276,9 @@ subset. The same commands are available through `python -m tensorizer`.
 
 ### Convert a PyTorch training checkpoint
 
+The [structured checkpoint guide](docs/structured-checkpoints.md) demonstrates
+typed paths, tied views, allocation budgets, and remote selection checks.
+
 Use the structured checkpoint commands for nested state such as a model's
 state dictionary, optimizer state, and training progress.
 
@@ -305,6 +308,43 @@ Cyclic graphs, arbitrary Python objects, tensor subclasses, mixed-dtype
 shared storage, and non-strided layouts are unsupported. Export writes a
 standard unencrypted PyTorch file. If the native input uses `--key-file`, add
 `--plaintext-output` to explicitly authorize that conversion.
+
+#### Load selected checkpoint branches
+
+`TorchCheckpointReader` validates the complete native manifest when it opens
+a local, HTTP(S), or S3 archive. Use `read` for one subtree or `read_many` for
+several paths in a single call. An empty path selects the entire checkpoint.
+
+```python
+from tensorizer import TorchCheckpointReader
+
+with TorchCheckpointReader("training.tza", max_storage_bytes=64 << 20) as checkpoint:
+    weights = checkpoint.read(["model"])
+    step, average = checkpoint.read_many([
+        ["optimizer", "state", 0, "step"],
+        ["optimizer", "state", 0, "exp_avg"],
+    ])
+```
+
+Mapping keys use their exact type. The integer `0` and the string `"0"` address
+different keys. Lists and tuples take nonnegative integer indices. Joint reads
+preserve shared storage and repeated objects across the returned branches. The
+storage budget counts entire backing storages once per call, including bytes
+outside a selected view. `max_index_bytes` sets the native index byte limit.
+`max_storage_bytes` bounds selected tensor storage allocation.
+
+```sh
+tensorizer export-torch-checkpoint training.tza weights.pt --path '["model"]'
+tensorizer export-torch-checkpoint https://host.example/training.tza state.pt --http \
+  --path '["model"]' --path '["optimizer","state",0,"step"]'
+```
+
+One `--path` exports its subtree. Repeated `--path` options export a tuple in
+that order. Selected backing storages pass digest verification. Skipped
+storages are outside the verification scope of a selective read. Encrypted
+archive framing can require fetching adjacent bytes in the same authenticated
+block. Use a whole checkpoint load or archive verification to check all
+payloads.
 
 ## Encrypt an archive
 
@@ -777,6 +817,9 @@ archive requires `--plaintext-output`. The Python equivalents are
 
 ## Create incremental checkpoints
 
+The [delta chain guide](docs/checkpoint-deltas.md) explains target pins,
+inference loading, and verified extraction from multiple deltas.
+
 ```sh
 tensorizer create-delta base.tza target.tza update.tza
 tensorizer apply-delta base.tza update.tza restored.tza
@@ -792,6 +835,40 @@ Use `--base-key-file` and `--target-key-file` or `--delta-key-file` for encrypte
 inputs. A single input key or matching input keys are carried to the destination
 by default. When input keys differ, set `--output-key-file` or explicitly select
 `--plaintext-output`. Use `create_delta` and `apply_delta` in Python.
+
+### Read the final checkpoint without reconstruction
+
+```sh
+tensorizer extract-delta base.tza update.tza weights.tza encoder.weight
+tensorizer extract-delta https://storage.example/base.tza \
+  s3://example-models/checkpoints/update.tza weights.tza encoder.weight \
+  --next-delta latest.tza --target-sha256 "$EXPECTED_CHECKPOINT_SHA256"
+```
+
+```python
+from tensorizer import DeltaArchiveReader
+
+with DeltaArchiveReader("base.tza", ["update.tza", "latest.tza"]) as checkpoint:
+    checkpoint.load_into_module(model, names=["encoder.weight"])
+```
+
+An overlay accepts a base and up to eight ordered deltas. It validates every
+manifest and checks each base-to-target fingerprint before reading tensor
+payloads. The final view follows the target's order and metadata, reads
+changed tensors from their supplying deltas, and omits deleted tensors.
+Read operations verify their selected payloads. Opening the overlay verifies
+the manifests, and `verify()` checks all payloads in the final view. The
+complete `apply-delta` workflow also verifies base tensors that were removed
+or replaced. Encrypted range transports may fetch adjacent ciphertext from
+the same authenticated block.
+
+Supply the expected final logical fingerprint as `expected_target_sha256`
+in Python or `--target-sha256` on the CLI to pin the final checkpoint against
+an independently obtained digest. `target_sha256` exposes the verified
+logical fingerprint on the reader. Each source may be local, HTTP(S), or S3.
+Use `--base-key-file` and `--delta-key-file` for protected inputs, or
+`delta_encryption_keys` in Python for chains with different keys. Extraction
+uses the same output-key and explicit plaintext options as `apply-delta`.
 
 ## Tests
 

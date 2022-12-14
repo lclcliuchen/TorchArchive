@@ -16,6 +16,7 @@ from .archive import (
     save_state_dict,
 )
 from .delta import apply_delta, create_delta
+from .delta_overlay import DeltaArchiveReader, extract_delta
 from .format import ArchiveError, IntegrityError, TensorInfo
 from .legacy import (
     LegacyArchiveReader,
@@ -39,6 +40,7 @@ from .shards import (
     split_archive,
 )
 from .torch_checkpoint import (
+    TorchCheckpointReader,
     export_torch_checkpoint,
     import_torch_checkpoint,
     load_torch_checkpoint,
@@ -49,6 +51,7 @@ __all__ = [
     "ArchiveError",
     "ArchiveReader",
     "ArchiveWriter",
+    "DeltaArchiveReader",
     "IntegrityError",
     "LegacyArchiveReader",
     "LegacyTensorInfo",
@@ -62,6 +65,7 @@ __all__ = [
     "ShardedArchiveReader",
     "TensorInfo",
     "TensorRowReader",
+    "TorchCheckpointReader",
     "__version__",
     "apply_delta",
     "build_row_index",
@@ -70,6 +74,7 @@ __all__ = [
     "export_safetensors",
     "export_safetensors_index",
     "export_torch_checkpoint",
+    "extract_delta",
     "import_safetensors",
     "import_safetensors_index",
     "import_torch_checkpoint",

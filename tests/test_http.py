@@ -511,3 +511,83 @@ def test_verified_http_rows_transfer_only_covering_pages_and_pin_revision(
         endpoint.archive = bytes(altered)
         with pytest.raises(IntegrityError, match="page 1 SHA-256"):
             rows.read_rows("rows", 16, 17)
+
+
+def test_structured_checkpoint_skips_http_gap_and_pins_version(
+    tmp_path, endpoint
+):
+    from tensorizer import TorchCheckpointReader, save_torch_checkpoint
+
+    source = tmp_path / "training.tza"
+    base = torch.arange(100, dtype=torch.float32)
+    tail = torch.arange(20, dtype=torch.int64)
+    save_torch_checkpoint(
+        {
+            "model": base,
+            "optimizer": torch.zeros(2 << 20, dtype=torch.uint8),
+            "tail": tail,
+        },
+        source,
+    )
+    endpoint.archive = source.read_bytes()
+    with ArchiveReader(source) as archive:
+        two = [archive.info(name) for name in ("storage/0", "storage/2")]
+    with TorchCheckpointReader(
+        endpoint.url, http=True, prefetch_workers=2
+    ) as checkpoint:
+        del endpoint.requests[:]
+        result_tail, model = checkpoint.read_many([("tail",), ("model",)])
+        torch.testing.assert_close(model, base, rtol=0, atol=0)
+        torch.testing.assert_close(result_tail, tail, rtol=0, atol=0)
+        assert sorted(
+            (start, end) for start, end, *_ in endpoint.requests
+        ) == sorted(
+            (info.offset, info.offset + info.stored_nbytes - 1) for info in two
+        )
+        assert all(
+            match == endpoint.etag for _, _, match, *_ in endpoint.requests
+        )
+        endpoint.etag = '"new-structured-checkpoint"'
+        with pytest.raises(IntegrityError, match="changed since"):
+            checkpoint.read(["model"])
+
+
+def test_structured_checkpoint_http_metadata_budget_and_truncated_storage(
+    tmp_path, endpoint
+):
+    from tensorizer import (
+        TorchCheckpointReader,
+        export_torch_checkpoint,
+        save_torch_checkpoint,
+    )
+
+    source, output = tmp_path / "training.tza", tmp_path / "previous.pt"
+    save_torch_checkpoint(
+        {"model": torch.zeros(1024), "optimizer": torch.ones(200)}, source
+    )
+    endpoint.archive = source.read_bytes()
+    _, index_start, length, _ = FOOTER.unpack(endpoint.archive[-FOOTER.size :])
+    with pytest.raises(
+        ArchiveError, match="Archive index exceeds the configured"
+    ):
+        TorchCheckpointReader(
+            endpoint.url, http=True, max_index_bytes=length - 1
+        )
+    assert all(
+        not index_start <= start < index_start + length
+        for start, *_ in endpoint.requests
+    )
+
+    def truncate(status, headers, payload):
+        if len(payload) == 4096:
+            headers.append(("Connection", "close"))
+            payload = payload[:-1]
+        return status, headers, payload
+
+    endpoint.reply = truncate
+    output.write_bytes(b"unchanged prior export")
+    with pytest.raises(ArchiveError, match="body length|IncompleteRead"):
+        export_torch_checkpoint(
+            endpoint.url, output, http=True, paths=[("model",)]
+        )
+    assert output.read_bytes() == b"unchanged prior export"

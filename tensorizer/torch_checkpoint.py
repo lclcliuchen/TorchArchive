@@ -9,13 +9,15 @@ import pickletools
 import re
 import stat
 import struct
+import threading
 import zipfile
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import torch
 
+from ._http import DEFAULT_HTTP_TIMEOUT
 from .archive import (
     DEFAULT_MAX_TENSOR_BYTES,
     ArchiveReader,
@@ -308,18 +310,12 @@ def _decode_inline(tag, value):
 
 
 class _Decoder:
-    def __init__(self, archive, limit):
+    def __init__(self, archive):
         self.infos = []
-        total = 0
         for position, name in enumerate(archive):
             info = archive.info(name)
             if info.name != _storage_name(position) or len(info.shape) != 1:
                 raise ArchiveError("Invalid native checkpoint storage index")
-            total += info.nbytes
-            if total > limit:
-                raise ArchiveError(
-                    "Checkpoint exceeds the combined storage byte limit"
-                )
             dtype = getattr(torch, info.dtype, None)
             if not isinstance(dtype, torch.dtype):
                 raise ArchiveError(
@@ -436,13 +432,80 @@ class _Decoder:
         self.storage_refs.add(storage)
         return storage, shape, stride, offset, requires_grad, parameter
 
-    def restore(self, archive, limit):
-        # Individual storages are materialized once and reused by their views.
-        archive._max_tensor_bytes = limit
-        objects = []
+    def _path_node(self, path):
+        if not isinstance(path, (tuple, list)) or len(path) > _MAX_DEPTH:
+            raise ValueError(
+                "Checkpoint paths must be lists or tuples within the nesting limit"
+            )
+        node = len(self.plan) - 1
+        for index, key in enumerate(path):
+            if not _primitive(key):
+                raise TypeError(
+                    "Checkpoint path components must be strings, signed 64-bit integers, booleans or None"
+                )
+            tag, data = self.plan[node]
+            if tag in ("dict", "ordered"):
+                pairs = data[0] if tag == "ordered" else data
+                for candidate, ref in pairs:
+                    if type(candidate) is type(key) and candidate == key:
+                        node = ref
+                        break
+                else:
+                    raise KeyError(
+                        f"Checkpoint path {tuple(path[: index + 1])!r} does not exist"
+                    )
+            elif tag in ("list", "tuple"):
+                if not _integer(key) or key >= len(data):
+                    raise KeyError(
+                        f"Checkpoint path {tuple(path[: index + 1])!r} is not a valid sequence index"
+                    )
+                node = data[key]
+            else:
+                raise KeyError(
+                    f"Checkpoint path {tuple(path[: index + 1])!r} traverses a leaf"
+                )
+        return node
+
+    def _selection(self, paths):
+        roots = tuple(self._path_node(path) for path in paths)
+        nodes, storages = set(), set()
+        pending = list(roots)
+        while pending:
+            node = pending.pop()
+            if node in nodes:
+                continue
+            nodes.add(node)
+            tag, data = self.plan[node]
+            if tag == "tensor":
+                storages.add(data[0])
+            elif tag in ("list", "tuple"):
+                pending.extend(data)
+            elif tag == "dict":
+                pending.extend(ref for _, ref in data)
+            elif tag == "ordered":
+                pairs, metadata = data
+                pending.extend(ref for _, ref in pairs)
+                if metadata is not None:
+                    pending.append(metadata)
+        return roots, sorted(nodes), sorted(storages)
+
+    def restore(self, archive, paths, limit):
+        roots, nodes, selected = self._selection(paths)
+        if sum(self.infos[index][0].nbytes for index in selected) > limit:
+            raise ArchiveError(
+                "Checkpoint selection exceeds the combined storage byte limit"
+            )
+        storages, objects = {}, {}
+        available = {self.infos[index][0].name: index for index in selected}
+
+        def read_storage(name):
+            storages[available[name]] = archive.read(name)
+
         with torch.inference_mode(False), torch.no_grad():
-            storages = [archive.read(info.name) for info, _ in self.infos]
-            for tag, data in self.plan:
+            if available:
+                archive._visit_payloads(available, read_storage)
+            for node in nodes:
+                tag, data = self.plan[node]
                 if tag == "literal":
                     value = data
                 elif tag == "tensor":
@@ -469,8 +532,8 @@ class _Decoder:
                     )
                     if metadata is not None:
                         value._metadata = objects[metadata]
-                objects.append(value)
-        return objects[-1]
+                objects[node] = value
+        return tuple(objects[root] for root in roots)
 
 
 def _revision(stat_result):
@@ -516,21 +579,107 @@ def _unchanged(file, revision):
         )
 
 
+class TorchCheckpointReader:
+    """Validate structured state and materialize only the selected storage graph."""
+
+    def __init__(
+        self,
+        source,
+        *,
+        http=False,
+        s3=False,
+        s3_client=None,
+        timeout=DEFAULT_HTTP_TIMEOUT,
+        encryption_key=None,
+        prefetch_workers=1,
+        max_index_bytes=MAX_INDEX_BYTES,
+        max_storage_bytes=DEFAULT_MAX_TENSOR_BYTES,
+    ):
+        self._limit = _positive_integer(
+            max_storage_bytes, "Checkpoint storage byte limit"
+        )
+        if s3_client is not None and not s3:
+            raise ValueError("An S3 client requires S3 checkpoint transport")
+        self._lock = threading.RLock()
+        self._file = self._revision = None
+        with ExitStack() as inputs:
+            if http or s3:
+                self._archive = inputs.enter_context(
+                    ArchiveReader(
+                        source,
+                        http=http,
+                        s3=s3,
+                        s3_client=s3_client,
+                        timeout=timeout,
+                        encryption_key=encryption_key,
+                        prefetch_workers=prefetch_workers,
+                        max_index_bytes=max_index_bytes,
+                        max_tensor_bytes=self._limit,
+                    )
+                )
+            else:
+                self._file, self._revision = inputs.enter_context(
+                    _open_source(Path(source))
+                )
+                self._archive = inputs.enter_context(
+                    ArchiveReader._from_stream(
+                        self._file,
+                        encryption_key,
+                        prefetch_workers=prefetch_workers,
+                        max_index_bytes=max_index_bytes,
+                    )
+                )
+                self._archive._max_tensor_bytes = self._limit
+            self._decoder = _Decoder(self._archive)
+            self._check_revision()
+            self._inputs = inputs.pop_all()
+
+    def _check_revision(self):
+        if self._file is not None:
+            _unchanged(self._file, self._revision)
+
+    def read(self, path=()):
+        """Load a subtree at a typed path. The empty path selects all state."""
+        return self.read_many((path,))[0]
+
+    def read_many(self, paths):
+        """Load paths in order, preserving aliases across results of this call."""
+        with self._lock:
+            if self._inputs is None:
+                raise ValueError("PyTorch checkpoint reader is closed")
+            self._check_revision()
+            values = self._decoder.restore(self._archive, paths, self._limit)
+            self._check_revision()
+            return values
+
+    def close(self):
+        with self._lock:
+            if self._inputs is not None:
+                self._inputs.close()
+                self._inputs = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+
+
 def load_torch_checkpoint(
-    source, *, encryption_key=None, max_storage_bytes=DEFAULT_MAX_TENSOR_BYTES
+    source,
+    *,
+    encryption_key=None,
+    max_storage_bytes=DEFAULT_MAX_TENSOR_BYTES,
+    max_index_bytes=MAX_INDEX_BYTES,
 ):
     """Load nested state from a native structured checkpoint without unpickling."""
-    limit = _positive_integer(
-        max_storage_bytes, "Checkpoint storage byte limit"
-    )
-    with (
-        _open_source(Path(source)) as (file, revision),
-        ArchiveReader._from_stream(file, encryption_key) as archive,
-    ):
-        decoder = _Decoder(archive, limit)
-        state = decoder.restore(archive, limit)
-        _unchanged(file, revision)
-        return state
+    with TorchCheckpointReader(
+        source,
+        encryption_key=encryption_key,
+        max_storage_bytes=max_storage_bytes,
+        max_index_bytes=max_index_bytes,
+    ) as reader:
+        return reader.read()
 
 
 def _validate_zip(file, size, limit):
@@ -695,24 +844,45 @@ def export_torch_checkpoint(
     source,
     destination,
     *,
+    paths=None,
     encryption_key=None,
     plaintext_output=False,
+    http=False,
+    s3=False,
+    s3_client=None,
+    timeout=DEFAULT_HTTP_TIMEOUT,
+    prefetch_workers=1,
+    max_index_bytes=MAX_INDEX_BYTES,
     max_storage_bytes=DEFAULT_MAX_TENSOR_BYTES,
 ):
-    """Export a verified native structured checkpoint as a standard torch.save ZIP."""
+    """Export all state or selected subtrees as a standard torch.save ZIP."""
     if encryption_key is not None and not plaintext_output:
         raise ValueError(
             "Exporting a protected checkpoint to torch.save requires explicit plaintext output"
         )
-    source, destination = Path(source), Path(destination)
-    _separate_paths(source, destination)
-    state = load_torch_checkpoint(
+    destination = Path(destination)
+    if not (http or s3):
+        source = Path(source)
+        _separate_paths(source, destination)
+    with TorchCheckpointReader(
         source,
+        http=http,
+        s3=s3,
+        s3_client=s3_client,
+        timeout=timeout,
         encryption_key=encryption_key,
+        prefetch_workers=prefetch_workers,
+        max_index_bytes=max_index_bytes,
         max_storage_bytes=max_storage_bytes,
-    )
+    ) as reader:
+        if paths is None:
+            state = reader.read()
+        else:
+            selected = reader.read_many(paths)
+            state = selected[0] if len(selected) == 1 else selected
     with _AtomicFile(destination) as output:
         torch.save(state, output.file)
-        _separate_paths(source, destination)
+        if not (http or s3):
+            _separate_paths(source, destination)
         output.commit()
     return destination
