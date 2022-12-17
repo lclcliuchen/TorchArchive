@@ -494,9 +494,15 @@ def _extract_delta(args):
         args.destination,
         names=args.names or None,
         compression=args.compression,
-        base_encryption_key=_key_file(args.base_key_file, output=args.destination),
-        delta_encryption_key=_key_file(args.delta_key_file, output=args.destination),
-        destination_encryption_key=_key_file(args.output_key_file, output=args.destination),
+        base_encryption_key=_key_file(
+            args.base_key_file, output=args.destination
+        ),
+        delta_encryption_key=_key_file(
+            args.delta_key_file, output=args.destination
+        ),
+        destination_encryption_key=_key_file(
+            args.output_key_file, output=args.destination
+        ),
         plaintext_output=args.plaintext_output,
         expected_target_sha256=args.target_sha256,
         timeout=args.timeout,
@@ -751,15 +757,20 @@ def main(argv=None):
     _delta_options(apply, "delta")
     apply.set_defaults(run=_apply_delta)
     extract = commands.add_parser(
-        "extract-delta", help="read only selected final tensors from a base and its deltas"
+        "extract-delta",
+        help="read only selected final tensors from a base and its deltas",
     )
     _delta_options(extract, "delta", source_type=str)
     extract.add_argument("names", nargs="*")
     extract.add_argument(
-        "--next-delta", action="append", default=[],
+        "--next-delta",
+        action="append",
+        default=[],
         help="append another local, HTTP(S), or S3 delta in checkpoint order",
     )
-    extract.add_argument("--target-sha256", help="trusted final logical checkpoint fingerprint")
+    extract.add_argument(
+        "--target-sha256", help="trusted final logical checkpoint fingerprint"
+    )
     _timeout_option(extract)
     extract.set_defaults(run=_extract_delta)
 
