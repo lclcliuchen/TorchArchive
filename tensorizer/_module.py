@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from ._cuda_staging import _CudaStaging
 from .format import ArchiveError
 
 
@@ -205,7 +206,7 @@ def _plan(reader, module, device, device_map):
     return slots, groups
 
 
-def _copy_to_device(reader, name, original, device):
+def _copy_to_device(reader, name, original, device, staging):
     if device.type == "cpu":
         tensor = reader.read(name)
     else:
@@ -218,11 +219,15 @@ def _copy_to_device(reader, name, original, device):
                 f"Cannot allocate module tensor {name!r} on {device}"
             ) from error
         destination = tensor.reshape(-1).view(torch.uint8)
-        offset = 0
-        for data in reader.iter_bytes(name):
-            chunk = torch.frombuffer(bytearray(data), dtype=torch.uint8)
-            destination[offset : offset + chunk.numel()].copy_(chunk)
-            offset += chunk.numel()
+        chunks = reader.iter_bytes(name)
+        if staging.enabled_for(device):
+            staging.copy(destination, chunks)
+        else:
+            offset = 0
+            for data in chunks:
+                chunk = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+                destination[offset : offset + chunk.numel()].copy_(chunk)
+                offset += chunk.numel()
 
     return _replacement(original, tensor)
 
@@ -248,7 +253,8 @@ def _unchanged(module, previous):
     )
 
 
-def hydrate_module(reader, module, *, device, device_map):
+def hydrate_module(reader, module, *, device, device_map, cuda_staging_buffers):
+    staging = _CudaStaging(cuda_staging_buffers)
     slots, groups = _plan(reader, module, device, device_map)
     staged = {}
 
@@ -259,11 +265,11 @@ def hydrate_module(reader, module, *, device, device_map):
         else:
             group = groups[identifier]
             staged[identifier] = _copy_to_device(
-                reader, name, group.original, group.device
+                reader, name, group.original, group.device, staging
             )
 
     try:
-        with torch.inference_mode(False), torch.no_grad():
+        with torch.inference_mode(False), torch.no_grad(), staging:
             reader._visit_payloads(reader, stage)
         if not _unchanged(module, slots):
             raise ArchiveError(

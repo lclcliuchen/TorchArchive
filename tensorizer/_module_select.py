@@ -9,6 +9,7 @@ from functools import partial
 
 import torch
 
+from ._cuda_staging import _CudaStaging
 from ._module import (
     _destination,
     _registrations,
@@ -423,7 +424,7 @@ def _signature(tensor):
     )
 
 
-def _prepare(reader, names, slots, groups, journal, visit_payloads):
+def _prepare(reader, names, slots, groups, journal, visit_payloads, staging):
     pending, replacements = {}, {}
 
     def visit(source, name):
@@ -441,7 +442,10 @@ def _prepare(reader, names, slots, groups, journal, visit_payloads):
             data = torch.empty(
                 original.shape, dtype=original.dtype, device=group.device
             )
-            _copy_into(data, chunks)
+            if staging.enabled_for(group.device):
+                staging.copy(_raw_view(data), chunks)
+            else:
+                _copy_into(data, chunks)
             replacements[identifier] = _replacement(original, data)
 
     if visit_payloads is None:
@@ -490,8 +494,10 @@ def load_into_module(
     dtype_policy,
     device,
     device_map,
+    cuda_staging_buffers,
     visit_payloads=None,
 ):
+    staging = _CudaStaging(cuda_staging_buffers)
     slots, groups, payload_names = _plan(
         reader, module, names, prefixes, dtype_policy, device, device_map
     )
@@ -518,9 +524,16 @@ def load_into_module(
         torch.no_grad(),
     ):
         prepared, undo = _Journal(candidate_file, key), _Journal(undo_file, key)
-        pending, replacements = _prepare(
-            reader, payload_names, slots, groups, prepared, visit_payloads
-        )
+        with staging:
+            pending, replacements = _prepare(
+                reader,
+                payload_names,
+                slots,
+                groups,
+                prepared,
+                visit_payloads,
+                staging,
+            )
         check_unchanged()
         originals = {
             identifier: undo.put(

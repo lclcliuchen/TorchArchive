@@ -32,6 +32,10 @@ from .safetensors_index import (
     import_safetensors_index,
 )
 from .safetensors_io import export_safetensors, import_safetensors
+from .safetensors_remote import (
+    RemoteSafetensorsIndexReader,
+    SafetensorsShardIdentity,
+)
 from .shards import (
     ShardedArchiveReader,
     ShardPublicationCancelled,
@@ -56,10 +60,12 @@ __all__ = [
     "LegacyArchiveReader",
     "LegacyTensorInfo",
     "RemoteShardedArchiveReader",
+    "RemoteSafetensorsIndexReader",
     "S3Publication",
     "S3PublicationCancelled",
     "S3PublicationConflict",
     "S3ShardedPublication",
+    "SafetensorsShardIdentity",
     "ShardPublicationCancelled",
     "ShardTensorInfo",
     "ShardedArchiveReader",

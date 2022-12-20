@@ -427,6 +427,10 @@ def _import_safetensors_index(args):
         names=args.names or None,
         compression=args.compression,
         encryption_key=_key_file(args.key_file, output=args.destination),
+        http=args.http,
+        s3=args.s3,
+        timeout=args.timeout,
+        expected_index_sha256=args.index_sha256,
     )
 
 
@@ -695,13 +699,16 @@ def main(argv=None):
 
     index_import = commands.add_parser(
         "import-safetensors-index",
-        help="stream a checkpoint listed by a local Safetensors index",
+        help="stream tensors listed by a local, HTTP, or S3 Safetensors index",
     )
-    index_import.add_argument("index", type=Path)
+    _archive_input(index_import, "index", supports_redis=False)
     index_import.add_argument("destination", type=Path)
     index_import.add_argument("names", nargs="*")
     index_import.add_argument("--compression", choices=CODECS, default="raw")
-    _key_option(index_import)
+    index_import.add_argument(
+        "--index-sha256",
+        help="trusted SHA-256 of the exact Safetensors index bytes",
+    )
     index_import.set_defaults(run=_import_safetensors_index)
 
     index_export = commands.add_parser(

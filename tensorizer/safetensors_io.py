@@ -1,5 +1,6 @@
 """Stream local Safetensors files and indexed archives through their wire formats."""
 
+import hashlib
 import json
 import os
 import stat
@@ -183,10 +184,11 @@ def _noninteger_number(_):
     raise ArchiveError("Safetensors header numbers must be integers")
 
 
-def _read_header(file, file_size, *, remaining_header_bytes=None):
-    (length,) = _HEADER_BYTES.unpack(
-        _read_exact(file, _HEADER_BYTES.size, "prefix")
-    )
+def _read_header(
+    file, file_size, *, remaining_header_bytes=None, expected_header_sha256=None
+):
+    prefix = _read_exact(file, _HEADER_BYTES.size, "prefix")
+    (length,) = _HEADER_BYTES.unpack(prefix)
     if not 2 <= length <= _MAX_HEADER_BYTES:
         raise ArchiveError(
             "Safetensors header length exceeds its supported bounds"
@@ -202,6 +204,13 @@ def _read_header(file, file_size, *, remaining_header_bytes=None):
     if not payload_offset <= file_size <= MAX_OFFSET:
         raise ArchiveError("Safetensors header or file size is invalid")
     encoded = _read_exact(file, length, "header")
+    if expected_header_sha256 is not None:
+        digest = hashlib.sha256(prefix)
+        digest.update(encoded)
+        if digest.hexdigest() != expected_header_sha256:
+            raise IntegrityError(
+                "Safetensors shard header SHA-256 does not match the expected fingerprint"
+            )
     try:
         header = encoded.decode("utf-8")
         if not header.startswith("{"):
@@ -303,7 +312,9 @@ def _native_metadata(metadata):
     return {_NATIVE_METADATA: {"format": _METADATA_FORMAT, "strings": metadata}}
 
 
-def _append_range(writer, name, record, file, base, chunk_bytes):
+def _append_range(
+    writer, name, record, file, base, chunk_bytes, *, expected_sha256=None
+):
     length = record.end - record.start
     writer._check_entry(name)
     writer._append(
@@ -312,6 +323,7 @@ def _append_range(writer, name, record, file, base, chunk_bytes):
         record.shape,
         length,
         _range_chunks(file, base + record.start, length, chunk_bytes),
+        expected_sha256=expected_sha256,
     )
 
 

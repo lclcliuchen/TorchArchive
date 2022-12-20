@@ -725,10 +725,20 @@ class ArchiveReader(Mapping):
             for name in self:
                 targets[name].copy_(self.read(name))
 
-    def hydrate_module(self, module, *, device="cpu", device_map=None):
-        """Materialize and publish verified weights for a fresh meta module."""
+    def hydrate_module(
+        self, module, *, device="cpu", device_map=None, cuda_staging_buffers=0
+    ):
+        """Materialize and publish verified weights for a fresh meta module.
+
+        Use up to eight pinned 1 MiB slots to stage CUDA transfers by setting
+        ``cuda_staging_buffers``. The default of zero uses synchronous copies.
+        """
         return _hydrate_module(
-            self, module, device=device, device_map=device_map
+            self,
+            module,
+            device=device,
+            device_map=device_map,
+            cuda_staging_buffers=cuda_staging_buffers,
         )
 
     def load_into_module(
@@ -740,8 +750,13 @@ class ArchiveReader(Mapping):
         dtype_policy="exact",
         device=None,
         device_map=None,
+        cuda_staging_buffers=0,
     ):
-        """Load selected existing or meta state after verifying all chosen payloads."""
+        """Load selected existing or meta state after verifying its payloads.
+
+        ``cuda_staging_buffers`` stages CUDA replacements. In-place updates
+        use synchronous copies so their rollback journal stays consistent.
+        """
         return _load_into_module(
             self,
             module,
@@ -750,6 +765,7 @@ class ArchiveReader(Mapping):
             dtype_policy=dtype_policy,
             device=device,
             device_map=device_map,
+            cuda_staging_buffers=cuda_staging_buffers,
         )
 
     def close(self):

@@ -1,0 +1,511 @@
+"""Read selected HF-indexed Safetensors ranges over pinned HTTP/S3 objects."""
+
+import hashlib
+import os
+import sys
+import threading
+from collections import OrderedDict
+from collections.abc import Mapping
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from dataclasses import dataclass
+from functools import partial
+from itertools import groupby
+from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
+
+import torch
+
+from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile
+from ._ranges import MAX_RANGE_BYTES, strong_etag
+from ._s3 import S3RangeFile, _open_s3_client
+from .archive import (
+    CHUNK_BYTES,
+    DEFAULT_MAX_TENSOR_BYTES,
+    ArchiveWriter,
+    _positive_integer,
+)
+from .format import (
+    DTYPES,
+    MAX_INDEX_BYTES,
+    MAX_OFFSET,
+    ArchiveError,
+    IntegrityError,
+)
+from .remote_shards import _manifest_location
+from .safetensors_index import (
+    _MAX_TOTAL_HEADERS,
+    _check_index_fingerprint,
+    _combine_strings,
+    _decode_index,
+    _fingerprint,
+    _shard_path,
+)
+from .safetensors_io import (
+    _append_range,
+    _chunk_size,
+    _native_metadata,
+    _range_chunks,
+    _read_exact,
+    _read_header,
+    _selected_names,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SafetensorsShardIdentity:
+    """A trusted strong ETag, optional S3 version, and optional wire header SHA-256."""
+
+    etag: str
+    version_id: str | None = None
+    header_sha256: str | None = None
+
+    def __post_init__(self):
+        strong_etag(self.etag, "Expected Safetensors shard identity")
+        version = self.version_id
+        if version is not None and (
+            not isinstance(version, str)
+            or not version
+            or any(ord(char) < 32 or ord(char) == 127 for char in version)
+        ):
+            raise ValueError("Invalid Safetensors shard version ID")
+        if self.header_sha256 is not None:
+            object.__setattr__(
+                self, "header_sha256", _fingerprint(self.header_sha256)
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class _RemoteShard:
+    records: dict
+    start: int
+    size: int
+    identity: SafetensorsShardIdentity
+
+
+def _remote_path(parts):
+    if any(
+        any(
+            char in "%?#" or ord(char) < 32 or ord(char) == 127 for char in part
+        )
+        for part in parts
+    ):
+        raise ArchiveError(
+            f"Unsafe remote Safetensors shard path {'/'.join(parts)!r}"
+        )
+    return "/".join(quote(part, safe="") for part in parts)
+
+
+def _number_limit(value, limit, label):
+    value = _positive_integer(value, label)
+    if value > limit:
+        raise ValueError(f"{label} must be at most {limit} bytes")
+    return value
+
+
+def _extent_groups(records, names):
+    """Group adjacent selected records without crossing any unselected bytes."""
+    group = []
+    start = stop = 0
+    for name in sorted(
+        names, key=lambda item: (records[item].start, records[item].end)
+    ):
+        record = records[name]
+        if group and (
+            record.start != stop or record.end - start > MAX_RANGE_BYTES
+        ):
+            yield group, start, stop
+            group = []
+        if not group:
+            start = record.start
+        group.append(name)
+        stop = record.end
+    if group:
+        yield group, start, stop
+
+
+class RemoteSafetensorsIndexReader(Mapping):
+    """Pin shard revisions as needed and load only selected tensor bytes."""
+
+    def __init__(
+        self,
+        index,
+        *,
+        http=False,
+        s3=False,
+        s3_client=None,
+        timeout=DEFAULT_HTTP_TIMEOUT,
+        expected_index_sha256=None,
+        shard_identities=None,
+        tensor_sha256=None,
+        max_index_bytes=MAX_INDEX_BYTES,
+        max_header_bytes=MAX_INDEX_BYTES,
+        max_total_header_bytes=_MAX_TOTAL_HEADERS,
+        max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
+        max_selection_bytes=DEFAULT_MAX_TENSOR_BYTES,
+    ):
+        if bool(http) == bool(s3):
+            raise ValueError(
+                "Choose either HTTP or S3 for a remote Safetensors index"
+            )
+        if s3_client is not None and not s3:
+            raise ValueError("An S3 client requires S3 Safetensors transport")
+        index_limit = _number_limit(
+            max_index_bytes, MAX_INDEX_BYTES, "Safetensors index byte limit"
+        )
+        self._header_limit = _number_limit(
+            max_header_bytes,
+            _MAX_TOTAL_HEADERS,
+            "Safetensors shard header byte limit",
+        )
+        self._headers_remaining = _number_limit(
+            max_total_header_bytes,
+            _MAX_TOTAL_HEADERS,
+            "Safetensors combined header byte limit",
+        )
+        self._tensor_limit = _positive_integer(
+            max_tensor_bytes, "Safetensors tensor byte limit"
+        )
+        self._selection_limit = _positive_integer(
+            max_selection_bytes, "Safetensors selection byte limit"
+        )
+        self._s3 = bool(s3)
+        self._lock = threading.RLock()
+        self._shards = {}
+        self._shard_strings = None
+        self._admitted_payload = 0
+        scheme, authority, parent = _manifest_location(index, s3)
+        # Disallow nested escapes in the index path as well as its member paths.
+        _remote_path(
+            tuple(unquote(urlsplit(index).path, errors="strict")[1:].split("/"))
+        )
+        if expected_index_sha256 is not None:
+            expected_index_sha256 = _fingerprint(expected_index_sha256)
+        with ExitStack() as resources:
+            if s3:
+                client, _, _ = _open_s3_client(timeout, s3_client)
+                if s3_client is None:
+                    resources.callback(client.close)
+                self._connect = partial(
+                    S3RangeFile, timeout=timeout, client=client
+                )
+            else:
+                self._connect = partial(HTTPRangeFile, timeout=timeout)
+            with self._cursor(index) as file:
+                length = file.seek(0, os.SEEK_END)
+                if not 2 <= length <= index_limit:
+                    raise ArchiveError(
+                        "Remote Safetensors index exceeds its configured size bounds"
+                    )
+                file.seek(0)
+                data = _read_exact(file, length, "index")
+            _check_index_fingerprint(data, expected_index_sha256)
+            (
+                self._weights,
+                self._sources,
+                self._index_strings,
+                self._total_size,
+            ) = _decode_index(data)
+            if not self._weights and self._total_size not in (None, 0):
+                raise ArchiveError(
+                    "An empty Safetensors weight_map cannot declare a nonzero total size"
+                )
+            self._paths = {
+                path: urlunsplit(
+                    (scheme, authority, parent + _remote_path(path), "", "")
+                )
+                for path in self._sources
+            }
+            self._expected_shards = self._shard_pins(shard_identities)
+            self._digests = self._tensor_pins(tensor_sha256)
+            self._resources = resources.pop_all()
+
+    def _shard_pins(self, identities):
+        if identities is None:
+            return None
+        if not isinstance(identities, Mapping):
+            raise TypeError(
+                "Expected a mapping of Safetensors shard paths to identities"
+            )
+        result = {}
+        for name, identity in identities.items():
+            path = _shard_path(name)
+            if path not in self._paths or not isinstance(
+                identity, SafetensorsShardIdentity
+            ):
+                raise ValueError(
+                    f"Invalid expected Safetensors identity for {name!r}"
+                )
+            if identity.version_id is not None and not self._s3:
+                raise ValueError(
+                    "Expected shard version IDs require S3 transport"
+                )
+            result[path] = identity
+        return result
+
+    def _tensor_pins(self, checksums):
+        if checksums is None:
+            return None
+        if not isinstance(checksums, Mapping) or any(
+            name not in self._weights for name in checksums
+        ):
+            raise ValueError(
+                "Expected Safetensors digests must map known tensor names to SHA-256 fingerprints"
+            )
+        return {
+            name: _fingerprint(digest) for name, digest in checksums.items()
+        }
+
+    @contextmanager
+    def _cursor(self, uri):
+        with closing(self._connect(uri)) as original:
+            if self._s3 and original._version is not None:
+                # Fork fixes an S3 version discovered by HEAD on subsequent GETs.
+                with closing(original.fork()) as pinned:
+                    yield pinned
+            else:
+                yield original
+
+    @contextmanager
+    def _open_shard(self, path, expected=None, expected_size=None):
+        uri = self._paths[path]
+        if expected is not None and expected.version_id is not None:
+            uri += "?versionId=" + quote(expected.version_id, safe="")
+        with self._cursor(uri) as file:
+            size = file.seek(0, os.SEEK_END)
+            actual = SafetensorsShardIdentity(
+                file._etag, getattr(file, "_version", None)
+            )
+            if expected is not None and (
+                expected.etag != actual.etag
+                or (
+                    expected.version_id is not None
+                    and expected.version_id != actual.version_id
+                )
+            ):
+                raise IntegrityError(
+                    f"Remote Safetensors shard {'/'.join(path)!r} changed from its expected identity"
+                )
+            if expected_size is not None and (
+                expected_size != size or expected != actual
+            ):
+                raise IntegrityError(
+                    f"Remote Safetensors shard {'/'.join(path)!r} changed after its header was read"
+                )
+            file.seek(0)
+            yield file, actual, size
+
+    def _admit(self, path):
+        if path in self._shards:
+            return
+        expected = None
+        if self._expected_shards is not None:
+            expected = self._expected_shards.get(path)
+            if expected is None:
+                raise IntegrityError(
+                    f"Expected Safetensors identity is missing for {'/'.join(path)!r}"
+                )
+        with self._open_shard(path, expected) as (file, identity, size):
+            records, strings, start = _read_header(
+                file,
+                size,
+                remaining_header_bytes=min(
+                    self._header_limit, self._headers_remaining
+                ),
+                expected_header_sha256=(
+                    expected.header_sha256 if expected is not None else None
+                ),
+            )
+        if records.keys() != self._sources[path]:
+            raise ArchiveError(
+                f"Safetensors weight_map disagrees with {'/'.join(path)!r}"
+            )
+        if self._shards and strings != self._shard_strings:
+            raise ArchiveError(
+                "Safetensors shard string metadata differs between files"
+            )
+        _combine_strings(self._index_strings, strings)
+        total = self._admitted_payload + size - start
+        complete = len(self._shards) + 1 == len(self._sources)
+        if total > MAX_OFFSET or (
+            self._total_size is not None
+            and (
+                total > self._total_size
+                or (complete and total != self._total_size)
+            )
+        ):
+            raise ArchiveError(
+                "Safetensors index total size disagrees with the admitted shard payloads"
+            )
+        self._headers_remaining -= start
+        self._admitted_payload = total
+        self._shard_strings = strings
+        self._shards[path] = _RemoteShard(records, start, size, identity)
+
+    def _select(self, names):
+        if self._resources is None:
+            raise ValueError("Remote Safetensors index reader is closed")
+        selected = tuple(_selected_names(self._weights, names))
+        if self._digests is not None and any(
+            name not in self._digests for name in selected
+        ):
+            raise IntegrityError(
+                "Expected Safetensors digests must cover every selected tensor"
+            )
+        groups = {}
+        for name in selected:
+            groups.setdefault(self._weights[name], []).append(name)
+        for path in groups:
+            self._admit(path)
+        return selected, groups
+
+    def __iter__(self):
+        return iter(sorted(self._weights))
+
+    def __len__(self):
+        return len(self._weights)
+
+    def __getitem__(self, name):
+        return self.read(name)
+
+    def __contains__(self, name):
+        return name in self._weights
+
+    def read(self, name):
+        """Materialize one tensor without fetching other tensor payloads."""
+        return self.load_state_dict((name,))[name]
+
+    def _expected_tensor_digest(self, name):
+        return None if self._digests is None else self._digests[name]
+
+    def _read_tensor(self, file, shard, name, dtype):
+        record = shard.records[name]
+        try:
+            tensor = torch.empty(record.shape, dtype=dtype, device="cpu")
+        except (RuntimeError, OverflowError) as error:
+            raise ArchiveError(
+                f"Cannot allocate Safetensors tensor {name!r}"
+            ) from error
+        expected = self._expected_tensor_digest(name)
+        digest = hashlib.sha256() if expected is not None else None
+        raw = tensor.reshape(-1).view(torch.uint8).numpy()
+        with memoryview(raw) as target:
+            offset = 0
+            for data in _range_chunks(
+                file,
+                shard.start + record.start,
+                record.end - record.start,
+                CHUNK_BYTES,
+            ):
+                target[offset : offset + len(data)] = data
+                offset += len(data)
+                if digest is not None:
+                    digest.update(data)
+        if digest is not None and digest.hexdigest() != expected:
+            raise IntegrityError(
+                f"Safetensors tensor {name!r} SHA-256 does not match the expected fingerprint"
+            )
+        lane = DTYPES[record.dtype][1]
+        if sys.byteorder != "little" and lane > 1:
+            raw.view(f"u{lane}").byteswap(inplace=True)
+        return tensor
+
+    def load_state_dict(self, names=None):
+        """Read selected CPU tensors in caller order, bounded before allocation."""
+        with self._lock:
+            selected, groups = self._select(names)
+            dtypes, total = {}, 0
+            for name in selected:
+                record = self._shards[self._weights[name]].records[name]
+                size = record.end - record.start
+                total += size
+                if size > self._tensor_limit or total > self._selection_limit:
+                    raise ArchiveError(
+                        "Remote Safetensors selection exceeds its materialization byte limit"
+                    )
+                dtype = getattr(torch, record.dtype, None)
+                if not isinstance(dtype, torch.dtype):
+                    raise ArchiveError(
+                        f"This PyTorch build does not support dtype {record.dtype!r}"
+                    )
+                dtypes[name] = dtype
+            values = {}
+            for path, names in groups.items():
+                shard = self._shards[path]
+                with self._open_shard(path, shard.identity, shard.size) as (
+                    file,
+                    _,
+                    _,
+                ):
+                    for group, start, stop in _extent_groups(
+                        shard.records, names
+                    ):
+                        window = (
+                            file.read_window(
+                                shard.start + start, shard.start + stop
+                            )
+                            if len(group) > 1
+                            and 0 < stop - start <= MAX_RANGE_BYTES
+                            else nullcontext()
+                        )
+                        with window:
+                            for name in group:
+                                values[name] = self._read_tensor(
+                                    file, shard, name, dtypes[name]
+                                )
+            return OrderedDict((name, values[name]) for name in selected)
+
+    def write_archive(
+        self,
+        destination,
+        *,
+        names=None,
+        compression="raw",
+        encryption_key=None,
+        chunk_bytes=CHUNK_BYTES,
+    ):
+        """Stream selected tensors into a native archive without materializing them."""
+        chunk_bytes = _chunk_size(chunk_bytes)
+        destination = Path(destination)
+        with self._lock:
+            selected, _ = self._select(names)
+            strings = _combine_strings(self._index_strings, self._shard_strings)
+            with ArchiveWriter(
+                destination,
+                compression=compression,
+                encryption_key=encryption_key,
+                state_metadata=_native_metadata(strings),
+            ) as writer:
+                for path, group in groupby(
+                    selected, key=self._weights.__getitem__
+                ):
+                    shard = self._shards[path]
+                    with self._open_shard(path, shard.identity, shard.size) as (
+                        file,
+                        _,
+                        _,
+                    ):
+                        for name in group:
+                            _append_range(
+                                writer,
+                                name,
+                                shard.records[name],
+                                file,
+                                shard.start,
+                                chunk_bytes,
+                                expected_sha256=self._expected_tensor_digest(
+                                    name
+                                ),
+                            )
+        return destination
+
+    def close(self):
+        with self._lock:
+            if self._resources is not None:
+                self._resources.close()
+                self._resources = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()

@@ -4,6 +4,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import stat
 import tempfile
 from collections import defaultdict
@@ -12,6 +13,7 @@ from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
 
+from ._http import DEFAULT_HTTP_TIMEOUT
 from .archive import (
     CHUNK_BYTES,
     ArchiveReader,
@@ -53,6 +55,7 @@ from .shards import _sync_directory
 
 _MAX_SHARDS = 10_000
 _MAX_TOTAL_HEADERS = 100_000_000
+_SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,14 +221,37 @@ def _check_destination_alias(destination, sources):
         raise ValueError("Input and output must be separate files")
 
 
-def _read_index(file, initial):
+def _fingerprint(value):
+    if not isinstance(value, str) or _SHA256.fullmatch(value) is None:
+        raise ValueError("Expected a hexadecimal SHA-256 fingerprint")
+    return value.lower()
+
+
+def _check_index_fingerprint(data, expected_sha256):
+    if expected_sha256 is not None and hashlib.sha256(
+        data
+    ).hexdigest() != _fingerprint(expected_sha256):
+        raise IntegrityError(
+            "Safetensors index SHA-256 does not match the expected fingerprint"
+        )
+
+
+def _read_index(file, initial, expected_sha256=None):
     if not 2 <= initial.st_size <= MAX_INDEX_BYTES:
         raise ArchiveError(
             "Safetensors index exceeds its supported size bounds"
         )
+    data = _read_exact(file, initial.st_size, "index")
+    _check_index_fingerprint(data, expected_sha256)
+    result = _decode_index(data)
+    _check_fstat(file, initial)
+    return result
+
+
+def _decode_index(data):
     try:
         value = json.loads(
-            _read_exact(file, initial.st_size, "index").decode("utf-8"),
+            data.decode("utf-8"),
             object_pairs_hook=_no_duplicate_fields,
             parse_int=_header_integer,
             parse_float=_noninteger_number,
@@ -260,8 +286,20 @@ def _read_index(file, initial):
         sources[path].add(name)
     if len(sources) > _MAX_SHARDS:
         raise ArchiveError("Safetensors index references too many shards")
-    _check_fstat(file, initial)
     return weights, sources, strings, total_size
+
+
+def _combine_strings(index_strings, shard_strings):
+    if not index_strings:
+        return shard_strings
+    output = dict(shard_strings or {})
+    for key, item in index_strings.items():
+        if key in output and output[key] != item:
+            raise ArchiveError(
+                "Safetensors index and shard string metadata disagree"
+            )
+        output[key] = item
+    return output
 
 
 def _plan_import(directory, sources, index_strings, total_size):
@@ -299,16 +337,7 @@ def _plan_import(directory, sources, index_strings, total_size):
         raise ArchiveError(
             "Safetensors index total_size disagrees with the shard payloads"
         )
-    output_strings = shard_strings
-    if index_strings:
-        output_strings = dict(shard_strings or {})
-        for key, item in index_strings.items():
-            if key in output_strings and output_strings[key] != item:
-                raise ArchiveError(
-                    "Safetensors index and shard string metadata disagree"
-                )
-            output_strings[key] = item
-    return plans, output_strings
+    return plans, _combine_strings(index_strings, shard_strings)
 
 
 def import_safetensors_index(
@@ -319,16 +348,53 @@ def import_safetensors_index(
     compression="raw",
     encryption_key=None,
     chunk_bytes=CHUNK_BYTES,
+    http=False,
+    s3=False,
+    s3_client=None,
+    timeout=DEFAULT_HTTP_TIMEOUT,
+    expected_index_sha256=None,
+    shard_identities=None,
+    tensor_sha256=None,
 ):
-    """Stream a verified local Safetensors index and its shards into an archive."""
+    """Stream selected tensors from a local, HTTP(S), or S3 Safetensors index."""
     chunk_bytes = _chunk_size(chunk_bytes)
+    if http or s3:
+        from .safetensors_remote import RemoteSafetensorsIndexReader
+
+        with RemoteSafetensorsIndexReader(
+            index,
+            http=http,
+            s3=s3,
+            s3_client=s3_client,
+            timeout=timeout,
+            expected_index_sha256=expected_index_sha256,
+            shard_identities=shard_identities,
+            tensor_sha256=tensor_sha256,
+        ) as reader:
+            return reader.write_archive(
+                destination,
+                names=names,
+                compression=compression,
+                encryption_key=encryption_key,
+                chunk_bytes=chunk_bytes,
+            )
+    if (
+        s3_client is not None
+        or shard_identities is not None
+        or tensor_sha256 is not None
+    ):
+        raise ValueError(
+            "Custom shard identities and tensor digests require remote Safetensors input"
+        )
     index, destination = Path(index), Path(destination)
     _separate_paths(index, destination)
     directory = _CheckpointDirectory(index.parent.resolve(strict=True))
     index_member = (index.name,)
     file, initial = directory.open(index_member)
     with file:
-        weights, sources, index_strings, total_size = _read_index(file, initial)
+        weights, sources, index_strings, total_size = _read_index(
+            file, initial, expected_index_sha256
+        )
 
     selected = tuple(_selected_names(weights, names))
     shards, strings = _plan_import(

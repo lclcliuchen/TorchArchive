@@ -566,6 +566,7 @@ class ShardedArchiveReader(Mapping):
         dtype_policy="exact",
         device=None,
         device_map=None,
+        cuda_staging_buffers=0,
     ):
         """Load selected existing or meta state after verifying its shards."""
         with self._lock:
@@ -579,6 +580,7 @@ class ShardedArchiveReader(Mapping):
                 dtype_policy=dtype_policy,
                 device=device,
                 device_map=device_map,
+                cuda_staging_buffers=cuda_staging_buffers,
                 visit_payloads=self._visit_module_payloads,
             )
 

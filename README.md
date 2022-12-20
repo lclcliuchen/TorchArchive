@@ -95,6 +95,14 @@ head and any tied names on CUDA device 1. All explicit choices for a tied group
 must agree. CPU weights receive archive bytes in their final allocation. CUDA
 weights receive bounded transfers from CPU chunks.
 
+On CUDA, pass `cuda_staging_buffers=2` to allow archive reads, decoding, and
+hashing to overlap with host-to-device copies. The option accepts integers from
+`0` through `8`, with `0` using synchronous copies. Each slot uses up to 1 MiB
+of pinned CPU memory, and all CUDA destinations share the ring. Each copy uses
+a private stream on its destination device. CUDA events protect slots from
+reuse during transfer. The reader synchronizes those streams before publishing
+the weights. CPU placement uses its usual path and allocates no pinned slots.
+
 Hydration checks names, shapes, dtypes, module metadata, and payload integrity
 before publishing the replacements. Use contiguous registered meta tensors.
 Distinct views that share storage and aliases across parameters and buffers
@@ -135,6 +143,12 @@ device replace those objects and keep their ties and `requires_grad` settings.
 Selecting one tied registration updates its other registrations. The reader
 checks every archived alias for that group. Create optimizers after any load
 that replaces parameters.
+
+`cuda_staging_buffers` also applies to CUDA replacements in `load_into_module`
+on native, sharded, and delta-overlay readers. Same-device updates use the
+synchronous rollback path even with staging enabled. Encrypted sources use the
+same authentication checks and hold decoded bytes in CPU staging memory during
+copies.
 
 This path uses contiguous registered state and skips module load hooks. It
 rejects distinct registered tensors that share storage. It checks selected
@@ -806,7 +820,7 @@ tensorizer export-safetensors-index model.tza model.safetensors.index.json \
 ```
 
 The index uses the Hugging Face `weight_map` and `metadata.total_size` fields.
-Import validates relative paths and the tensor inventories of all referenced
+Local import validates relative paths and the tensor inventories of all referenced
 shards before copying selected ranges. Export packs whole tensors under the
 logical payload budget, verifies the completed shard group, and then replaces
 the index. Keep its relative shard directory together with the index when
@@ -814,6 +828,44 @@ moving an export. Both commands accept selected tensor names. Use `--key-file`
 to read or create the native encrypted archive. Export from an encrypted
 archive requires `--plaintext-output`. The Python equivalents are
 `import_safetensors_index` and `export_safetensors_index`.
+
+#### Read selected remote Safetensors shards
+
+```sh
+tensorizer import-safetensors-index https://host.example/model.safetensors.index.json \
+  selected.tza encoder.weight encoder.bias --http --index-sha256 "$TRUSTED_INDEX_SHA256"
+```
+
+Use `--s3` for an `s3://` index. The reader opens only shards that own the
+requested tensors. It validates each chosen shard's complete header against
+the weight map, then reads only the requested payload ranges. HTTP members
+are fetched from the same origin and index directory with the index query
+omitted. S3 members remain in the index bucket and key prefix. A version ID
+on the index applies to the index alone. Each selected shard gets its own
+pinned ETag and, when available, S3 version ID.
+
+```python
+from tensorizer import RemoteSafetensorsIndexReader
+
+with RemoteSafetensorsIndexReader(
+    "https://host.example/model.safetensors.index.json", http=True,
+    expected_index_sha256=trusted_index_digest,
+) as checkpoint:
+    weights = checkpoint.load_state_dict(["encoder.weight", "encoder.bias"])
+model.load_state_dict(weights, strict=False)
+```
+
+`load_state_dict` preserves explicit tensor order, checks individual and
+combined tensor allocation limits, and materializes only the selected values.
+`write_archive` streams selected values without materializing tensors. Native
+Safetensors headers specify offsets and tensor metadata. Supply an independent
+`shard_identities` mapping using `SafetensorsShardIdentity`, or a
+`tensor_sha256` mapping covering every requested tensor, to check against
+trusted revision or content identities. A shard identity can also anchor the
+SHA-256 of the exact wire header, including its length prefix. An index SHA-256 authenticates the
+index bytes. Unopened shards and their contribution to the full checkpoint
+size remain outside a selective read's verification scope.
+[Hugging Face index format](https://huggingface.co/docs/huggingface_hub/en/package_reference/serialization#huggingface_hub.split_torch_state_dict_into_shards)
 
 ## Create incremental checkpoints
 
