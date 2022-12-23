@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 import torch
 
 from ._cuda_staging import _CudaStaging
+from ._decode_prefetch import check_decode_workers
 from .format import ArchiveError
 
 
@@ -206,9 +207,13 @@ def _plan(reader, module, device, device_map):
     return slots, groups
 
 
-def _copy_to_device(reader, name, original, device, staging):
+def _copy_to_device(reader, name, original, device, staging, chunks):
     if device.type == "cpu":
-        tensor = reader.read(name)
+        tensor = (
+            reader.read(name)
+            if chunks is None
+            else reader._read_tensor(name, chunks)
+        )
     else:
         try:
             tensor = torch.empty(
@@ -219,7 +224,8 @@ def _copy_to_device(reader, name, original, device, staging):
                 f"Cannot allocate module tensor {name!r} on {device}"
             ) from error
         destination = tensor.reshape(-1).view(torch.uint8)
-        chunks = reader.iter_bytes(name)
+        if chunks is None:
+            chunks = reader.iter_bytes(name)
         if staging.enabled_for(device):
             staging.copy(destination, chunks)
         else:
@@ -253,24 +259,33 @@ def _unchanged(module, previous):
     )
 
 
-def hydrate_module(reader, module, *, device, device_map, cuda_staging_buffers):
+def hydrate_module(
+    reader, module, *, device, device_map, cuda_staging_buffers, decode_workers
+):
+    decode_workers = check_decode_workers(decode_workers)
     staging = _CudaStaging(cuda_staging_buffers)
     slots, groups = _plan(reader, module, device, device_map)
     staged = {}
 
-    def stage(name):
+    def stage(source, name, chunks=None):
         identifier = id(slots[name].tensor)
         if identifier in staged:
-            reader.verify(name)
+            if chunks is None:
+                source.verify(name)
+            else:
+                for _ in chunks:
+                    pass
         else:
             group = groups[identifier]
             staged[identifier] = _copy_to_device(
-                reader, name, group.original, group.device, staging
+                source, name, group.original, group.device, staging, chunks
             )
 
     try:
         with torch.inference_mode(False), torch.no_grad(), staging:
-            reader._visit_payloads(reader, stage)
+            reader._visit_module_payloads(
+                reader, stage, decode_workers=decode_workers
+            )
         if not _unchanged(module, slots):
             raise ArchiveError(
                 "Module registrations changed during archive hydration"

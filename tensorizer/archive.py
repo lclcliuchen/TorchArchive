@@ -3,6 +3,7 @@
 import contextlib
 import copy
 import hashlib
+import io
 import operator
 import os
 import sys
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import torch
 
+from ._decode_prefetch import visit_decoded_payloads
 from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile
 from ._module import hydrate_module as _hydrate_module
 from ._module_select import load_into_module as _load_into_module
@@ -411,6 +413,7 @@ class ArchiveReader(Mapping):
     def _initialize(
         self, file, encryption_key, prefetch_workers, max_index_bytes
     ):
+        self._raw_file = file
         self._file = file
         self._lock = threading.RLock()
         self._encrypted = encryption_key is not None
@@ -459,15 +462,19 @@ class ArchiveReader(Mapping):
         """Return an indexed tensor's metadata without reading its payload."""
         return self._entries[name]
 
+    @staticmethod
+    def _read_from(file, offset, length):
+        file.seek(offset)
+        data = file.read(length)
+        if len(data) != length:
+            raise ArchiveError("Unexpected end of archive tensor payload")
+        return data
+
     def _read_at(self, offset, length):
         with self._lock:
             if self._active_prefetch is not None:
                 return self._active_prefetch.read(offset, length)
-            self._file.seek(offset)
-            data = self._file.read(length)
-        if len(data) != length:
-            raise ArchiveError("Unexpected end of archive tensor payload")
-        return data
+            return self._read_from(self._file, offset, length)
 
     @staticmethod
     def _stored_ranges(info, size):
@@ -477,13 +484,13 @@ class ArchiveReader(Mapping):
                 info.offset + min(start + size, info.stored_nbytes),
             )
 
-    def _stored_chunks(self, info, size):
+    def _stored_chunks(self, info, size, read_at):
         for start, stop in self._stored_ranges(info, size):
-            yield self._read_at(start, stop - start)
+            yield read_at(start, stop - start)
 
-    def _decoded_chunks(self, info, size):
+    def _decoded_chunks(self, info, size, read_at):
         size = min(size, CHUNK_BYTES)
-        stored = self._stored_chunks(info, size)
+        stored = self._stored_chunks(info, size, read_at)
         if info.codec == "raw":
             yield from stored
             return
@@ -519,10 +526,13 @@ class ArchiveReader(Mapping):
         with self._lock:
             if self._file.closed:
                 raise ValueError("Archive reader is closed")
+        yield from self._iter_payload(name, size, verify, self._read_at)
+
+    def _iter_payload(self, name, size, verify, read_at):
         info = self.info(name)
         digest = hashlib.sha256() if verify else None
         received = 0
-        for chunk in self._decoded_chunks(info, size):
+        for chunk in self._decoded_chunks(info, size, read_at):
             received += len(chunk)
             if received > info.nbytes:
                 raise ArchiveError(
@@ -546,6 +556,9 @@ class ArchiveReader(Mapping):
 
     def read(self, name, *, verify=True):
         """Materialize a named tensor on CPU."""
+        return self._read_tensor(name, self.iter_bytes(name, verify=verify))
+
+    def _read_tensor(self, name, chunks):
         info = self.info(name)
         self._check_materialization_limit(info)
         dtype = getattr(torch, info.dtype, None)
@@ -562,7 +575,7 @@ class ArchiveReader(Mapping):
         raw = tensor.reshape(-1).view(torch.uint8).numpy()
         with memoryview(raw) as target:
             offset = 0
-            for chunk in self.iter_bytes(name, verify=verify):
+            for chunk in chunks:
                 target[offset : offset + len(chunk)] = chunk
                 offset += len(chunk)
         lane = DTYPES[info.dtype][1]
@@ -645,6 +658,60 @@ class ArchiveReader(Mapping):
                 for name in group:
                     visit(name)
 
+    def _module_payload_fork(self):
+        if self._prefetch_fork is not None:
+            return self._prefetch_fork
+        file = self._raw_file
+        if isinstance(file, (HTTPRangeFile, S3RangeFile)):
+            fork = file.fork
+        elif hasattr(os, "pread") and isinstance(
+            file, (io.FileIO, io.BufferedReader, io.BufferedRandom)
+        ):
+            try:
+                fork = LocalSnapshot(file).fork
+            except (ArchiveError, io.UnsupportedOperation):
+                return None
+        else:
+            return None
+        return partial(self._file.fork, fork) if self._encrypted else fork
+
+    def _visit_module_payloads(self, names, visit, *, decode_workers=1):
+        if decode_workers == 1:
+            self._visit_payloads(names, partial(visit, self))
+            return
+        with self._lock, contextlib.ExitStack() as cursors:
+            if self._file.closed:
+                raise ValueError("Archive reader is closed")
+            fork = self._module_payload_fork()
+            cursor_lock = threading.Lock()
+            worker = threading.local()
+
+            def read_shared(offset, length):
+                with cursor_lock:
+                    return self._read_from(self._file, offset, length)
+
+            def chunks(name):
+                if fork is None:
+                    yield from self._iter_payload(
+                        name, CHUNK_BYTES, True, read_shared
+                    )
+                else:
+                    cursor = getattr(worker, "cursor", None)
+                    if cursor is None:
+                        with cursor_lock:
+                            cursor = cursors.enter_context(
+                                contextlib.closing(fork())
+                            )
+                        worker.cursor = cursor
+                    read_at = partial(self._read_from, cursor)
+                    yield from self._iter_payload(
+                        name, CHUNK_BYTES, True, read_at
+                    )
+
+            visit_decoded_payloads(
+                names, chunks, partial(visit, self), decode_workers
+            )
+
     def load_state_dict(self, names=None):
         """Read selected tensors as a PyTorch state dictionary."""
         if isinstance(names, str):
@@ -726,12 +793,20 @@ class ArchiveReader(Mapping):
                 targets[name].copy_(self.read(name))
 
     def hydrate_module(
-        self, module, *, device="cpu", device_map=None, cuda_staging_buffers=0
+        self,
+        module,
+        *,
+        device="cpu",
+        device_map=None,
+        cuda_staging_buffers=0,
+        decode_workers=1,
     ):
         """Materialize and publish verified weights for a fresh meta module.
 
         Use up to eight pinned 1 MiB slots to stage CUDA transfers by setting
         ``cuda_staging_buffers``. The default of zero uses synchronous copies.
+        Increase ``decode_workers`` to stream and verify independent tensors
+        concurrently while filling the destination tensors in order.
         """
         return _hydrate_module(
             self,
@@ -739,6 +814,7 @@ class ArchiveReader(Mapping):
             device=device,
             device_map=device_map,
             cuda_staging_buffers=cuda_staging_buffers,
+            decode_workers=decode_workers,
         )
 
     def load_into_module(
@@ -751,6 +827,7 @@ class ArchiveReader(Mapping):
         device=None,
         device_map=None,
         cuda_staging_buffers=0,
+        decode_workers=1,
     ):
         """Load selected existing or meta state after verifying its payloads.
 
@@ -766,6 +843,7 @@ class ArchiveReader(Mapping):
             device=device,
             device_map=device_map,
             cuda_staging_buffers=cuda_staging_buffers,
+            decode_workers=decode_workers,
         )
 
     def close(self):

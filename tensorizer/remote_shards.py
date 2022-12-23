@@ -252,11 +252,12 @@ class RemoteShardedArchiveReader(ShardedArchiveReader):
                 ):
                     self._discard(filename)
 
-    def _visit_module_payloads(self, names, visit):
+    def _visit_module_payloads(self, names, visit, *, decode_workers=1):
         for filename, group in self._groups(names):
             with self._open(filename) as archive:
-                for name in group:
-                    visit(archive, name)
+                archive._visit_module_payloads(
+                    group, visit, decode_workers=decode_workers
+                )
 
     def close(self):
         with self._lock:

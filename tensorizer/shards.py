@@ -529,7 +529,7 @@ class ShardedArchiveReader(Mapping):
             state._metadata = self.state_metadata
         return state
 
-    def _visit_module_payloads(self, names, visit):
+    def _visit_module_payloads(self, names, visit, *, decode_workers=1):
         # Selection arrives in manifest order, so each admitted shard opens once.
         groups = self._groups(names)
         if self._prefetch_workers > 1 and names:
@@ -545,8 +545,9 @@ class ShardedArchiveReader(Mapping):
                 with _read_shard(
                     file, metadata, shard, self._key, self._max_tensor_bytes
                 ) as archive:
-                    for name in group:
-                        visit(archive, name)
+                    archive._visit_module_payloads(
+                        group, visit, decode_workers=decode_workers
+                    )
 
             visit_prefetched_shards(
                 groups, admit, consume, self._prefetch_workers
@@ -554,8 +555,9 @@ class ShardedArchiveReader(Mapping):
             return
         for filename, group in groups:
             with self._open(filename) as archive:
-                for name in group:
-                    visit(archive, name)
+                archive._visit_module_payloads(
+                    group, visit, decode_workers=decode_workers
+                )
 
     def load_into_module(
         self,
@@ -567,6 +569,7 @@ class ShardedArchiveReader(Mapping):
         device=None,
         device_map=None,
         cuda_staging_buffers=0,
+        decode_workers=1,
     ):
         """Load selected existing or meta state after verifying its shards."""
         with self._lock:
@@ -581,6 +584,7 @@ class ShardedArchiveReader(Mapping):
                 device=device,
                 device_map=device_map,
                 cuda_staging_buffers=cuda_staging_buffers,
+                decode_workers=decode_workers,
                 visit_payloads=self._visit_module_payloads,
             )
 

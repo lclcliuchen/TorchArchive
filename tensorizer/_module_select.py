@@ -5,11 +5,11 @@ import sys
 import tempfile
 from collections import OrderedDict
 from collections.abc import Mapping
-from functools import partial
 
 import torch
 
 from ._cuda_staging import _CudaStaging
+from ._decode_prefetch import check_decode_workers
 from ._module import (
     _destination,
     _registrations,
@@ -36,7 +36,7 @@ def _matches(name, path):
     return name == path or name.startswith(f"{path}.")
 
 
-def _selection(reader, state, names, prefixes):
+def _selection(reader, state, slots, names, prefixes, allow_missing_tied):
     if names is not None and prefixes is not None:
         raise ValueError("Choose tensor names or module prefixes for selection")
     if names is not None:
@@ -67,6 +67,19 @@ def _selection(reader, state, names, prefixes):
             }
         unavailable = actual - expected
     missing = expected - actual
+    if missing and allow_missing_tied:
+        stored = {}
+        for name in reader:
+            slot = slots.get(name)
+            if slot is not None and state.get(name) is slot.tensor:
+                stored.setdefault(id(slot.tensor), name)
+        for name in tuple(missing):
+            slot = slots.get(name)
+            if slot is not None and state.get(name) is slot.tensor:
+                representative = stored.get(id(slot.tensor))
+                if representative is not None:
+                    actual.add(representative)
+                    missing.remove(name)
     if missing or unavailable:
         raise ArchiveError(
             f"Module state keys differ: missing {sorted(missing)!r}, "
@@ -204,16 +217,30 @@ def _check_overlapping_storage(storage_ranges):
                 selected_end, selected_name = end, name
 
 
-def _plan(reader, module, names, prefixes, dtype_policy, device, device_map):
+def _plan(
+    reader,
+    module,
+    names,
+    prefixes,
+    dtype_policy,
+    device,
+    device_map,
+    *,
+    allow_missing_tied=False,
+    max_selection_bytes=None,
+    configure_payloads=None,
+):
     if not isinstance(module, torch.nn.Module):
         raise TypeError("Expected a torch.nn.Module")
     if dtype_policy not in ("exact", "floating"):
         raise ValueError("Module dtype policy must be 'exact' or 'floating'")
     state = module.state_dict(keep_vars=True)
-    selected = _selection(reader, state, names, prefixes)
+    slots = _registrations(module)
+    selected = _selection(
+        reader, state, slots, names, prefixes, allow_missing_tied
+    )
     place = _placement_rules(state, device_map)
     default_device = None if device is None else _destination(device)
-    slots = _registrations(module)
     groups = {}
     for name in selected:
         slot = slots.get(name)
@@ -291,34 +318,53 @@ def _plan(reader, module, names, prefixes, dtype_policy, device, device_map):
             raise ArchiveError(
                 f"Module state {first!r} has incompatible parameter and buffer registrations"
             )
-        original = reader.info(first)
-        if any(
-            (reader.info(name).dtype, reader.info(name).sha256)
-            != (original.dtype, original.sha256)
-            for name in aliases
-        ):
-            raise ArchiveError(
-                f"Archive tensors tied to {first!r} have conflicting payloads"
-            )
+        if aliases:
+            infos = [reader.info(name) for name in group.names]
+            digests = {info.sha256 for info in infos}
+            if (
+                any(info.dtype != infos[0].dtype for info in infos)
+                or len(digests - {None}) > 1
+            ):
+                raise ArchiveError(
+                    f"Archive tensors tied to {first!r} have conflicting payloads"
+                )
+            if None in digests and configure_payloads is None:
+                raise ArchiveError(
+                    f"Archive tensors tied to {first!r} require a payload equality check"
+                )
         group.device = _device_for_group(
             group, module_names[identifier], place, default_device
         )
+    if max_selection_bytes is not None:
+        source_bytes = sum(reader.info(name).nbytes for name in payload_names)
+        target_bytes = sum(
+            group.original.numel() * group.original.element_size()
+            for group in groups.values()
+        )
+        if max(source_bytes, target_bytes) > max_selection_bytes:
+            raise ArchiveError(
+                "Module selection exceeds its combined byte limit"
+            )
+    if configure_payloads is not None:
+        configure_payloads(groups)
     return slots, groups, payload_names
 
 
-def _value_chunks(reader, name, target_dtype):
+def _value_chunks(reader, name, target_dtype, payload=None):
     info = reader.info(name)
     source_dtype = getattr(torch, info.dtype)
     width, lane = DTYPES[info.dtype]
     target_width = DTYPES[str(target_dtype).removeprefix("torch.")][0]
+    if payload is None:
+        payload = reader.iter_bytes(name)
     if source_dtype == target_dtype and (
         sys.byteorder == "little" or lane == 1
     ):
-        yield from reader.iter_bytes(name)
+        yield from payload
         return
     piece_bytes = (MAX_RANGE_BYTES // max(width, target_width)) * width
     tail = b""
-    for data in reader.iter_bytes(name):
+    for data in payload:
         data = tail + data
         usable = len(data) - len(data) % width
         for start in range(0, usable, piece_bytes):
@@ -424,17 +470,23 @@ def _signature(tensor):
     )
 
 
-def _prepare(reader, names, slots, groups, journal, visit_payloads, staging):
+def _prepare(
+    names, slots, groups, journal, visit_payloads, staging, decode_workers
+):
     pending, replacements = {}, {}
 
-    def visit(source, name):
+    def visit(source, name, payload=None):
         identifier = id(slots[name].tensor)
         if identifier in pending or identifier in replacements:
-            source._verify_tensor(name)
+            if payload is None:
+                source._verify_tensor(name)
+            else:
+                for _ in payload:
+                    pass
             return
         group = groups[identifier]
         original = group.original
-        chunks = _value_chunks(source, name, original.dtype)
+        chunks = _value_chunks(source, name, original.dtype, payload)
         if _in_place(group):
             size = original.numel() * original.element_size()
             pending[identifier] = journal.put(chunks, size)
@@ -448,10 +500,10 @@ def _prepare(reader, names, slots, groups, journal, visit_payloads, staging):
                 _copy_into(data, chunks)
             replacements[identifier] = _replacement(original, data)
 
-    if visit_payloads is None:
-        reader._visit_payloads(names, partial(visit, reader))
-    else:
+    if decode_workers == 1:
         visit_payloads(names, visit)
+    else:
+        visit_payloads(names, visit, decode_workers=decode_workers)
     journal.seal()
     return pending, replacements
 
@@ -495,12 +547,28 @@ def load_into_module(
     device,
     device_map,
     cuda_staging_buffers,
+    decode_workers=1,
     visit_payloads=None,
+    allow_missing_tied=False,
+    max_selection_bytes=None,
+    configure_payloads=None,
 ):
+    decode_workers = check_decode_workers(decode_workers)
     staging = _CudaStaging(cuda_staging_buffers)
     slots, groups, payload_names = _plan(
-        reader, module, names, prefixes, dtype_policy, device, device_map
+        reader,
+        module,
+        names,
+        prefixes,
+        dtype_policy,
+        device,
+        device_map,
+        allow_missing_tied=allow_missing_tied,
+        max_selection_bytes=max_selection_bytes,
+        configure_payloads=configure_payloads,
     )
+    if visit_payloads is None:
+        visit_payloads = reader._visit_module_payloads
     signatures = {
         identifier: _signature(group.original)
         for identifier, group in groups.items()
@@ -526,13 +594,13 @@ def load_into_module(
         prepared, undo = _Journal(candidate_file, key), _Journal(undo_file, key)
         with staging:
             pending, replacements = _prepare(
-                reader,
                 payload_names,
                 slots,
                 groups,
                 prepared,
                 visit_payloads,
                 staging,
+                decode_workers,
             )
         check_unchanged()
         originals = {

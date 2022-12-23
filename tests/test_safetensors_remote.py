@@ -16,6 +16,7 @@ from tensorizer import (
     IntegrityError,
     RemoteSafetensorsIndexReader,
     SafetensorsShardIdentity,
+    _module_select,
     import_safetensors_index,
 )
 from tensorizer.cli import main
@@ -84,14 +85,16 @@ class _Handler(BaseHTTPRequestHandler):
         if not 0 <= start <= stop < len(item.data):
             self.send_error(416)
             return
-        self.server.before_body(unquote(urlsplit(self.path).path), start, stop)
+        path = unquote(urlsplit(self.path).path)
+        self.server.before_body(path, start, stop)
         self._headers(
             item,
             206,
             stop - start + 1,
             f"bytes {start}-{stop}/{len(item.data)}",
         )
-        self.wfile.write(item.data[start : stop + 1])
+        end = stop if self.server.truncate_body(path, start, stop) else stop + 1
+        self.wfile.write(item.data[start:end])
 
 
 @pytest.fixture
@@ -100,6 +103,7 @@ def storage_server():
         server.requests = []
         server.objects = {}
         server.before_body = lambda *args: None
+        server.truncate_body = lambda *args: False
         server.url = f"http://127.0.0.1:{server.server_port}"
         server.index = f"{server.url}/checkpoint/model.safetensors.index.json?index-token=only-index"
         thread = Thread(
@@ -117,6 +121,7 @@ INDEX_NAME = "model.safetensors.index.json"
 FIRST = "weights/one.safetensors"
 SECOND = "weights/two.safetensors"
 THIRD = "weights/three.safetensors"
+FOURTH = "weights/four.safetensors"
 
 
 def _index(server, mapping, metadata=None):
@@ -192,6 +197,330 @@ def _parts(server, member):
         and bounds is not None
         for start, stop in (bounds,)
     ]
+
+
+class _TiedModel(torch.nn.Module):
+    def __init__(self, *, meta=True, tied=True, encoder_dtype=torch.float32):
+        super().__init__()
+        device = "meta" if meta else "cpu"
+        self.encoder = torch.nn.Linear(3, 2, dtype=encoder_dtype)
+        self.embedding = torch.nn.Embedding(4, 2, device=device)
+        self.lm_head = torch.nn.Linear(2, 4, bias=False, device=device)
+        if tied:
+            self.lm_head.weight = self.embedding.weight
+        self.register_buffer("unused", torch.empty(17, device=device))
+
+
+def _module_checkpoint(server, tmp_path, *, duplicate=False, conflicting=False):
+    safe_torch = pytest.importorskip("safetensors.torch")
+    source = _TiedModel(meta=False)
+    with torch.no_grad():
+        for index, tensor in enumerate(source.state_dict().values()):
+            tensor.copy_(
+                torch.arange(tensor.numel()).reshape(tensor.shape) + index
+            )
+    state = source.state_dict()
+    groups = {
+        FIRST: {
+            "encoder.weight": state["encoder.weight"],
+            "encoder.bias": state["encoder.bias"],
+        },
+        SECOND: {"embedding.weight": state["embedding.weight"]},
+        FOURTH: {"unused": state["unused"]},
+    }
+    if duplicate:
+        groups[THIRD] = {
+            "lm_head.weight": state["embedding.weight"].clone()
+            + int(conflicting)
+        }
+    weights, total, digests = {}, 0, {}
+    for count, (member, tensors) in enumerate(groups.items(), 1):
+        path = tmp_path / member
+        path.parent.mkdir(exist_ok=True)
+        safe_torch.save_file(tensors, path, metadata={"format": "pt"})
+        server.objects[member] = _Object(
+            path.read_bytes(), f'"weights-{count}"', f"source-v{count}"
+        )
+        for name, tensor in tensors.items():
+            weights[name] = member
+            total += tensor.nbytes
+            digests[name] = hashlib.sha256(tensor.numpy().tobytes()).hexdigest()
+    anchor = _index(server, weights, {"total_size": total})
+    (tmp_path / INDEX_NAME).write_bytes(server.objects[INDEX_NAME].data)
+    return source, anchor, digests
+
+
+def test_http_direct_hydration_of_existing_and_meta_state_resolves_omitted_tie(
+    storage_server, tmp_path
+):
+    source, anchor, digests = _module_checkpoint(storage_server, tmp_path)
+    target = _TiedModel(encoder_dtype=torch.float64)
+    original = target.encoder.weight
+    unused = target.unused
+    with RemoteSafetensorsIndexReader(
+        storage_server.index,
+        http=True,
+        expected_index_sha256=anchor,
+        tensor_sha256=digests,
+    ) as reader:
+        reader.load_into_module(
+            target,
+            prefixes=["encoder", "lm_head"],
+            dtype_policy="floating",
+            device_map={"embedding": "cpu"},
+        )
+    assert target.encoder.weight is original
+    assert target.embedding.weight is target.lm_head.weight
+    assert target.unused is unused and unused.is_meta
+    torch.testing.assert_close(
+        target.encoder.weight, source.encoder.weight.double(), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        target.embedding.weight, source.embedding.weight, rtol=0, atol=0
+    )
+    assert _parts(storage_server, SECOND) and not _parts(storage_server, FOURTH)
+    inputs = torch.tensor([[1.0, 2.0, 3.0]], dtype=torch.float64)
+    torch.testing.assert_close(
+        target.encoder(inputs),
+        source.encoder(inputs.float()).double(),
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_full_hydration_checks_missing_tied_keys_and_byte_budget(
+    storage_server, tmp_path
+):
+    source, _, _ = _module_checkpoint(storage_server, tmp_path)
+    tied, untied = _TiedModel(), _TiedModel(tied=False)
+    with RemoteSafetensorsIndexReader(
+        storage_server.index, http=True
+    ) as reader:
+        with pytest.raises(ArchiveError, match="lm_head.weight"):
+            reader.load_into_module(tied, allow_missing_tied=False)
+        with pytest.raises(ArchiveError, match="lm_head.weight"):
+            reader.load_into_module(untied)
+        assert not _parts(storage_server, FIRST)
+        reader.load_into_module(tied)
+    assert tied.embedding.weight is tied.lm_head.weight
+    assert tied.unused.device.type == "cpu"
+    torch.testing.assert_close(tied.unused, source.unused)
+
+    larger = _TiedModel(encoder_dtype=torch.float64)
+    with RemoteSafetensorsIndexReader(
+        storage_server.index, http=True, max_selection_bytes=32
+    ) as reader:
+        with pytest.raises(ArchiveError, match="combined byte limit"):
+            reader.load_into_module(
+                larger, prefixes="encoder", dtype_policy="floating"
+            )
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_unpinned_duplicate_payloads_are_checked_even_outside_selection(
+    storage_server, tmp_path, conflicting
+):
+    source, _, _ = _module_checkpoint(
+        storage_server, tmp_path, duplicate=True, conflicting=conflicting
+    )
+    target = _TiedModel()
+    original = target.embedding.weight
+    with RemoteSafetensorsIndexReader(
+        storage_server.index, http=True
+    ) as reader:
+        if conflicting:
+            with pytest.raises(
+                IntegrityError, match="different payload.*tied group"
+            ):
+                reader.load_into_module(target, names="embedding.weight")
+        else:
+            reader.load_into_module(target, names="embedding.weight")
+    assert _parts(storage_server, SECOND) and _parts(storage_server, THIRD)
+    assert target.embedding.weight is target.lm_head.weight
+    if conflicting:
+        assert target.embedding.weight is original and original.is_meta
+    else:
+        torch.testing.assert_close(
+            target.embedding.weight, source.embedding.weight, rtol=0, atol=0
+        )
+
+
+def test_bad_late_payload_does_not_mutate_existing_or_meta_state(
+    storage_server, tmp_path
+):
+    _, anchor, digests = _module_checkpoint(storage_server, tmp_path)
+    target = _TiedModel()
+    prior_weight, prior_bias = (
+        target.encoder.weight.detach().clone(),
+        target.encoder.bias.detach().clone(),
+    )
+    weight_ref, bias_ref, tied_ref = (
+        target.encoder.weight,
+        target.encoder.bias,
+        target.embedding.weight,
+    )
+    offset, _ = _extent(storage_server.objects[SECOND].data, "embedding.weight")
+    previous = storage_server.objects[SECOND]
+    malformed = bytearray(previous.data)
+    malformed[offset] ^= 1
+    storage_server.objects[SECOND] = _Object(
+        bytes(malformed), previous.etag, previous.version
+    )
+    with RemoteSafetensorsIndexReader(
+        storage_server.index,
+        http=True,
+        expected_index_sha256=anchor,
+        tensor_sha256=digests,
+    ) as reader:
+        with pytest.raises(IntegrityError, match="embedding.weight.*SHA-256"):
+            reader.load_into_module(target, prefixes=["encoder", "lm_head"])
+    assert _parts(storage_server, FIRST)
+    assert (
+        target.encoder.weight is weight_ref and target.encoder.bias is bias_ref
+    )
+    assert (
+        target.embedding.weight is target.lm_head.weight is tied_ref
+        and tied_ref.is_meta
+    )
+    torch.testing.assert_close(
+        target.encoder.weight, prior_weight, rtol=0, atol=0
+    )
+    torch.testing.assert_close(target.encoder.bias, prior_bias, rtol=0, atol=0)
+
+
+def test_in_place_publication_failure_rolls_back_remote_module(
+    storage_server, tmp_path, monkeypatch
+):
+    _module_checkpoint(storage_server, tmp_path)
+    target = _TiedModel()
+    weight_ref, bias_ref, tied_ref = (
+        target.encoder.weight,
+        target.encoder.bias,
+        target.embedding.weight,
+    )
+    prior_weight, prior_bias = (
+        weight_ref.detach().clone(),
+        bias_ref.detach().clone(),
+    )
+    original_copy = _module_select._copy_into
+    failed = False
+
+    def inject_failure(tensor, chunks):
+        nonlocal failed
+        if tensor is bias_ref and not failed:
+            failed = True
+            tensor[0] = -210
+            raise OSError("synthetic remote module publication failure")
+        return original_copy(tensor, chunks)
+
+    monkeypatch.setattr(_module_select, "_copy_into", inject_failure)
+    with RemoteSafetensorsIndexReader(
+        storage_server.index, http=True
+    ) as reader:
+        with pytest.raises(
+            OSError, match="synthetic remote module publication failure"
+        ):
+            reader.load_into_module(target, prefixes=["encoder", "lm_head"])
+    assert (
+        target.encoder.weight is weight_ref and target.encoder.bias is bias_ref
+    )
+    assert (
+        target.lm_head.weight is target.embedding.weight is tied_ref
+        and tied_ref.is_meta
+    )
+    torch.testing.assert_close(
+        target.encoder.weight, prior_weight, rtol=0, atol=0
+    )
+    torch.testing.assert_close(target.encoder.bias, prior_bias, rtol=0, atol=0)
+
+
+def test_versioned_s3_direct_module_hydration_matches_native_selected_state(
+    storage_server, tmp_path
+):
+    boto3 = pytest.importorskip("boto3")
+    config = pytest.importorskip("botocore.config")
+    source, anchor, digests = _module_checkpoint(storage_server, tmp_path)
+    reference, remote = _TiedModel(), _TiedModel()
+    physical = ["encoder.weight", "encoder.bias", "embedding.weight"]
+    native = import_safetensors_index(
+        tmp_path / INDEX_NAME, tmp_path / "reference.tza", names=physical
+    )
+    with ArchiveReader(native) as archive:
+        archive.load_into_module(reference, names=physical)
+
+    client = boto3.session.Session(
+        aws_access_key_id="fixture-only",
+        aws_secret_access_key="fixture-only",
+        region_name="us-east-1",
+    ).client(
+        "s3",
+        endpoint_url=storage_server.url,
+        config=config.Config(
+            s3={"addressing_style": "path"},
+            proxies={},
+            retries={"total_max_attempts": 1},
+        ),
+    )
+    try:
+        uri = (
+            f"s3://fixture-bucket/checkpoint/{INDEX_NAME}?versionId=manifest-v1"
+        )
+        with RemoteSafetensorsIndexReader(
+            uri,
+            s3=True,
+            s3_client=client,
+            expected_index_sha256=anchor,
+            tensor_sha256=digests,
+        ) as reader:
+            reader.load_into_module(remote, prefixes=["encoder", "lm_head"])
+            for path in (FIRST, SECOND):
+                item = storage_server.objects[path]
+                for _, _, query, condition in _parts(storage_server, path):
+                    assert parse_qs(query) == {"versionId": [item.version]}
+                    assert condition == item.etag
+            assert not _parts(storage_server, FOURTH)
+    finally:
+        client.close()
+    for name in physical:
+        torch.testing.assert_close(
+            remote.state_dict()[name],
+            reference.state_dict()[name],
+            rtol=0,
+            atol=0,
+        )
+    assert (
+        remote.lm_head.weight is remote.embedding.weight
+        and remote.unused.is_meta
+    )
+    inputs = torch.tensor([[1.0, 0.0, 2.0]], dtype=torch.float32)
+    torch.testing.assert_close(
+        remote.encoder(inputs), source.encoder(inputs), rtol=0, atol=0
+    )
+
+
+def test_truncated_late_http_payload_does_not_publish_earlier_selection(
+    storage_server, tmp_path
+):
+    _module_checkpoint(storage_server, tmp_path)
+    target = _TiedModel()
+    prior = target.encoder.weight.detach().clone()
+    prior_meta = target.embedding.weight
+    offset, _ = _extent(storage_server.objects[SECOND].data, "embedding.weight")
+
+    def truncate(path, start, stop):
+        return path.endswith(SECOND) and start == offset
+
+    storage_server.truncate_body = truncate
+    with RemoteSafetensorsIndexReader(
+        storage_server.index, http=True
+    ) as reader:
+        with pytest.raises(ArchiveError, match="body length|IncompleteRead"):
+            reader.load_into_module(target, prefixes=["encoder", "lm_head"])
+    assert (
+        target.embedding.weight is target.lm_head.weight is prior_meta
+        and prior_meta.is_meta
+    )
+    torch.testing.assert_close(target.encoder.weight, prior, rtol=0, atol=0)
 
 
 def test_http_uses_selected_weight_ranges_and_model_state_dict(

@@ -103,6 +103,14 @@ a private stream on its destination device. CUDA events protect slots from
 reuse during transfer. The reader synchronizes those streams before publishing
 the weights. CPU placement uses its usual path and allocates no pinned slots.
 
+Set `decode_workers=2` to decode and hash independent tensor streams in
+parallel. Load order stays deterministic, with up to one queued 1 MiB chunk
+per active worker. Use any value from `1` through `4`. The default of `1`
+keeps the reader's usual range batching and prefetch. Parallel decoding uses
+independent cursors for local POSIX files and HTTP or S3 archives, and shares
+a serialized read cursor for sources without positional access. It can also
+feed CUDA staging buffers when both options are enabled.
+
 Hydration checks names, shapes, dtypes, module metadata, and payload integrity
 before publishing the replacements. Use contiguous registered meta tensors.
 Distinct views that share storage and aliases across parameters and buffers
@@ -149,6 +157,11 @@ on native, sharded, and delta-overlay readers. Same-device updates use the
 synchronous rollback path even with staging enabled. Encrypted sources use the
 same authentication checks and hold decoded bytes in CPU staging memory during
 copies.
+
+Use `decode_workers` for selective loads with native, sharded, and delta-overlay
+readers. The latter two run the workers within each verified shard or delta
+source group. Workers stop before a failure or interrupt leaves the load, and
+the module is published only after every selected payload has been verified.
 
 This path uses contiguous registered state and skips module load hooks. It
 rejects distinct registered tensors that share storage. It checks selected
@@ -866,6 +879,36 @@ SHA-256 of the exact wire header, including its length prefix. An index SHA-256 
 index bytes. Unopened shards and their contribution to the full checkpoint
 size remain outside a selective read's verification scope.
 [Hugging Face index format](https://huggingface.co/docs/huggingface_hub/en/package_reference/serialization#huggingface_hub.split_torch_state_dict_into_shards)
+
+#### Load directly into a PyTorch module
+
+Use `load_into_module` to stream chosen remote Safetensors weights into an
+existing module or a module constructed on PyTorch's meta device.
+
+```python
+with RemoteSafetensorsIndexReader(index_url, http=True) as checkpoint:
+    checkpoint.load_into_module(
+        model, prefixes=["encoder", "lm_head"], device="cpu"
+    )
+```
+
+`names` selects individual weights and `prefixes` selects dotted module
+paths. `dtype_policy="exact"` requires matching dtypes and
+`dtype_policy="floating"` allows real floating-point casts. The reader verifies
+the selected payloads before updating registered parameters or buffers. It
+stages existing values through temporary storage for rollback and keeps
+parameter identity where tensors stay on their current device. Meta tensor
+replacements are registered after the checks succeed. Payloads stream into
+candidate allocations or journals in bounded chunks.
+The selection byte limit applies separately to source bytes and unique
+target tensor bytes.
+
+Hugging Face checkpoints can omit a repeated tied name. By default this
+loader accepts that omission when the target already registers the same
+parameter or buffer object under a name present in the index. Set
+`allow_missing_tied=False` to require every selected name to be present.
+If several names for a tie are stored, their raw dtype and bytes must agree,
+including aliases outside an explicit selection.
 
 ## Create incremental checkpoints
 

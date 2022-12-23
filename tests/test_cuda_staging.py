@@ -1,4 +1,5 @@
 import hashlib
+import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -335,8 +336,9 @@ def test_staging_rejects_invalid_chunk_bounds(transfers, chunks):
 
 
 @pytest.mark.parametrize("reader_type", ["sharded", "overlay"])
+@pytest.mark.parametrize("decode_workers", [1, 2])
 def test_wrapped_readers_stage_selected_replacements_and_cast_dtype(
-    tmp_path, transfers, reader_type
+    tmp_path, transfers, reader_type, decode_workers
 ):
     path = tmp_path / "model.tza"
     source, _ = _fixture(path)
@@ -363,6 +365,7 @@ def test_wrapped_readers_stage_selected_replacements_and_cast_dtype(
             dtype_policy="floating",
             device="cuda:0",
             cuda_staging_buffers=2,
+            decode_workers=decode_workers,
         )
     assert model.empty.is_meta
     assert model.tied_values is model.values
@@ -371,6 +374,66 @@ def test_wrapped_readers_stage_selected_replacements_and_cast_dtype(
     assert torch.equal(model.tail, source.tail.bfloat16())
     assert len(transfers.pinned) == transfers.peak_pending == 2
     assert transfers.submissions == 4 and transfers.pending == 0
+
+
+@pytest.mark.parametrize("failure", [None, "late_hash", "copy"])
+def test_parallel_decode_and_cuda_staging_complete_or_rollback_together(
+    tmp_path, monkeypatch, transfers, failure
+):
+    path = tmp_path / "source.tza"
+    source, key = _fixture(path, encrypted=failure is None)
+    target = _Weights("meta", tail_device="cpu")
+    original = target.state_dict(keep_vars=True)
+    before_tail = target.tail.detach().clone()
+    workers = set()
+    worker_lock = threading.Lock()
+    iter_payload = ArchiveReader._iter_payload
+
+    def observe(reader, name, *args):
+        with worker_lock:
+            workers.add(threading.current_thread())
+        yield from iter_payload(reader, name, *args)
+
+    if failure == "late_hash":
+        with ArchiveReader(path) as reader:
+            offset = reader.info("tied_values").offset
+        with path.open("r+b") as file:
+            file.seek(offset + _PAYLOAD_SIZE - 1)
+            file.write(b"\xff")
+    elif failure == "copy":
+        transfers.fail_record = True
+    monkeypatch.setattr(ArchiveReader, "_iter_payload", observe)
+
+    def load(reader):
+        reader.load_into_module(
+            target,
+            device_map={"values": "cuda:0"},
+            cuda_staging_buffers=2,
+            decode_workers=2,
+        )
+
+    with ArchiveReader(path, encryption_key=key) as reader:
+        if failure == "late_hash":
+            with pytest.raises(IntegrityError, match="tied_values.*SHA-256"):
+                load(reader)
+        elif failure == "copy":
+            with pytest.raises(
+                RuntimeError, match="CUDA event recording failed"
+            ):
+                load(reader)
+        else:
+            load(reader)
+
+    assert workers and not any(worker.is_alive() for worker in workers)
+    assert transfers.submissions and transfers.pending == 0
+    assert len(transfers.finishes) == 1
+    if failure is None:
+        assert target.tied_values is target.values
+        for name, value in target.state_dict().items():
+            assert torch.equal(value, source.state_dict()[name])
+    else:
+        _assert_registrations_unchanged(target, original)
+        assert torch.equal(target.tail, before_tail)
 
 
 def test_cleanup_attempts_every_device_stream(transfers):
@@ -391,14 +454,20 @@ def test_cleanup_attempts_every_device_stream(transfers):
     not torch.cuda.is_available(), reason="requires a CUDA device"
 )
 @pytest.mark.parametrize("method", ["hydrate_module", "load_into_module"])
-def test_cuda_staging_matches_synchronous_device_bytes(tmp_path, method):
+@pytest.mark.parametrize("decode_workers", [1, 2])
+def test_cuda_staging_matches_synchronous_device_bytes(
+    tmp_path, method, decode_workers
+):
     path = tmp_path / "source.tza"
     source, key = _fixture(path, encrypted=True)
     synchronous, pipelined = _Weights("meta"), _Weights("meta")
     with ArchiveReader(path, encryption_key=key) as reader:
         getattr(reader, method)(synchronous, device="cuda:0")
         getattr(reader, method)(
-            pipelined, device="cuda:0", cuda_staging_buffers=2
+            pipelined,
+            device="cuda:0",
+            cuda_staging_buffers=2,
+            decode_workers=decode_workers,
         )
     assert pipelined.tied_values is pipelined.values
     for name, tensor in pipelined.state_dict().items():

@@ -255,7 +255,7 @@ def test_encrypted_remote_hydration_checks_key_and_materializes_only_selected(
         ) as reader:
             target = _Model(device="meta")
             reader.load_into_module(
-                target, names=["left", "scalar"], device="cpu"
+                target, names=["left", "scalar"], device="cpu", decode_workers=2
             )
             assert torch.equal(target.left, expected["left"])
             assert torch.equal(target.scalar, expected["scalar"])

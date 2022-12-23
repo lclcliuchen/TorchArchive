@@ -6,7 +6,6 @@ import threading
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
-from functools import partial
 from itertools import chain, groupby, islice
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -248,7 +247,7 @@ class DeltaArchiveReader(Mapping):
                 name, chunk_bytes=chunk_bytes, verify=verify
             )
 
-    def _visit(self, names, visit):
+    def _visit(self, names, visit, *, decode_workers=1):
         names = (
             self
             if names is None
@@ -260,8 +259,8 @@ class DeltaArchiveReader(Mapping):
             ):
                 first = next(group)
                 source = self._sources[first]
-                source._visit_payloads(
-                    chain((first,), group), partial(visit, source)
+                source._visit_module_payloads(
+                    chain((first,), group), visit, decode_workers=decode_workers
                 )
 
     def verify(self, names=None):
@@ -290,6 +289,7 @@ class DeltaArchiveReader(Mapping):
         device=None,
         device_map=None,
         cuda_staging_buffers=0,
+        decode_workers=1,
     ):
         """Transactionally load selected final-state tensors directly into a module."""
         with self._lock:
@@ -305,6 +305,7 @@ class DeltaArchiveReader(Mapping):
                 device=device,
                 device_map=device_map,
                 cuda_staging_buffers=cuda_staging_buffers,
+                decode_workers=decode_workers,
                 visit_payloads=self._visit,
             )
 

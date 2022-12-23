@@ -180,6 +180,38 @@ def test_http_hydrates_a_meta_module_with_one_small_payload_range(
     )
 
 
+def test_parallel_module_decoders_pin_independent_http_cursors(
+    tmp_path, endpoint
+):
+    path = tmp_path / "model.tza"
+    source = torch.nn.Linear(97, 23)
+    save_state_dict(source.state_dict(), path)
+    endpoint.archive = path.read_bytes()
+    barrier = threading.Barrier(2, timeout=3)
+
+    def overlap(status, headers, payload):
+        barrier.wait()
+        return status, headers, payload
+
+    with ArchiveReader(endpoint.url, http=True, timeout=5) as remote:
+        payload_start = len(endpoint.requests)
+        endpoint.reply = overlap
+        target = torch.nn.Linear(97, 23, device="meta")
+        remote.hydrate_module(target, decode_workers=2)
+        requests = endpoint.requests[payload_start:]
+        assert len(requests) == 2
+        assert all(match == endpoint.etag for _, _, match, _, _ in requests)
+        for name, value in source.state_dict().items():
+            assert torch.equal(target.state_dict()[name], value)
+
+        endpoint.etag = '"different-revision"'
+        failed = torch.nn.Linear(97, 23, device="meta")
+        original = failed.weight, failed.bias
+        with pytest.raises(IntegrityError, match="changed"):
+            remote.hydrate_module(failed, decode_workers=2)
+        assert failed.weight is original[0] and failed.bias is original[1]
+
+
 def test_delayed_http_prefetch_overlaps_pinned_ranges_without_extra_requests(
     tmp_path, endpoint
 ):

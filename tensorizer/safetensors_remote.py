@@ -16,7 +16,8 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 import torch
 
 from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile
-from ._ranges import MAX_RANGE_BYTES, strong_etag
+from ._module_select import load_into_module as _load_into_module
+from ._ranges import MAX_RANGE_BYTES, RangeFile, strong_etag
 from ._s3 import S3RangeFile, _open_s3_client
 from .archive import (
     CHUNK_BYTES,
@@ -82,6 +83,47 @@ class _RemoteShard:
     identity: SafetensorsShardIdentity
 
 
+@dataclass(frozen=True, slots=True)
+class _TensorInfo:
+    name: str
+    dtype: str
+    shape: tuple[int, ...]
+    nbytes: int
+    sha256: str | None
+
+
+@dataclass(slots=True)
+class _ModulePayload:
+    reader: "RemoteSafetensorsIndexReader"
+    file: RangeFile
+    shard: _RemoteShard
+    aliases: dict[str, str]
+    digests: dict[str, bytes]
+
+    def info(self, name):
+        return self.reader.info(name)
+
+    def iter_bytes(self, name):
+        chunks = self.reader._tensor_chunks(self.file, self.shard, name)
+        representative = self.aliases.get(name)
+        if representative is None:
+            yield from chunks
+            return
+        digest = hashlib.sha256()
+        for data in chunks:
+            digest.update(data)
+            yield data
+        actual = digest.digest()
+        if self.digests.setdefault(representative, actual) != actual:
+            raise IntegrityError(
+                f"Safetensors tensor {name!r} has a different payload from its tied group {representative!r}"
+            )
+
+    def _verify_tensor(self, name):
+        for _ in self.iter_bytes(name):
+            pass
+
+
 def _remote_path(parts):
     if any(
         any(
@@ -126,6 +168,11 @@ def _extent_groups(records, names):
 class RemoteSafetensorsIndexReader(Mapping):
     """Pin shard revisions as needed and load only selected tensor bytes."""
 
+    _metadata = (
+        None  # Safetensors string metadata is not PyTorch module metadata.
+    )
+    _encrypted = False
+
     def __init__(
         self,
         index,
@@ -162,7 +209,7 @@ class RemoteSafetensorsIndexReader(Mapping):
             _MAX_TOTAL_HEADERS,
             "Safetensors combined header byte limit",
         )
-        self._tensor_limit = _positive_integer(
+        self._max_tensor_bytes = _positive_integer(
             max_tensor_bytes, "Safetensors tensor byte limit"
         )
         self._selection_limit = _positive_integer(
@@ -374,8 +421,42 @@ class RemoteSafetensorsIndexReader(Mapping):
         """Materialize one tensor without fetching other tensor payloads."""
         return self.load_state_dict((name,))[name]
 
+    def info(self, name):
+        """Return a chosen tensor's checked shape, dtype, byte count and optional digest."""
+        with self._lock:
+            if self._resources is None:
+                raise ValueError("Remote Safetensors index reader is closed")
+            path = self._weights[name]
+            self._admit(path)
+            record = self._shards[path].records[name]
+            return _TensorInfo(
+                name,
+                record.dtype,
+                record.shape,
+                record.end - record.start,
+                self._expected_tensor_digest(name),
+            )
+
     def _expected_tensor_digest(self, name):
-        return None if self._digests is None else self._digests[name]
+        return None if self._digests is None else self._digests.get(name)
+
+    def _tensor_chunks(self, file, shard, name):
+        record = shard.records[name]
+        expected = self._expected_tensor_digest(name)
+        digest = hashlib.sha256() if expected is not None else None
+        for data in _range_chunks(
+            file,
+            shard.start + record.start,
+            record.end - record.start,
+            CHUNK_BYTES,
+        ):
+            if digest is not None:
+                digest.update(data)
+            yield data
+        if digest is not None and digest.hexdigest() != expected:
+            raise IntegrityError(
+                f"Safetensors tensor {name!r} SHA-256 does not match the expected fingerprint"
+            )
 
     def _read_tensor(self, file, shard, name, dtype):
         record = shard.records[name]
@@ -385,29 +466,37 @@ class RemoteSafetensorsIndexReader(Mapping):
             raise ArchiveError(
                 f"Cannot allocate Safetensors tensor {name!r}"
             ) from error
-        expected = self._expected_tensor_digest(name)
-        digest = hashlib.sha256() if expected is not None else None
         raw = tensor.reshape(-1).view(torch.uint8).numpy()
         with memoryview(raw) as target:
             offset = 0
-            for data in _range_chunks(
-                file,
-                shard.start + record.start,
-                record.end - record.start,
-                CHUNK_BYTES,
-            ):
+            for data in self._tensor_chunks(file, shard, name):
                 target[offset : offset + len(data)] = data
                 offset += len(data)
-                if digest is not None:
-                    digest.update(data)
-        if digest is not None and digest.hexdigest() != expected:
-            raise IntegrityError(
-                f"Safetensors tensor {name!r} SHA-256 does not match the expected fingerprint"
-            )
         lane = DTYPES[record.dtype][1]
         if sys.byteorder != "little" and lane > 1:
             raw.view(f"u{lane}").byteswap(inplace=True)
         return tensor
+
+    def _visit_tensors(self, groups, visit):
+        for path, names in groups.items():
+            shard = self._shards[path]
+            with self._open_shard(path, shard.identity, shard.size) as (
+                file,
+                _,
+                _,
+            ):
+                for group, start, stop in _extent_groups(shard.records, names):
+                    window = (
+                        file.read_window(
+                            shard.start + start, shard.start + stop
+                        )
+                        if len(group) > 1
+                        and 0 < stop - start <= MAX_RANGE_BYTES
+                        else nullcontext()
+                    )
+                    with window:
+                        for name in group:
+                            visit(file, shard, name)
 
     def load_state_dict(self, names=None):
         """Read selected CPU tensors in caller order, bounded before allocation."""
@@ -418,7 +507,10 @@ class RemoteSafetensorsIndexReader(Mapping):
                 record = self._shards[self._weights[name]].records[name]
                 size = record.end - record.start
                 total += size
-                if size > self._tensor_limit or total > self._selection_limit:
+                if (
+                    size > self._max_tensor_bytes
+                    or total > self._selection_limit
+                ):
                     raise ArchiveError(
                         "Remote Safetensors selection exceeds its materialization byte limit"
                     )
@@ -429,30 +521,65 @@ class RemoteSafetensorsIndexReader(Mapping):
                     )
                 dtypes[name] = dtype
             values = {}
-            for path, names in groups.items():
-                shard = self._shards[path]
-                with self._open_shard(path, shard.identity, shard.size) as (
-                    file,
-                    _,
-                    _,
-                ):
-                    for group, start, stop in _extent_groups(
-                        shard.records, names
-                    ):
-                        window = (
-                            file.read_window(
-                                shard.start + start, shard.start + stop
-                            )
-                            if len(group) > 1
-                            and 0 < stop - start <= MAX_RANGE_BYTES
-                            else nullcontext()
-                        )
-                        with window:
-                            for name in group:
-                                values[name] = self._read_tensor(
-                                    file, shard, name, dtypes[name]
-                                )
+
+            def materialize(file, shard, name):
+                values[name] = self._read_tensor(
+                    file, shard, name, dtypes[name]
+                )
+
+            self._visit_tensors(groups, materialize)
             return OrderedDict((name, values[name]) for name in selected)
+
+    def load_into_module(
+        self,
+        module,
+        *,
+        names=None,
+        prefixes=None,
+        dtype_policy="exact",
+        device=None,
+        device_map=None,
+        allow_missing_tied=True,
+        cuda_staging_buffers=0,
+    ):
+        """Stream selected pinned tensors into registered state and publish atomically."""
+        if type(allow_missing_tied) is not bool:
+            raise TypeError("allow_missing_tied must be a boolean")
+        aliases, digests = {}, {}
+
+        def configure_payloads(groups):
+            if self._digests is None:
+                for group in groups.values():
+                    if len(group.names) > 1:
+                        aliases.update(
+                            (name, group.names[0]) for name in group.names
+                        )
+
+        def visit_payloads(selected, visit):
+            _, groups = self._select(selected)
+
+            def stream(file, shard, name):
+                visit(_ModulePayload(self, file, shard, aliases, digests), name)
+
+            self._visit_tensors(groups, stream)
+
+        with self._lock:
+            if self._resources is None:
+                raise ValueError("Remote Safetensors index reader is closed")
+            return _load_into_module(
+                self,
+                module,
+                names=names,
+                prefixes=prefixes,
+                dtype_policy=dtype_policy,
+                device=device,
+                device_map=device_map,
+                cuda_staging_buffers=cuda_staging_buffers,
+                allow_missing_tied=allow_missing_tied,
+                max_selection_bytes=self._selection_limit,
+                configure_payloads=configure_payloads,
+                visit_payloads=visit_payloads,
+            )
 
     def write_archive(
         self,
