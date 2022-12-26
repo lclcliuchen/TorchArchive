@@ -397,11 +397,15 @@ def _output_header(reader, names, metadata):
     return header
 
 
-def _write_checkpoint(file, reader, names, header, chunk_bytes):
+def _write_checkpoint(
+    file, reader, names, header, chunk_bytes, *, check_cancel=None
+):
     _write(file, _HEADER_BYTES.pack(len(header)))
     _write(file, header)
     for name in names:
         for chunk in reader.iter_bytes(name, chunk_bytes=chunk_bytes):
+            if check_cancel is not None:
+                check_cancel()
             _write(file, chunk)
 
 

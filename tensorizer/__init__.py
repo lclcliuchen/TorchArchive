@@ -32,6 +32,11 @@ from .safetensors_index import (
     import_safetensors_index,
 )
 from .safetensors_io import export_safetensors, import_safetensors
+from .safetensors_publish import (
+    S3SafetensorsPublication,
+    S3SafetensorsShard,
+    publish_s3_safetensors,
+)
 from .safetensors_remote import (
     RemoteSafetensorsIndexReader,
     SafetensorsShardIdentity,
@@ -64,6 +69,8 @@ __all__ = [
     "S3Publication",
     "S3PublicationCancelled",
     "S3PublicationConflict",
+    "S3SafetensorsPublication",
+    "S3SafetensorsShard",
     "S3ShardedPublication",
     "SafetensorsShardIdentity",
     "ShardPublicationCancelled",
@@ -90,6 +97,7 @@ __all__ = [
     "migrate_legacy_archive",
     "publish_redis_archive",
     "publish_s3_archive",
+    "publish_s3_safetensors",
     "publish_s3_shards",
     "repack_archive",
     "save_state_dict",

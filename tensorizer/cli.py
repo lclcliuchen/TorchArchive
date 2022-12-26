@@ -79,6 +79,7 @@ def _pack(args):
         args.destination,
         compression=args.compression,
         encryption_key=key,
+        encode_workers=args.encode_workers,
     )
 
 
@@ -447,6 +448,36 @@ def _export_safetensors_index(args):
     )
 
 
+def _publish_s3_safetensors(args):
+    from .safetensors_publish import publish_s3_safetensors
+
+    result = publish_s3_safetensors(
+        args.source,
+        args.destination,
+        max_shard_bytes=args.max_shard_bytes,
+        names=args.names or None,
+        if_match=args.if_match,
+        multipart_threshold=args.multipart_threshold_mib << 20,
+        part_size=args.part_size_mib << 20,
+        timeout=args.timeout,
+        source_encryption_key=_key_file(args.key_file),
+        plaintext_output=args.plaintext_output,
+    )
+    print(
+        json.dumps(
+            {
+                **asdict(result),
+                "index_version_uri": result.index_version_uri,
+                "reused_shards": result.reused_shards,
+                "shard_identities": {
+                    name: asdict(identity)
+                    for name, identity in result.shard_identities.items()
+                },
+            }
+        )
+    )
+
+
 def _create_delta(args):
     from .delta import create_delta
 
@@ -607,6 +638,13 @@ def main(argv=None):
     pack.add_argument("source", type=Path)
     pack.add_argument("destination", type=Path)
     pack.add_argument("--compression", choices=CODECS, default="raw")
+    pack.add_argument(
+        "--encode-workers",
+        type=int,
+        choices=range(1, 5),
+        default=1,
+        help="parallel CPU tensor encoders (default: 1)",
+    )
     _key_option(pack)
     pack.set_defaults(run=_pack)
 
@@ -727,6 +765,19 @@ def main(argv=None):
     index_export.add_argument("--plaintext-output", action="store_true")
     _key_option(index_export)
     index_export.set_defaults(run=_export_safetensors_index)
+
+    publish_safetensors = commands.add_parser(
+        "publish-s3-safetensors",
+        help="publish verified Safetensors shards and their HF index to versioned S3",
+    )
+    publish_safetensors.add_argument("source", type=Path)
+    _s3_publication_options(publish_safetensors)
+    publish_safetensors.add_argument("names", nargs="*")
+    publish_safetensors.add_argument(
+        "--max-shard-bytes", type=int, required=True
+    )
+    publish_safetensors.add_argument("--plaintext-output", action="store_true")
+    publish_safetensors.set_defaults(run=_publish_s3_safetensors)
 
     row_index = commands.add_parser(
         "build-row-index",

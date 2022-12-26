@@ -13,14 +13,17 @@ import zlib
 from collections import OrderedDict
 from collections.abc import Mapping
 from functools import partial
+from itertools import groupby
 from pathlib import Path
 
 import torch
 
+from ._archive_encode import _TensorEncoding
 from ._decode_prefetch import visit_decoded_payloads
 from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile
 from ._module import hydrate_module as _hydrate_module
 from ._module_select import load_into_module as _load_into_module
+from ._ordered_payloads import check_worker_count, visit_ordered_payloads
 from ._prefetch import (
     MAX_PREFETCH_WORKERS,
     LocalSnapshot,
@@ -157,6 +160,21 @@ def _little_endian_chunks(tensor, lane_bytes):
                     )
 
 
+def _parallel_cpu_tensor(pair):
+    tensor = pair[1]
+    return (
+        type(tensor) in (torch.Tensor, torch.nn.Parameter)
+        and tensor.device.type == "cpu"
+        and tensor.layout == torch.strided
+        and not tensor.is_quantized
+        and not tensor.is_nested
+        and not tensor.is_inference()
+        and not tensor.is_conj()
+        and not tensor.is_neg()
+        and tensor.is_contiguous()
+    )
+
+
 def _check_restore_storage(targets, entries):
     spans = []
     for name, target in targets.items():
@@ -226,9 +244,7 @@ class ArchiveWriter:
         if name in self._entries:
             raise ArchiveError(f"Duplicate tensor name {name!r}")
 
-    def add(self, name, tensor):
-        """Append one logical tensor. Returns its immutable index entry."""
-        self._check_entry(name)
+    def _tensor_encoding(self, name, tensor):
         if (
             not isinstance(tensor, torch.Tensor)
             or torch.nn.parameter.is_lazy(tensor)
@@ -243,54 +259,107 @@ class ArchiveWriter:
         dtype = str(tensor.dtype).removeprefix("torch.")
         shape = tuple(tensor.shape)
         nbytes = tensor_nbytes(dtype, shape)
+        return _TensorEncoding(
+            name, dtype, shape, nbytes, self._compression if nbytes else "raw"
+        )
+
+    def add(self, name, tensor):
+        """Append one logical tensor. Returns its immutable index entry."""
+        self._check_entry(name)
+        encoding = self._tensor_encoding(name, tensor)
         tensor = (
             tensor.detach().to("cpu").resolve_conj().resolve_neg().contiguous()
         )
-        chunks = _little_endian_chunks(tensor, DTYPES[dtype][1])
-        return self._append(name, dtype, shape, nbytes, chunks)
+        with contextlib.closing(
+            _little_endian_chunks(tensor, DTYPES[encoding.dtype][1])
+        ) as chunks:
+            return self._write_encoding(encoding, encoding.encode(chunks))
 
     def _append(
         self, name, dtype, shape, nbytes, chunks, *, expected_sha256=None
     ):
+        encoding = _TensorEncoding(
+            name, dtype, shape, nbytes, self._compression if nbytes else "raw"
+        )
+        return self._write_encoding(
+            encoding, encoding.encode(chunks, expected_sha256=expected_sha256)
+        )
+
+    def _write_encoding(self, encoding, chunks):
         file = self._file
-        codec = self._compression if nbytes else "raw"
-        compress = zlib.compressobj() if codec == "zlib" else None
         offset = file.tell()
-        digest = hashlib.sha256()
         try:
             for chunk in chunks:
-                digest.update(chunk)
-                _write(
-                    file,
-                    chunk if compress is None else compress.compress(chunk),
+                _write(file, chunk)
+            if encoding.sha256 is None:
+                raise ArchiveError(
+                    f"Tensor {encoding.name!r} encoding is incomplete"
                 )
-            sha256 = digest.hexdigest()
-            if expected_sha256 is not None and sha256 != expected_sha256:
-                raise IntegrityError(
-                    f"Tensor {name!r} SHA-256 verification failed"
-                )
-            if compress is not None:
-                _write(file, compress.flush())
             stored_nbytes = file.tell() - offset
             if file.tell() > MAX_OFFSET:
                 raise ArchiveError(
                     "Archive payload exceeds the signed file offset limit"
                 )
             info = TensorInfo(
-                name,
-                dtype,
-                shape,
+                encoding.name,
+                encoding.dtype,
+                encoding.shape,
                 offset,
                 stored_nbytes,
-                nbytes,
-                codec,
-                sha256,
+                encoding.nbytes,
+                encoding.codec,
+                encoding.sha256,
             )
-            self._entries[name] = info
+            self._entries[encoding.name] = info
             return info
         except BaseException:
             self.abort()
             raise
+
+    def _add_parallel(self, pairs, workers):
+        watched = {}
+
+        def prepare(group):
+            for name, tensor in group:
+                watched.setdefault(id(tensor), (name, tensor, tensor._version))
+                yield self._tensor_encoding(name, tensor), tensor.detach()
+
+        def encode(item):
+            encoding, tensor = item
+            with (
+                contextlib.closing(
+                    _little_endian_chunks(tensor, DTYPES[encoding.dtype][1])
+                ) as plain,
+                contextlib.closing(
+                    encoding.encode(map(bytes, plain))
+                ) as stored,
+            ):
+                for data in stored:
+                    for offset in range(0, len(data), MAX_RANGE_BYTES):
+                        yield data[offset : offset + MAX_RANGE_BYTES]
+
+        def write(item, chunks):
+            encoding, _ = item
+            self._check_entry(encoding.name)
+            self._write_encoding(encoding, chunks)
+
+        for parallel, tensors in groupby(pairs, _parallel_cpu_tensor):
+            if parallel:
+                visit_ordered_payloads(
+                    prepare(tensors),
+                    encode,
+                    write,
+                    workers,
+                    thread_prefix="tensorizer-encode",
+                )
+            else:
+                for name, tensor in tensors:
+                    self.add(name, tensor)
+        for name, tensor, version in watched.values():
+            if tensor._version != version:
+                raise IntegrityError(
+                    f"Tensor {name!r} changed while saving the archive"
+                )
 
     def commit(self):
         """Publish the complete archive, replacing its output path atomically."""
@@ -858,19 +927,32 @@ class ArchiveReader(Mapping):
 
 
 def save_state_dict(
-    state_dict, path, *, compression="raw", encryption_key=None
+    state_dict,
+    path,
+    *,
+    compression="raw",
+    encryption_key=None,
+    encode_workers=1,
 ):
-    """Serialize a flat PyTorch state dictionary using a local archive."""
+    """Serialize a flat PyTorch state dictionary using a local archive.
+
+    Up to four encoding workers can hash and compress independent contiguous
+    CPU tensors. The writer adds payloads to the archive in state order.
+    """
     if not isinstance(state_dict, Mapping):
         raise TypeError("Expected a mapping from tensor names to tensors")
+    encode_workers = check_worker_count(encode_workers, "encode_workers")
     with ArchiveWriter(
         path,
         compression=compression,
         state_metadata=getattr(state_dict, "_metadata", None),
         encryption_key=encryption_key,
     ) as writer:
-        for name, tensor in state_dict.items():
-            writer.add(name, tensor)
+        if encode_workers == 1:
+            for name, tensor in state_dict.items():
+                writer.add(name, tensor)
+        else:
+            writer._add_parallel(state_dict.items(), encode_workers)
 
 
 def load_state_dict(

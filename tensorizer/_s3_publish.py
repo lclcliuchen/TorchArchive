@@ -310,10 +310,23 @@ class _Publisher:
 
 
 def _verify_object(
-    destination, response, size, digest, parts, timeout, client, cancel=None
+    destination,
+    response,
+    size,
+    digest,
+    parts,
+    timeout,
+    client,
+    cancel=None,
+    *,
+    require_version_id=False,
 ):
     etag = strong_etag(response.get("ETag"), "S3 publication")
     version = response.get("VersionId")
+    if require_version_id and version in (None, "null"):
+        raise IntegrityError(
+            "S3 publication requires a non-null object version ID"
+        )
     if version is not None and (
         not isinstance(version, str)
         or not version
@@ -342,10 +355,27 @@ def _verify_object(
     return S3Publication(size, digest.hexdigest(), etag, version, parts)
 
 
-def _readback(destination, response, size, digest, parts, timeout, client):
+def _readback(
+    destination,
+    response,
+    size,
+    digest,
+    parts,
+    timeout,
+    client,
+    *,
+    require_version_id=False,
+):
     try:
         return _verify_object(
-            destination, response, size, digest, parts, timeout, client
+            destination,
+            response,
+            size,
+            digest,
+            parts,
+            timeout,
+            client,
+            require_version_id=require_version_id,
         )
     except (ArchiveError, OSError, KeyboardInterrupt) as error:
         detail = (
@@ -398,6 +428,8 @@ def _publish_verified(
     part_size,
     timeout,
     cancel,
+    *,
+    require_version_id=False,
 ):
     multipart = size > threshold
     _require_sdk_support(publisher.client, next(iter(condition)), multipart)
@@ -423,7 +455,14 @@ def _publish_verified(
             )
         parts = 1
     return _readback(
-        destination, response, size, digest, parts, timeout, publisher.client
+        destination,
+        response,
+        size,
+        digest,
+        parts,
+        timeout,
+        publisher.client,
+        require_version_id=require_version_id,
     )
 
 

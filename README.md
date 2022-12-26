@@ -42,6 +42,15 @@ subclasses, and device placement are outside the format. Loaded tensors are
 contiguous CPU tensors. A model that requires a specific device should move
 there after loading.
 
+For state dictionaries with several large CPU tensors, pass
+`compression="zlib", encode_workers=2` to hash and compress independent
+tensors concurrently. `encode_workers` accepts `1` through `4` and defaults to
+`1`. Each worker queues at most one 1 MiB encoded chunk. Contiguous CPU tensors
+with a version counter use the worker pool. Other tensors use the usual
+serial normalization. Keep the state dictionary and its tensors stable while
+saving. Entries stay in state-dictionary order, and the writer finishes any
+authenticated framing before replacing the destination.
+
 ### Restore directly into a CPU model
 
 An initialized CPU model can receive the archive directly. This uses at most
@@ -298,8 +307,9 @@ tensorizer unpack model.tza weights.pt weight bias
 ```
 
 `pack` reads a tensor state dictionary produced by `torch.save` using
-PyTorch's weights-only loader. `unpack` can accept tensor names to export a
-subset. The same commands are available through `python -m tensorizer`.
+PyTorch's weights-only loader. Pass `--encode-workers 2` to enable parallel
+CPU encoding. `unpack` can accept tensor names to export a subset. The same
+commands are available through `python -m tensorizer`.
 
 ### Convert a PyTorch training checkpoint
 
@@ -909,6 +919,47 @@ parameter or buffer object under a name present in the index. Set
 `allow_missing_tied=False` to require every selected name to be present.
 If several names for a tie are stored, their raw dtype and bytes must agree,
 including aliases outside an explicit selection.
+
+#### Publish Safetensors shards to versioned S3
+
+```sh
+tensorizer publish-s3-safetensors model.tza \
+  s3://published-models/checkpoints/model.safetensors.index.json \
+  --max-shard-bytes 67108864
+```
+
+Add tensor names to publish a subset, or omit them to publish the complete
+archive. The publisher stages and verifies one shard at a time. Shard keys
+contain their content SHA-256. The publisher creates each shard conditionally
+or reuses a byte-identical object, verifies each exact S3 version, then
+conditionally writes the Hugging Face index. Use `--if-match` with the
+current index ETag to replace it. The bucket must return non-null object
+version IDs. [S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) · [S3 versioned objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html)
+
+```python
+from tensorizer import RemoteSafetensorsIndexReader, publish_s3_safetensors
+
+receipt = publish_s3_safetensors(
+    "model.tza", "s3://published-models/checkpoints/model.safetensors.index.json",
+    max_shard_bytes=64 << 20,
+)
+with RemoteSafetensorsIndexReader(
+    receipt.index_version_uri,
+    s3=True,
+    expected_index_sha256=receipt.index.sha256,
+    shard_identities=receipt.shard_identities,
+    tensor_sha256=receipt.tensor_sha256,
+) as checkpoint:
+    weights = checkpoint.load_state_dict(["encoder.weight", "encoder.bias"])
+```
+
+Preserve the receipt to read exact historical index and shard versions.
+A failure before the index write leaves the prior index in place. Completed
+immutable shards can be reused on retry. An incomplete multipart upload is
+aborted. If S3 accepts the index write and readback fails, the API reports
+the verification failure so the caller can reconcile the destination.
+Publishing from a protected native archive requires `--key-file` and
+`--plaintext-output` to authorize a standard Safetensors export.
 
 ## Create incremental checkpoints
 

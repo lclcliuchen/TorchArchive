@@ -79,14 +79,32 @@ def _stage_manifest(path, staged, key, cancel):
     return size, digest, directory, shards
 
 
-def _reuse_object(uri, response, size, digest, timeout, client, cancel):
+def _reuse_object(
+    uri,
+    response,
+    size,
+    digest,
+    timeout,
+    client,
+    cancel,
+    *,
+    require_version_id=False,
+):
     if response.get("ContentLength") != size:
         raise S3PublicationConflict(
             "S3 object already exists with a different length"
         )
     try:
         return _verify_object(
-            uri, response, size, digest, 0, timeout, client, cancel
+            uri,
+            response,
+            size,
+            digest,
+            0,
+            timeout,
+            client,
+            cancel,
+            require_version_id=require_version_id,
         )
     except IntegrityError as error:
         raise S3PublicationConflict(
@@ -120,6 +138,8 @@ def _create_or_reuse(
     part_size,
     timeout,
     cancel,
+    *,
+    require_version_id=False,
 ):
     _cancel_if_requested(cancel)
     current = publisher.request("head_object", missing_ok=True)
@@ -136,13 +156,21 @@ def _create_or_reuse(
                 part_size,
                 timeout,
                 cancel,
+                require_version_id=require_version_id,
             )
         except S3PublicationConflict:
             current = publisher.request("head_object", missing_ok=True)
             if current is None:
                 raise
     return _reuse_object(
-        uri, current, size, digest, timeout, publisher.client, cancel
+        uri,
+        current,
+        size,
+        digest,
+        timeout,
+        publisher.client,
+        cancel,
+        require_version_id=require_version_id,
     )
 
 

@@ -455,49 +455,65 @@ def _shard_groups(reader, names, budget):
     return groups
 
 
-def _digest_range(file, start, length, chunk_bytes, *digests):
+def _digest_range(
+    file, start, length, chunk_bytes, *digests, check_cancel=None
+):
     for chunk in _range_chunks(file, start, length, chunk_bytes):
+        if check_cancel is not None:
+            check_cancel()
         for digest in digests:
             digest.update(chunk)
+
+
+def _verify_shard_stream(
+    file, size, reader, names, metadata, chunk_bytes, *, check_cancel=None
+):
+    file.seek(0)
+    records, strings, base = _read_header(file, size)
+    if tuple(records) != tuple(names) or strings != metadata:
+        raise IntegrityError(
+            "Staged Safetensors shard index or metadata disagrees"
+        )
+    digest = hashlib.sha256()
+    _digest_range(file, 0, base, chunk_bytes, digest, check_cancel=check_cancel)
+    header_sha256 = digest.hexdigest()
+    position = 0
+    for name in names:
+        record, info = records[name], reader.info(name)
+        end = position + info.nbytes
+        if (record.dtype, record.shape, record.start, record.end) != (
+            info.dtype,
+            info.shape,
+            position,
+            end,
+        ):
+            raise IntegrityError(
+                f"Staged Safetensors tensor {name!r} descriptor disagrees"
+            )
+        payload = hashlib.sha256()
+        _digest_range(
+            file,
+            base + position,
+            info.nbytes,
+            chunk_bytes,
+            payload,
+            digest,
+            check_cancel=check_cancel,
+        )
+        if payload.hexdigest() != info.sha256:
+            raise IntegrityError(
+                f"Staged Safetensors tensor {name!r} SHA-256 disagrees"
+            )
+        position = end
+    return digest, header_sha256
 
 
 def _verify_written_shard(path, reader, names, metadata, chunk_bytes):
     file, snapshot = _open_local(path)
     with file:
-        records, strings, base = _read_header(file, snapshot.st_size)
-        if tuple(records) != tuple(names) or strings != metadata:
-            raise IntegrityError(
-                "Staged Safetensors shard index or metadata disagrees"
-            )
-        digest = hashlib.sha256()
-        _digest_range(file, 0, base, chunk_bytes, digest)
-        position = 0
-        for name in names:
-            record, info = records[name], reader.info(name)
-            end = position + info.nbytes
-            if (record.dtype, record.shape, record.start, record.end) != (
-                info.dtype,
-                info.shape,
-                position,
-                end,
-            ):
-                raise IntegrityError(
-                    f"Staged Safetensors tensor {name!r} descriptor disagrees"
-                )
-            payload = hashlib.sha256()
-            _digest_range(
-                file,
-                base + position,
-                info.nbytes,
-                chunk_bytes,
-                payload,
-                digest,
-            )
-            if payload.hexdigest() != info.sha256:
-                raise IntegrityError(
-                    f"Staged Safetensors tensor {name!r} SHA-256 disagrees"
-                )
-            position = end
+        digest, _ = _verify_shard_stream(
+            file, snapshot.st_size, reader, names, metadata, chunk_bytes
+        )
         _verify_source(file, path, snapshot)
     return digest.hexdigest(), snapshot
 
