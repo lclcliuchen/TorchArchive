@@ -1,0 +1,377 @@
+import hashlib
+import json
+import os
+from contextlib import closing, nullcontext
+
+import pytest
+import torch
+
+from tensorizer import (
+    ArchiveError,
+    ArchiveReader,
+    ArchiveReplicationCancelled,
+    IntegrityError,
+    build_replica_manifest,
+    replicate_archive,
+    replication,
+    save_state_dict,
+)
+from tensorizer.cli import main
+from test_remote_shards import _endpoint
+
+pytestmark = pytest.mark.skipif(
+    os.name != "posix", reason="requires POSIX file locking"
+)
+_CHUNK = 4096
+_KEY = bytes(range(32))
+
+
+def _fixture(folder, key=None):
+    source, manifest, output = (
+        folder / name for name in ("source", "manifest", "output")
+    )
+    state = {
+        "first": torch.arange(5 * _CHUNK + 73, dtype=torch.uint8),
+        "second": torch.tensor([1.5, -7.25]),
+        "empty": torch.empty(0),
+    }
+    save_state_dict(state, source, encryption_key=key, encode_workers=2)
+    fingerprint = build_replica_manifest(source, manifest, chunk_bytes=_CHUNK)
+    save_state_dict({"previous": torch.arange(3)}, output)
+    return source, manifest, output, fingerprint, state
+
+
+def _stage(destination):
+    return destination.with_name(replication._stage_name(destination))
+
+
+def _write_stage(path, contents):
+    descriptor = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "wb") as file:
+        file.write(contents)
+
+
+class _CancelAfter:
+    def __init__(self, stage, blocks):
+        self.stage = stage
+        self.bytes = blocks * _CHUNK
+
+    def is_set(self):
+        return self.stage.exists() and self.stage.stat().st_size >= self.bytes
+
+
+@pytest.mark.parametrize("transport", ["http", "s3"])
+def test_loopback_replica_resumes_ciphertext_without_fetching_the_prefix(
+    tmp_path, transport
+):
+    source, manifest, output, fingerprint, expected = _fixture(tmp_path, _KEY)
+    previous = output.read_bytes()
+    stage = _stage(output)
+    s3 = transport == "s3"
+    with _endpoint(source, (), s3=s3) as (origin, paths, _, faults, requests):
+        if s3:
+            import boto3
+            from botocore.config import Config
+
+            client = boto3.client(
+                "s3",
+                endpoint_url=origin,
+                region_name="us-east-1",
+                aws_access_key_id="fixture",
+                aws_secret_access_key="synthetic-only",
+                config=Config(proxies={}, s3={"addressing_style": "path"}),
+            )
+            remote = "s3://" + paths[0].lstrip("/") + "?versionId=version-0"
+        else:
+            client = None
+            remote = origin + paths[0]
+        options = {
+            "expected_manifest_sha256": fingerprint,
+            "http": not s3,
+            "s3": s3,
+            "s3_client": client,
+        }
+        with closing(client) if s3 else nullcontext():
+            with pytest.raises(ArchiveReplicationCancelled):
+                replicate_archive(
+                    remote,
+                    output,
+                    manifest,
+                    cancel=_CancelAfter(stage, 2),
+                    **options,
+                )
+            assert output.read_bytes() == previous
+            assert stage.read_bytes() == source.read_bytes()[: 2 * _CHUNK]
+
+            faults[paths[0]] = "revision"
+            with pytest.raises(IntegrityError, match="changed"):
+                replicate_archive(remote, output, manifest, **options)
+            assert stage.stat().st_size == 2 * _CHUNK
+            assert output.read_bytes() == previous
+
+            del faults[paths[0]]
+            requests.clear()
+            result = replicate_archive(remote, output, manifest, **options)
+            payload_requests = [row for row in requests if row[4] > 1]
+            assert (
+                sum(row[4] for row in payload_requests)
+                == result.transferred_bytes
+            )
+            for _, _, span, condition, _, query in payload_requests:
+                assert (
+                    int(span.removeprefix("bytes=").split("-", 1)[0])
+                    >= 2 * _CHUNK
+                )
+                assert condition and (not s3 or query == "versionId=version-0")
+
+    assert result.reused_bytes == 2 * _CHUNK
+    assert result.size == source.stat().st_size
+    assert result.transferred_bytes + result.reused_bytes == result.size
+    assert result.sha256 == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert not stage.exists() and output.read_bytes() == source.read_bytes()
+    with ArchiveReader(output, encryption_key=_KEY) as reader:
+        reader.verify()
+        assert all(
+            torch.equal(reader[name], tensor)
+            for name, tensor in expected.items()
+        )
+
+
+def test_damaged_progress_resumes_from_first_unverified_block(tmp_path):
+    source, manifest, output, fingerprint, _ = _fixture(tmp_path)
+    original = source.read_bytes()
+    stage = _stage(output)
+    partial = bytearray(original[: 3 * _CHUNK + 7])
+    partial[_CHUNK + 17] ^= 1
+    _write_stage(stage, partial)
+    result = replicate_archive(
+        source, output, manifest, expected_manifest_sha256=fingerprint
+    )
+    assert result.reused_bytes == _CHUNK
+    assert result.transferred_bytes == len(original) - _CHUNK
+    assert output.read_bytes() == original
+
+
+def test_local_origin_changes_are_rejected_and_resume_reuses_verified_progress(
+    tmp_path,
+):
+    source, manifest, output, fingerprint, _ = _fixture(tmp_path)
+    original, previous = source.read_bytes(), output.read_bytes()
+    stage = _stage(output)
+
+    class ChangeOrigin:
+        changed = False
+
+        def is_set(self):
+            if (
+                not self.changed
+                and stage.exists()
+                and stage.stat().st_size >= _CHUNK
+            ):
+                with source.open("r+b") as stream:
+                    stream.seek(3 * _CHUNK + 19)
+                    stream.write(bytes((original[3 * _CHUNK + 19] ^ 1,)))
+                self.changed = True
+            return False
+
+    with pytest.raises(
+        IntegrityError, match="failed SHA-256|changed during replication"
+    ):
+        replicate_archive(
+            source,
+            output,
+            manifest,
+            expected_manifest_sha256=fingerprint,
+            cancel=ChangeOrigin(),
+        )
+    assert output.read_bytes() == previous
+    retained = stage.read_bytes()
+    assert len(retained) >= _CHUNK and retained == original[: len(retained)]
+    source.write_bytes(original)
+    result = replicate_archive(
+        source, output, manifest, expected_manifest_sha256=fingerprint
+    )
+    assert result.reused_bytes == len(retained)
+    assert output.read_bytes() == original
+
+
+def test_tampered_manifest_and_complete_readback_leave_output_intact(tmp_path):
+    source, manifest, output, fingerprint, _ = _fixture(tmp_path)
+    previous = output.read_bytes()
+    original = manifest.read_bytes()
+    changed = original[:-1] + bytes((original[-1] ^ 1,))
+    manifest.write_bytes(changed)
+    with pytest.raises(IntegrityError, match="manifest SHA-256"):
+        replicate_archive(
+            source, output, manifest, expected_manifest_sha256=fingerprint
+        )
+    assert not _stage(output).exists()
+    with pytest.raises(IntegrityError, match="complete SHA-256"):
+        replicate_archive(
+            source,
+            output,
+            manifest,
+            expected_manifest_sha256=hashlib.sha256(changed).hexdigest(),
+        )
+    assert output.read_bytes() == previous
+    assert _stage(output).read_bytes() == source.read_bytes()
+    manifest.write_bytes(original)
+    result = replicate_archive(
+        source, output, manifest, expected_manifest_sha256=fingerprint
+    )
+    assert result.transferred_bytes == 0
+
+
+@pytest.mark.parametrize("kind", ["symbolic", "hard", "shared", "locked"])
+def test_unsafe_or_locked_progress_cannot_override_existing_files(
+    tmp_path, kind
+):
+    source, manifest, output, fingerprint, _ = _fixture(tmp_path)
+    unrelated = tmp_path / "unrelated"
+    unrelated.write_bytes(b"keep")
+    previous = output.read_bytes()
+    stage = _stage(output)
+    lock = nullcontext()
+    if kind == "symbolic":
+        stage.symlink_to(unrelated)
+    elif kind == "hard":
+        os.link(unrelated, stage)
+    elif kind == "shared":
+        _write_stage(stage, b"keep")
+        stage.chmod(0o644)
+    else:
+        import fcntl
+
+        _write_stage(stage, b"keep")
+        lock = stage.open("r+b")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    with lock, pytest.raises((ArchiveError, OSError)):
+        replicate_archive(
+            source, output, manifest, expected_manifest_sha256=fingerprint
+        )
+    assert unrelated.read_bytes() == b"keep"
+    assert stage.read_bytes() == b"keep"
+    assert output.read_bytes() == previous
+
+
+def test_replace_failure_retains_complete_replica_for_offline_retry(
+    tmp_path, monkeypatch
+):
+    source, manifest, output, fingerprint, _ = _fixture(tmp_path)
+    before, expected = output.read_bytes(), source.read_bytes()
+    stage = _stage(output)
+
+    def fail(*args, **kwargs):
+        raise OSError("injected atomic publication failure")
+
+    with monkeypatch.context() as context:
+        context.setattr(replication.os, "replace", fail)
+        with pytest.raises(OSError, match="publication failure"):
+            replicate_archive(
+                source, output, manifest, expected_manifest_sha256=fingerprint
+            )
+    assert output.read_bytes() == before and stage.read_bytes() == expected
+    source.unlink()
+    recovered = replicate_archive(
+        source, output, manifest, expected_manifest_sha256=fingerprint
+    )
+    assert (
+        recovered.reused_bytes == len(expected)
+        and recovered.transferred_bytes == 0
+    )
+    assert not stage.exists() and output.read_bytes() == expected
+
+
+def test_readback_detects_bad_staged_write_and_resumes_safely(
+    tmp_path, monkeypatch
+):
+    source, manifest, output, fingerprint, _ = _fixture(tmp_path)
+    previous = output.read_bytes()
+    expected = source.read_bytes()
+    write = replication._write
+
+    def corrupt(file, data):
+        if file.tell() == 2 * _CHUNK:
+            data = bytes((data[0] ^ 1,)) + data[1:]
+        write(file, data)
+
+    with monkeypatch.context() as context:
+        context.setattr(replication, "_write", corrupt)
+        with pytest.raises(IntegrityError, match="complete SHA-256"):
+            replicate_archive(
+                source, output, manifest, expected_manifest_sha256=fingerprint
+            )
+    assert output.read_bytes() == previous
+    assert _stage(output).read_bytes() != expected
+    repaired = replicate_archive(
+        source, output, manifest, expected_manifest_sha256=fingerprint
+    )
+    assert (
+        repaired.reused_bytes == 2 * _CHUNK and output.read_bytes() == expected
+    )
+
+
+def test_cancelled_catalog_build_preserves_previous_manifest(tmp_path):
+    source, manifest, _, fingerprint, _ = _fixture(tmp_path)
+    previous = manifest.read_bytes()
+
+    class CancelDuringBuild:
+        checks = 0
+
+        def is_set(self):
+            self.checks += 1
+            return self.checks >= 4
+
+    with pytest.raises(ArchiveReplicationCancelled):
+        build_replica_manifest(
+            source, manifest, chunk_bytes=2 * _CHUNK, cancel=CancelDuringBuild()
+        )
+    assert manifest.read_bytes() == previous
+    assert hashlib.sha256(previous).hexdigest() == fingerprint
+
+
+def test_replica_manifest_validation_and_public_cli(tmp_path, capsys):
+    source, manifest, output, fingerprint, _ = _fixture(tmp_path)
+    with pytest.raises(ValueError, match="separate"):
+        build_replica_manifest(source, source)
+    with pytest.raises(ArchiveError, match="chunk size"):
+        build_replica_manifest(source, manifest, chunk_bytes=1024)
+    with pytest.raises(ValueError, match="lowercase hex"):
+        replicate_archive(
+            source, output, manifest, expected_manifest_sha256="invalid"
+        )
+    altered = manifest.read_bytes() + b"x"
+    manifest.write_bytes(altered)
+    with pytest.raises(ArchiveError, match="block count"):
+        replicate_archive(
+            source,
+            output,
+            manifest,
+            expected_manifest_sha256=hashlib.sha256(altered).hexdigest(),
+        )
+    assert not _stage(output).exists()
+
+    main(
+        [
+            "build-replica-manifest",
+            str(source),
+            str(manifest),
+            "--chunk-bytes",
+            str(_CHUNK),
+        ]
+    )
+    assert capsys.readouterr().out.strip() == fingerprint
+    main(
+        [
+            "replicate-archive",
+            str(source),
+            str(output),
+            str(manifest),
+            "--manifest-sha256",
+            fingerprint,
+        ]
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["transferred_bytes"] == source.stat().st_size
+    assert output.read_bytes() == source.read_bytes()

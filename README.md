@@ -182,6 +182,30 @@ publication fails and rollback succeeds. Keep the model stable throughout and
 finish loading before starting a forward or backward pass. Rollback can still
 advance PyTorch's tensor version counters.
 
+## Resume an archive copy
+
+Build a replica manifest from a trusted local `.tza` or `.tze` file. Distribute
+the printed manifest SHA-256 through a trusted channel. The manifest contains a
+digest for each physical block and for the complete archive.
+
+```sh
+tensorizer build-replica-manifest model.tza model.replica
+tensorizer replicate-archive https://mirror.example/model.tza model-copy.tza \
+  model.replica --http --manifest-sha256 "$REPLICA_MANIFEST_SHA256"
+```
+
+The source can be a local file, HTTP(S) endpoint, or S3 object. Replica
+publication requires POSIX file locking. Each destination has one adjacent
+private `.tensorizer-replica-*.part` file. Run the same command after an
+interruption to revalidate the retained prefix and fetch the missing blocks.
+The staging file becomes the destination once a complete readback matches
+the trusted SHA-256. Earlier failures keep the previous destination in place.
+
+The catalog uses 1 MiB blocks by default. `--chunk-bytes` accepts 4096 through
+1048576 bytes. `.tze` replicas preserve the exact authenticated ciphertext and
+can be copied without the encryption key. Use the key with `ArchiveReader`
+to load or verify the replicated tensor payloads.
+
 ## Repack an archive
 
 `repack_archive` selects tensors or changes their compression without allocating
@@ -925,7 +949,7 @@ including aliases outside an explicit selection.
 ```sh
 tensorizer publish-s3-safetensors model.tza \
   s3://published-models/checkpoints/model.safetensors.index.json \
-  --max-shard-bytes 67108864
+  --max-shard-bytes 67108864 --receipt model.receipt.json
 ```
 
 Add tensor names to publish a subset, or omit them to publish the complete
@@ -937,23 +961,40 @@ current index ETag to replace it. The bucket must return non-null object
 version IDs. [S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) · [S3 versioned objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html)
 
 ```python
-from tensorizer import RemoteSafetensorsIndexReader, publish_s3_safetensors
+from tensorizer import load_s3_safetensors_receipt, publish_s3_safetensors
 
 receipt = publish_s3_safetensors(
     "model.tza", "s3://published-models/checkpoints/model.safetensors.index.json",
     max_shard_bytes=64 << 20,
 )
-with RemoteSafetensorsIndexReader(
-    receipt.index_version_uri,
-    s3=True,
-    expected_index_sha256=receipt.index.sha256,
-    shard_identities=receipt.shard_identities,
-    tensor_sha256=receipt.tensor_sha256,
-) as checkpoint:
-    weights = checkpoint.load_state_dict(["encoder.weight", "encoder.bias"])
+receipt_sha256 = receipt.write_receipt("model.receipt.json")
+
+# Use the digest recorded through a trusted channel when restoring later.
+saved = load_s3_safetensors_receipt(
+    "model.receipt.json", expected_sha256=receipt_sha256
+)
+with saved.open_reader() as checkpoint:
+    checkpoint.load_into_module(model, prefixes="encoder")
+    checkpoint.write_archive("encoder.tza", names=["encoder.weight", "encoder.bias"])
 ```
 
-Preserve the receipt to read exact historical index and shard versions.
+```sh
+tensorizer inspect-s3-safetensors-receipt model.receipt.json \
+  --receipt-sha256 "$TRUSTED_RECEIPT_SHA256"
+tensorizer restore-s3-safetensors model.receipt.json encoder.tza \
+  encoder.weight encoder.bias --receipt-sha256 "$TRUSTED_RECEIPT_SHA256"
+```
+
+The inspector works offline. The loader also accepts earlier unversioned
+`publish-s3-safetensors` JSON receipts. Restoring uses the exact index and
+shard versions from the receipt, even when their current keys have changed.
+It checks the index against its complete set of pins and fetches headers and
+payload byte ranges for the chosen tensors. The restore publishes the local
+archive only after all selected payload digests match. Omit tensor names for
+a full restore. Reading through `saved.open_reader().iter_bytes(...)`
+requires exhausting the iterator to complete the tensor digest check. Closing
+an iterator early stops further reads.
+
 A failure before the index write leaves the prior index in place. Completed
 immutable shards can be reused on retry. An incomplete multipart upload is
 aborted. If S3 accepts the index write and readback fails, the API reports

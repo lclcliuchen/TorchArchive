@@ -25,6 +25,12 @@ from .legacy import (
 )
 from .legacy_export import export_legacy_archive
 from .remote_shards import RemoteShardedArchiveReader
+from .replication import (
+    ArchiveReplica,
+    ArchiveReplicationCancelled,
+    build_replica_manifest,
+    replicate_archive,
+)
 from .rows import TensorRowReader, build_row_index
 from .s3_shards import S3ShardedPublication, publish_s3_shards
 from .safetensors_index import (
@@ -36,6 +42,10 @@ from .safetensors_publish import (
     S3SafetensorsPublication,
     S3SafetensorsShard,
     publish_s3_safetensors,
+)
+from .safetensors_receipt import (
+    load_s3_safetensors_receipt,
+    restore_s3_safetensors,
 )
 from .safetensors_remote import (
     RemoteSafetensorsIndexReader,
@@ -59,6 +69,8 @@ from .torch_checkpoint import (
 __all__ = [
     "ArchiveError",
     "ArchiveReader",
+    "ArchiveReplica",
+    "ArchiveReplicationCancelled",
     "ArchiveWriter",
     "DeltaArchiveReader",
     "IntegrityError",
@@ -81,6 +93,7 @@ __all__ = [
     "TorchCheckpointReader",
     "__version__",
     "apply_delta",
+    "build_replica_manifest",
     "build_row_index",
     "create_delta",
     "export_legacy_archive",
@@ -91,6 +104,7 @@ __all__ = [
     "import_safetensors",
     "import_safetensors_index",
     "import_torch_checkpoint",
+    "load_s3_safetensors_receipt",
     "load_state_dict",
     "load_torch_checkpoint",
     "merge_sharded_archive",
@@ -100,6 +114,8 @@ __all__ = [
     "publish_s3_safetensors",
     "publish_s3_shards",
     "repack_archive",
+    "restore_s3_safetensors",
+    "replicate_archive",
     "save_state_dict",
     "save_torch_checkpoint",
     "split_archive",

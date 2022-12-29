@@ -25,7 +25,14 @@ from ._s3_publish import (
     _Publisher,
     _require_sdk_support,
 )
-from .archive import CHUNK_BYTES, ArchiveReader, _positive_integer
+from .archive import (
+    CHUNK_BYTES,
+    DEFAULT_MAX_TENSOR_BYTES,
+    ArchiveReader,
+    _AtomicFile,
+    _positive_integer,
+    _write,
+)
 from .format import MAX_INDEX_BYTES, MAX_OFFSET, ArchiveError
 from .remote_shards import _manifest_location
 from .s3_shards import _create_or_reuse, _object_uri, _require_current
@@ -44,7 +51,10 @@ from .safetensors_io import (
     _verify_source,
     _write_checkpoint,
 )
-from .safetensors_remote import SafetensorsShardIdentity
+from .safetensors_remote import (
+    RemoteSafetensorsIndexReader,
+    SafetensorsShardIdentity,
+)
 
 _BLOB_DIRECTORY = "safetensors-blobs"
 
@@ -86,6 +96,53 @@ class S3SafetensorsPublication:
     @property
     def reused_shards(self):
         return sum(shard.publication.parts == 0 for shard in self.shards)
+
+    def receipt_bytes(self):
+        """Encode the publication as a portable versioned receipt."""
+        from .safetensors_receipt import _encode_receipt
+
+        return _encode_receipt(self)
+
+    def write_receipt(self, path):
+        """Atomically save the receipt and return its exact SHA-256."""
+        data = self.receipt_bytes()
+        with _AtomicFile(Path(path)) as output:
+            _write(output.file, data)
+            output.commit()
+        return hashlib.sha256(data).hexdigest()
+
+    def open_reader(
+        self,
+        *,
+        s3_client=None,
+        timeout=DEFAULT_RANGE_TIMEOUT,
+        max_index_bytes=MAX_INDEX_BYTES,
+        max_header_bytes=MAX_INDEX_BYTES,
+        max_total_header_bytes=_MAX_TOTAL_HEADERS,
+        max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
+        max_selection_bytes=DEFAULT_MAX_TENSOR_BYTES,
+    ):
+        """Open an exact, fully pinned historical reader from this receipt."""
+        return RemoteSafetensorsIndexReader(
+            self.index_version_uri,
+            s3=True,
+            s3_client=s3_client,
+            timeout=timeout,
+            expected_index_sha256=self.index.sha256,
+            expected_index_etag=self.index.etag,
+            expected_index_size=self.index.size,
+            shard_identities=self.shard_identities,
+            shard_sizes={
+                shard.member: shard.publication.size for shard in self.shards
+            },
+            tensor_sha256=self.tensor_sha256,
+            require_complete_pins=True,
+            max_index_bytes=max_index_bytes,
+            max_header_bytes=max_header_bytes,
+            max_total_header_bytes=max_total_header_bytes,
+            max_tensor_bytes=max_tensor_bytes,
+            max_selection_bytes=max_selection_bytes,
+        )
 
 
 def _index_bytes(files, total):

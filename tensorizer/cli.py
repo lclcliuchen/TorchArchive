@@ -5,6 +5,7 @@ import json
 import os
 import pickle
 import secrets
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from .archive import (
     ArchiveReader,
     _AtomicFile,
     _separate_paths,
+    _write,
     publish_redis_archive,
     repack_archive,
     save_state_dict,
@@ -81,6 +83,31 @@ def _pack(args):
         encryption_key=key,
         encode_workers=args.encode_workers,
     )
+
+
+def _build_replica_manifest(args):
+    from .replication import build_replica_manifest
+
+    print(
+        build_replica_manifest(
+            args.source, args.manifest, chunk_bytes=args.chunk_bytes
+        )
+    )
+
+
+def _replicate_archive(args):
+    from .replication import replicate_archive
+
+    result = replicate_archive(
+        args.source,
+        args.destination,
+        args.manifest,
+        expected_manifest_sha256=args.manifest_sha256,
+        http=args.http,
+        s3=args.s3,
+        timeout=args.timeout,
+    )
+    print(json.dumps(asdict(result)))
 
 
 def _list(args):
@@ -451,30 +478,62 @@ def _export_safetensors_index(args):
 def _publish_s3_safetensors(args):
     from .safetensors_publish import publish_s3_safetensors
 
-    result = publish_s3_safetensors(
-        args.source,
-        args.destination,
-        max_shard_bytes=args.max_shard_bytes,
-        names=args.names or None,
-        if_match=args.if_match,
-        multipart_threshold=args.multipart_threshold_mib << 20,
-        part_size=args.part_size_mib << 20,
-        timeout=args.timeout,
-        source_encryption_key=_key_file(args.key_file),
-        plaintext_output=args.plaintext_output,
-    )
+    if args.receipt is not None:
+        _separate_paths(args.source, args.receipt)
+    key = _key_file(args.key_file, output=args.receipt)
+    with ExitStack() as stack:
+        output = (
+            stack.enter_context(_AtomicFile(args.receipt))
+            if args.receipt is not None
+            else None
+        )
+        result = publish_s3_safetensors(
+            args.source,
+            args.destination,
+            max_shard_bytes=args.max_shard_bytes,
+            names=args.names or None,
+            if_match=args.if_match,
+            multipart_threshold=args.multipart_threshold_mib << 20,
+            part_size=args.part_size_mib << 20,
+            timeout=args.timeout,
+            source_encryption_key=key,
+            plaintext_output=args.plaintext_output,
+        )
+        document = result.receipt_bytes()
+        if output is not None:
+            _write(output.file, document)
+            output.commit()
+    print(document.decode("utf-8"), end="")
+
+
+def _inspect_s3_safetensors_receipt(args):
+    from .safetensors_receipt import _read_receipt
+
+    receipt, digest = _read_receipt(args.receipt, args.receipt_sha256)
     print(
         json.dumps(
             {
-                **asdict(result),
-                "index_version_uri": result.index_version_uri,
-                "reused_shards": result.reused_shards,
-                "shard_identities": {
-                    name: asdict(identity)
-                    for name, identity in result.shard_identities.items()
-                },
+                "receipt_sha256": digest,
+                "index_version_uri": receipt.index_version_uri,
+                "index_sha256": receipt.index.sha256,
+                "shard_count": len(receipt.shards),
+                "tensor_count": len(receipt.tensor_sha256),
             }
         )
+    )
+
+
+def _restore_s3_safetensors(args):
+    from .safetensors_receipt import restore_s3_safetensors
+
+    restore_s3_safetensors(
+        args.receipt,
+        args.destination,
+        names=args.names or None,
+        expected_receipt_sha256=args.receipt_sha256,
+        timeout=args.timeout,
+        compression=args.compression,
+        encryption_key=_key_file(args.key_file, output=args.destination),
     )
 
 
@@ -648,6 +707,29 @@ def main(argv=None):
     _key_option(pack)
     pack.set_defaults(run=_pack)
 
+    catalog = commands.add_parser(
+        "build-replica-manifest",
+        help="hash the physical blocks of a native archive",
+    )
+    catalog.add_argument("source", type=Path)
+    catalog.add_argument("manifest", type=Path)
+    catalog.add_argument("--chunk-bytes", type=int, default=1 << 20)
+    catalog.set_defaults(run=_build_replica_manifest)
+
+    replica = commands.add_parser(
+        "replicate-archive",
+        help="resume a native archive copy from a pinned manifest",
+    )
+    replica.add_argument("source")
+    replica.add_argument("destination", type=Path)
+    replica.add_argument("manifest", type=Path)
+    replica.add_argument("--manifest-sha256", required=True)
+    transport = replica.add_mutually_exclusive_group()
+    transport.add_argument("--http", action="store_true")
+    transport.add_argument("--s3", action="store_true")
+    _timeout_option(replica)
+    replica.set_defaults(run=_replicate_archive)
+
     legacy = commands.add_parser(
         "import-legacy", help="migrate an upstream Tensorizer 2.x checkpoint"
     )
@@ -777,7 +859,33 @@ def main(argv=None):
         "--max-shard-bytes", type=int, required=True
     )
     publish_safetensors.add_argument("--plaintext-output", action="store_true")
+    publish_safetensors.add_argument(
+        "--receipt", type=Path, help="save the versioned receipt atomically"
+    )
     publish_safetensors.set_defaults(run=_publish_s3_safetensors)
+
+    inspect_receipt = commands.add_parser(
+        "inspect-s3-safetensors-receipt",
+        help="verify a Safetensors publication receipt offline",
+    )
+    inspect_receipt.add_argument("receipt", type=Path)
+    inspect_receipt.add_argument("--receipt-sha256")
+    inspect_receipt.set_defaults(run=_inspect_s3_safetensors_receipt)
+
+    restore_safetensors = commands.add_parser(
+        "restore-s3-safetensors",
+        help="restore exact receipt-pinned tensors from S3 to a native archive",
+    )
+    restore_safetensors.add_argument("receipt", type=Path)
+    restore_safetensors.add_argument("destination", type=Path)
+    restore_safetensors.add_argument("names", nargs="*")
+    restore_safetensors.add_argument("--receipt-sha256")
+    restore_safetensors.add_argument(
+        "--compression", choices=CODECS, default="raw"
+    )
+    _timeout_option(restore_safetensors)
+    _key_option(restore_safetensors)
+    restore_safetensors.set_defaults(run=_restore_s3_safetensors)
 
     row_index = commands.add_parser(
         "build-row-index",

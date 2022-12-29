@@ -831,3 +831,30 @@ def test_remote_header_overflow_fails_before_payload(storage_server):
         with pytest.raises(ArchiveError, match="length|bounds|overflow"):
             reader.read("overflow")
     assert len(_parts(storage_server, FIRST)) == 3
+
+
+def test_http_byte_iterator_bounds_payload_and_rechecks_changed_etag(
+    storage_server, official_checkpoint
+):
+    values, _, anchor = official_checkpoint
+    raw = values["weight"].numpy().tobytes()
+    with RemoteSafetensorsIndexReader(
+        storage_server.index,
+        http=True,
+        expected_index_sha256=anchor,
+        tensor_sha256={"weight": hashlib.sha256(raw).hexdigest()},
+    ) as reader:
+        reader.info("weight")
+        storage_server.requests.clear()
+        iterator = reader.iter_bytes("weight", chunk_bytes=12)
+        assert next(iterator) == raw[:12]
+        iterator.close()
+        start, _ = _extent(storage_server.objects[FIRST].data, "weight")
+        assert [request[:2] for request in _parts(storage_server, FIRST)] == [
+            (0, 0),  # Opening the HTTP cursor probes range support.
+            (start, start + 11),
+        ]
+        assert b"".join(reader.iter_bytes("weight", chunk_bytes=12)) == raw
+        storage_server.objects[FIRST].etag = '"later-etag"'
+        with pytest.raises(IntegrityError, match="changed"):
+            next(reader.iter_bytes("weight", chunk_bytes=12))

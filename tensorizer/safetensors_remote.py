@@ -182,8 +182,12 @@ class RemoteSafetensorsIndexReader(Mapping):
         s3_client=None,
         timeout=DEFAULT_HTTP_TIMEOUT,
         expected_index_sha256=None,
+        expected_index_etag=None,
+        expected_index_size=None,
         shard_identities=None,
+        shard_sizes=None,
         tensor_sha256=None,
+        require_complete_pins=False,
         max_index_bytes=MAX_INDEX_BYTES,
         max_header_bytes=MAX_INDEX_BYTES,
         max_total_header_bytes=_MAX_TOTAL_HEADERS,
@@ -218,6 +222,7 @@ class RemoteSafetensorsIndexReader(Mapping):
         self._s3 = bool(s3)
         self._lock = threading.RLock()
         self._shards = {}
+        self._streams = set()
         self._shard_strings = None
         self._admitted_payload = 0
         scheme, authority, parent = _manifest_location(index, s3)
@@ -227,6 +232,29 @@ class RemoteSafetensorsIndexReader(Mapping):
         )
         if expected_index_sha256 is not None:
             expected_index_sha256 = _fingerprint(expected_index_sha256)
+        if expected_index_etag is not None:
+            expected_index_etag = strong_etag(
+                expected_index_etag, "Expected Safetensors index identity"
+            )
+        if expected_index_size is not None and (
+            type(expected_index_size) is not int
+            or not 2 <= expected_index_size <= MAX_INDEX_BYTES
+        ):
+            raise ValueError("Invalid expected Safetensors index size")
+        if require_complete_pins and any(
+            pin is None
+            for pin in (
+                expected_index_sha256,
+                expected_index_etag,
+                expected_index_size,
+                shard_identities,
+                shard_sizes,
+                tensor_sha256,
+            )
+        ):
+            raise ValueError(
+                "Complete Safetensors pins require index, shard, and tensor identities"
+            )
         with ExitStack() as resources:
             if s3:
                 client, _, _ = _open_s3_client(timeout, s3_client)
@@ -239,6 +267,16 @@ class RemoteSafetensorsIndexReader(Mapping):
                 self._connect = partial(HTTPRangeFile, timeout=timeout)
             with self._cursor(index) as file:
                 length = file.seek(0, os.SEEK_END)
+                if (
+                    expected_index_size is not None
+                    and length != expected_index_size
+                ) or (
+                    expected_index_etag is not None
+                    and file._etag != expected_index_etag
+                ):
+                    raise IntegrityError(
+                        "Remote Safetensors index does not match its expected identity"
+                    )
                 if not 2 <= length <= index_limit:
                     raise ArchiveError(
                         "Remote Safetensors index exceeds its configured size bounds"
@@ -263,7 +301,16 @@ class RemoteSafetensorsIndexReader(Mapping):
                 for path in self._sources
             }
             self._expected_shards = self._shard_pins(shard_identities)
+            self._expected_sizes = self._size_pins(shard_sizes)
             self._digests = self._tensor_pins(tensor_sha256)
+            if require_complete_pins and (
+                self._expected_shards.keys() != self._paths.keys()
+                or self._expected_sizes.keys() != self._paths.keys()
+                or self._digests.keys() != self._weights.keys()
+            ):
+                raise IntegrityError(
+                    "Safetensors receipt does not cover every index member and tensor"
+                )
             self._resources = resources.pop_all()
 
     def _shard_pins(self, identities):
@@ -302,6 +349,27 @@ class RemoteSafetensorsIndexReader(Mapping):
             name: _fingerprint(digest) for name, digest in checksums.items()
         }
 
+    def _size_pins(self, sizes):
+        if sizes is None:
+            return {}
+        if not isinstance(sizes, Mapping):
+            raise TypeError(
+                "Expected a mapping of Safetensors shard paths to sizes"
+            )
+        result = {}
+        for name, size in sizes.items():
+            path = _shard_path(name)
+            if (
+                path not in self._paths
+                or type(size) is not int
+                or not 8 <= size <= MAX_OFFSET
+            ):
+                raise ValueError(
+                    f"Invalid expected Safetensors shard size for {name!r}"
+                )
+            result[path] = size
+        return result
+
     @contextmanager
     def _cursor(self, uri):
         with closing(self._connect(uri)) as original:
@@ -313,7 +381,9 @@ class RemoteSafetensorsIndexReader(Mapping):
                 yield original
 
     @contextmanager
-    def _open_shard(self, path, expected=None, expected_size=None):
+    def _open_shard(
+        self, path, expected=None, expected_size=None, *, pinned=False
+    ):
         uri = self._paths[path]
         if expected is not None and expected.version_id is not None:
             uri += "?versionId=" + quote(expected.version_id, safe="")
@@ -332,11 +402,13 @@ class RemoteSafetensorsIndexReader(Mapping):
                 raise IntegrityError(
                     f"Remote Safetensors shard {'/'.join(path)!r} changed from its expected identity"
                 )
-            if expected_size is not None and (
-                expected_size != size or expected != actual
-            ):
+            if pinned and (expected_size != size or expected != actual):
                 raise IntegrityError(
                     f"Remote Safetensors shard {'/'.join(path)!r} changed after its header was read"
+                )
+            if expected_size is not None and size != expected_size:
+                raise IntegrityError(
+                    f"Remote Safetensors shard {'/'.join(path)!r} does not match its expected size"
                 )
             file.seek(0)
             yield file, actual, size
@@ -351,7 +423,9 @@ class RemoteSafetensorsIndexReader(Mapping):
                 raise IntegrityError(
                     f"Expected Safetensors identity is missing for {'/'.join(path)!r}"
                 )
-        with self._open_shard(path, expected) as (file, identity, size):
+        with self._open_shard(
+            path, expected, self._expected_sizes.get(path)
+        ) as (file, identity, size):
             records, strings, start = _read_header(
                 file,
                 size,
@@ -421,6 +495,39 @@ class RemoteSafetensorsIndexReader(Mapping):
         """Materialize one tensor without fetching other tensor payloads."""
         return self.load_state_dict((name,))[name]
 
+    def iter_bytes(self, name, *, chunk_bytes=CHUNK_BYTES):
+        """Yield bounded wire bytes. Exhaust the iterator to verify its digest."""
+        chunk_bytes = _chunk_size(chunk_bytes)
+        with ExitStack() as resources:
+            with self._lock:
+                self._select((name,))
+                path = self._weights[name]
+                shard = self._shards[path]
+                file, _, _ = resources.enter_context(
+                    self._open_shard(
+                        path, shard.identity, shard.size, pinned=True
+                    )
+                )
+                self._streams.add(resources)
+            try:
+                chunks = self._tensor_chunks(
+                    file, shard, name, chunk_bytes=chunk_bytes
+                )
+                while True:
+                    with self._lock:
+                        if self._resources is None:
+                            raise ValueError(
+                                "Remote Safetensors index reader is closed"
+                            )
+                        chunk = next(chunks, None)
+                    if chunk is None:
+                        break
+                    yield chunk
+            finally:
+                with self._lock:
+                    self._streams.discard(resources)
+                    resources.close()
+
     def info(self, name):
         """Return a chosen tensor's checked shape, dtype, byte count and optional digest."""
         with self._lock:
@@ -440,7 +547,7 @@ class RemoteSafetensorsIndexReader(Mapping):
     def _expected_tensor_digest(self, name):
         return None if self._digests is None else self._digests.get(name)
 
-    def _tensor_chunks(self, file, shard, name):
+    def _tensor_chunks(self, file, shard, name, *, chunk_bytes=CHUNK_BYTES):
         record = shard.records[name]
         expected = self._expected_tensor_digest(name)
         digest = hashlib.sha256() if expected is not None else None
@@ -448,7 +555,7 @@ class RemoteSafetensorsIndexReader(Mapping):
             file,
             shard.start + record.start,
             record.end - record.start,
-            CHUNK_BYTES,
+            chunk_bytes,
         ):
             if digest is not None:
                 digest.update(data)
@@ -480,7 +587,9 @@ class RemoteSafetensorsIndexReader(Mapping):
     def _visit_tensors(self, groups, visit):
         for path, names in groups.items():
             shard = self._shards[path]
-            with self._open_shard(path, shard.identity, shard.size) as (
+            with self._open_shard(
+                path, shard.identity, shard.size, pinned=True
+            ) as (
                 file,
                 _,
                 _,
@@ -606,7 +715,9 @@ class RemoteSafetensorsIndexReader(Mapping):
                     selected, key=self._weights.__getitem__
                 ):
                     shard = self._shards[path]
-                    with self._open_shard(path, shard.identity, shard.size) as (
+                    with self._open_shard(
+                        path, shard.identity, shard.size, pinned=True
+                    ) as (
                         file,
                         _,
                         _,
@@ -628,8 +739,12 @@ class RemoteSafetensorsIndexReader(Mapping):
     def close(self):
         with self._lock:
             if self._resources is not None:
-                self._resources.close()
+                resources = self._resources
                 self._resources = None
+                for stream in self._streams:
+                    resources.callback(stream.close)
+                self._streams.clear()
+                resources.close()
 
     def __enter__(self):
         return self
