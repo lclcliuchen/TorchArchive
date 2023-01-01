@@ -206,6 +206,27 @@ The catalog uses 1 MiB blocks by default. `--chunk-bytes` accepts 4096 through
 can be copied without the encryption key. Use the key with `ArchiveReader`
 to load or verify the replicated tensor payloads.
 
+### Replicate into a versioned S3 bucket
+
+```sh
+tensorizer replicate-archive-to-s3 https://mirror.example/model.tze \
+  s3://model-registry/model.tze model.replica --http \
+  --manifest-sha256 "$REPLICA_MANIFEST_SHA256"
+```
+
+The S3 destination bucket must have versioning enabled. Each transfer verifies
+the catalog blocks while staging one request body or multipart part at a time.
+The publisher checks the complete archive digest before the conditional commit
+and verifies the exact returned version by reading it back. The destination
+defaults to create-only. An existing version with matching bytes can be
+verified and reused. Supply `--if-match` with the current ETag to replace it.
+
+On a pre-commit failure or cancellation, the publisher aborts an active
+multipart upload. If S3's commit response is lost, it checks the current
+version against the catalog before returning a result. Rerunning an aborted
+multipart transfer starts a new upload. The local replica command retains
+its verified prefix across interruptions.
+
 ## Repack an archive
 
 `repack_archive` selects tensors or changes their compression without allocating
@@ -1001,6 +1022,35 @@ aborted. If S3 accepts the index write and readback fails, the API reports
 the verification failure so the caller can reconcile the destination.
 Publishing from a protected native archive requires `--key-file` and
 `--plaintext-output` to authorize a standard Safetensors export.
+
+#### Verify remote Safetensors row slices
+
+Build a row catalog once for tensors that are often read in slices. Catalog
+construction reads each named tensor in full and verifies its SHA-256 from the
+receipt. Keep the printed catalog fingerprint with the publication receipt in
+a trusted channel.
+
+```sh
+tensorizer build-safetensors-row-catalog model.receipt.json model.rows \
+  embedding.weight --block-bytes 65536 --receipt-sha256 "$TRUSTED_RECEIPT_SHA256"
+tensorizer read-safetensors-rows model.receipt.json model.rows embedding.tza \
+  embedding.weight 128 256 --catalog-sha256 "$TRUSTED_CATALOG_SHA256"
+```
+
+The read checks the index digest, exact Safetensors wire header, tensor offsets,
+and SHA-256 for every block that intersects the half-open row interval. It
+fetches the whole intersecting blocks, then copies only the requested rows.
+The publication receipt pins the exact S3 versions. With
+`--http`, pass an HTTP(S) index URL as the first argument. The same catalog
+works on a byte-identical mirror with matching index and shard headers.
+
+In Python, borrow an open receipt or HTTP reader with
+`SafetensorsRowReader(checkpoint, "model.rows", expected_sha256=digest)`. Its
+`read_rows("embedding.weight", 128, 256)` returns a contiguous CPU tensor.
+`write_archive` streams the slice and replaces the output only after every
+required block verifies. Catalog and block bounds are limited to 32 MiB and
+1 MiB respectively. A catalog authenticates only the names indexed into it
+and the blocks fetched for a given slice.
 
 ## Create incremental checkpoints
 

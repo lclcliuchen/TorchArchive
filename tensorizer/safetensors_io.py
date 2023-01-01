@@ -185,7 +185,12 @@ def _noninteger_number(_):
 
 
 def _read_header(
-    file, file_size, *, remaining_header_bytes=None, expected_header_sha256=None
+    file,
+    file_size,
+    *,
+    remaining_header_bytes=None,
+    expected_header_sha256=None,
+    include_sha256=False,
 ):
     prefix = _read_exact(file, _HEADER_BYTES.size, "prefix")
     (length,) = _HEADER_BYTES.unpack(prefix)
@@ -204,10 +209,15 @@ def _read_header(
     if not payload_offset <= file_size <= MAX_OFFSET:
         raise ArchiveError("Safetensors header or file size is invalid")
     encoded = _read_exact(file, length, "header")
-    if expected_header_sha256 is not None:
+    fingerprint = None
+    if include_sha256 or expected_header_sha256 is not None:
         digest = hashlib.sha256(prefix)
         digest.update(encoded)
-        if digest.hexdigest() != expected_header_sha256:
+        fingerprint = digest.hexdigest()
+        if (
+            expected_header_sha256 is not None
+            and fingerprint != expected_header_sha256
+        ):
             raise IntegrityError(
                 "Safetensors shard header SHA-256 does not match the expected fingerprint"
             )
@@ -278,7 +288,8 @@ def _read_header(
         end = record.end
     if end != file_size - payload_offset:
         raise ArchiveError("Safetensors data offsets do not cover the payload")
-    return records, metadata, payload_offset
+    result = (records, metadata, payload_offset)
+    return (*result, fingerprint) if include_sha256 else result
 
 
 def _selected_names(records, names):

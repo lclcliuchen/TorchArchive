@@ -8,6 +8,7 @@ import sys
 import threading
 import xml.etree.ElementTree as ET
 from base64 import b64encode
+from contextlib import closing, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -19,12 +20,16 @@ from tensorizer import (
     ArchiveReader,
     IntegrityError,
     S3PublicationCancelled,
+    S3PublicationConflict,
+    build_replica_manifest,
     publish_s3_archive,
+    replicate_archive_to_s3,
     save_state_dict,
 )
 from tensorizer._ranges import MAX_RANGE_BYTES
 from tensorizer._s3_publish import _FileSlice
 from tensorizer.cli import main
+from test_remote_shards import _endpoint as _read_endpoint
 
 boto3 = pytest.importorskip("boto3")
 Config = pytest.importorskip("botocore.config").Config
@@ -53,6 +58,8 @@ class _Endpoint(ThreadingHTTPServer):
         self.commit_conflict = None
         self.embedded_complete_error = False
         self.lost_commit_response = False
+        self.versioning = "Enabled"
+        self.omit_version = False
 
     def store(self, data):
         version = f"version+{len(self.versions) + 1}="
@@ -114,7 +121,9 @@ class _S3Handler(BaseHTTPRequestHandler):
         if self.server.lost_commit_response:
             self.close_connection = True
             return
-        headers = {"ETag": etag, "x-amz-version-id": version}
+        headers = {"ETag": etag}
+        if not getattr(self.server, "omit_version", False):
+            headers["x-amz-version-id"] = version
         if part_count is None:
             self._send(200, **headers, **{"x-amz-checksum-sha256": _sha(data)})
         else:
@@ -229,6 +238,17 @@ class _S3Handler(BaseHTTPRequestHandler):
         )
 
     def do_GET(self):
+        request = urlsplit(self.path)
+        if request.path == "/synthetic-models" and "versioning" in parse_qs(
+            request.query, keep_blank_values=True
+        ):
+            status = getattr(self.server, "versioning", "Enabled")
+            self.server.requests.append(("VERSIONING", status))
+            self._send(
+                200,
+                f"<VersioningConfiguration><Status>{status}</Status></VersioningConfiguration>".encode(),
+            )
+            return
         version = self._query().get("versionId", [self.server.current])[0]
         etag, data = self.server.versions[version]
         start, end = map(
@@ -571,3 +591,330 @@ def test_cli_publish_s3_outputs_verified_identity(
     result = json.loads(capsys.readouterr().out)
     assert result["version_id"] == server.current
     assert result["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _replica_inputs(folder, *, large=False, encrypted=True):
+    key = bytes(range(32)) if encrypted else None
+    source, manifest = folder / "replica-archive", folder / "replica-manifest"
+    values = torch.arange(6 * MIB + 19 if large else 137, dtype=torch.uint8)
+    save_state_dict({"weights": values}, source, encryption_key=key)
+    fingerprint = build_replica_manifest(source, manifest, chunk_bytes=200_000)
+    return source, manifest, {"expected_manifest_sha256": fingerprint}, key
+
+
+def test_s3_replica_put_and_idempotent_reuse_require_a_verified_version(
+    tmp_path, endpoint
+):
+    server, client = endpoint
+    source, manifest, options, key = _replica_inputs(tmp_path)
+    encoded = source.read_bytes()
+    result = replicate_archive_to_s3(
+        source, DESTINATION, manifest, s3_client=client, **options
+    )
+    assert (
+        result.parts == 1 and server.versions[result.version_id][1] == encoded
+    )
+    assert result.sha256 == hashlib.sha256(encoded).hexdigest()
+    assert server.requests.count(("VERSIONING", "Enabled")) == 2
+    assert ("PUT", None, "*", len(encoded)) in server.requests
+    version = quote(result.version_id, safe="")
+    with ArchiveReader(
+        f"{DESTINATION}?versionId={version}",
+        s3=True,
+        s3_client=client,
+        encryption_key=key,
+    ) as reader:
+        assert torch.equal(
+            reader["weights"], torch.arange(137, dtype=torch.uint8)
+        )
+
+    server.requests.clear()
+    source.unlink()
+    reused = replicate_archive_to_s3(
+        source, DESTINATION, manifest, s3_client=client, **options
+    )
+    assert reused.version_id == result.version_id and reused.parts == 0
+    assert all(
+        row[0] not in {"CREATE", "PUT", "PART", "COMPLETE"}
+        for row in server.requests
+    )
+
+
+@pytest.mark.parametrize("source_transport", ["http", "s3"])
+def test_s3_replica_streams_nonaligned_parts_from_pinned_remote_source(
+    tmp_path, endpoint, source_transport, monkeypatch
+):
+    server, client = endpoint
+    source, manifest, options, _ = _replica_inputs(tmp_path, large=True)
+    use_s3 = source_transport == "s3"
+    width = 5 * MIB + 113
+    measured = []
+    body_read = _FileSlice.read
+
+    def observe(body, size=-1):
+        result = body_read(body, size)
+        measured.append((os.fstat(body._file.fileno()).st_size, len(result)))
+        return result
+
+    monkeypatch.setattr(_FileSlice, "read", observe)
+    with _read_endpoint(source, (), s3=use_s3) as (origin, paths, _, _, reads):
+        if use_s3:
+            source_client = boto3.client(
+                "s3",
+                endpoint_url=origin,
+                region_name="us-east-1",
+                aws_access_key_id="synthetic",
+                aws_secret_access_key="synthetic",
+                config=Config(s3={"addressing_style": "path"}, proxies={}),
+            )
+            location = "s3://" + paths[0].lstrip("/") + "?versionId=version-0"
+        else:
+            source_client = None
+            location = origin + paths[0]
+        with closing(source_client) if use_s3 else nullcontext():
+            result = replicate_archive_to_s3(
+                location,
+                DESTINATION,
+                manifest,
+                http=not use_s3,
+                s3=use_s3,
+                source_s3_client=source_client,
+                s3_client=client,
+                multipart_threshold=1,
+                part_size=width,
+                **options,
+            )
+        assert sum(row[4] for row in reads) == source.stat().st_size + (
+            0 if use_s3 else 1
+        )
+        assert all(row[3] for row in reads if row[4] > 1)
+
+    encoded = source.read_bytes()
+    assert (
+        result.parts == 2 and server.versions[result.version_id][1] == encoded
+    )
+    assert result.sha256 == hashlib.sha256(encoded).hexdigest()
+    assert [
+        (row[1], row[2]) for row in server.requests if row[0] == "PART"
+    ] == [(1, width), (2, len(encoded) - width)]
+    assert measured and max(size for size, _ in measured) == width
+    assert max(length for _, length in measured) <= MAX_RANGE_BYTES
+    assert ("COMPLETE", None, "*") in server.requests and not server.uploads
+
+
+@pytest.mark.parametrize(
+    ("failure", "error", "message"),
+    [
+        ("changed_bytes", IntegrityError, "source block.*SHA-256"),
+        (
+            "wrong_complete_digest",
+            IntegrityError,
+            "source failed complete SHA-256",
+        ),
+        (
+            "source_revision",
+            IntegrityError,
+            "source changed during replication",
+        ),
+        ("versioning_suspended", ArchiveError, "enabled bucket versioning"),
+        ("cancelled", S3PublicationCancelled, "publication was cancelled"),
+        ("bad_part_receipt", IntegrityError, "part 1 SHA-256 did not verify"),
+    ],
+)
+def test_s3_replica_aborts_unverified_multipart_before_replacing_destination(
+    tmp_path, endpoint, failure, error, message
+):
+    server, client = endpoint
+    source, manifest, options, _ = _replica_inputs(tmp_path, large=True)
+    previous, etag = server.store(b"previous destination")
+    cancel = threading.Event()
+    if failure == "changed_bytes":
+        with source.open("r+b") as file:
+            file.seek(-19, os.SEEK_END)
+            data = file.read(1)
+            file.seek(-1, os.SEEK_CUR)
+            file.write(bytes((data[0] ^ 1,)))
+    elif failure == "wrong_complete_digest":
+        catalog = manifest.read_bytes()
+        changed = catalog[:-1] + bytes((catalog[-1] ^ 1,))
+        manifest.write_bytes(changed)
+        options["expected_manifest_sha256"] = hashlib.sha256(
+            changed
+        ).hexdigest()
+    elif failure == "source_revision":
+        old = source.stat()
+        server.on_part = lambda: os.utime(
+            source, ns=(old.st_atime_ns, old.st_mtime_ns + 1_000_000_000)
+        )
+    elif failure == "versioning_suspended":
+        server.on_part = lambda: setattr(server, "versioning", "Suspended")
+    elif failure == "cancelled":
+        server.on_part = cancel.set
+    else:
+        server.bad_part_checksum = True
+    with pytest.raises(error, match=message):
+        replicate_archive_to_s3(
+            source,
+            DESTINATION,
+            manifest,
+            s3_client=client,
+            if_match=etag,
+            multipart_threshold=1,
+            part_size=5 * MIB,
+            cancel=cancel,
+            **options,
+        )
+    assert server.current == previous and len(server.versions) == 1
+    assert [row[0] for row in server.requests].count("ABORT") == 1
+    assert (
+        all(row[0] != "COMPLETE" for row in server.requests)
+        and not server.uploads
+    )
+
+
+def test_s3_replica_bucket_versioning_and_existing_object_conflict(
+    tmp_path, endpoint
+):
+    server, client = endpoint
+    source, manifest, options, _ = _replica_inputs(tmp_path)
+    server.versioning = "Suspended"
+    with pytest.raises(ArchiveError, match="enabled bucket versioning"):
+        replicate_archive_to_s3(
+            source, DESTINATION, manifest, s3_client=client, **options
+        )
+    assert server.requests == [("VERSIONING", "Suspended")]
+    server.versioning = "Enabled"
+
+    existing, etag = server.store(b"different current object")
+    with pytest.raises(S3PublicationConflict, match="different length"):
+        replicate_archive_to_s3(
+            source, DESTINATION, manifest, s3_client=client, **options
+        )
+    with pytest.raises(
+        S3PublicationConflict, match="destination condition failed"
+    ):
+        replicate_archive_to_s3(
+            source,
+            DESTINATION,
+            manifest,
+            s3_client=client,
+            if_match='"stale"',
+            **options,
+        )
+    assert server.current == existing
+    result = replicate_archive_to_s3(
+        source,
+        DESTINATION,
+        manifest,
+        s3_client=client,
+        if_match=etag,
+        **options,
+    )
+    assert server.current == result.version_id and len(server.versions) == 2
+    assert ("PUT", etag, None, source.stat().st_size) in server.requests
+
+
+def test_s3_replica_reconciles_a_lost_commit_without_a_second_write(
+    tmp_path, endpoint
+):
+    server, client = endpoint
+    source, manifest, options, _ = _replica_inputs(tmp_path, large=True)
+    server.lost_commit_response = True
+    result = replicate_archive_to_s3(
+        source,
+        DESTINATION,
+        manifest,
+        s3_client=client,
+        multipart_threshold=1,
+        part_size=5 * MIB,
+        **options,
+    )
+    assert result.version_id == server.current and result.parts == 0
+    assert server.versions[server.current][1] == source.read_bytes()
+    assert [row[0] for row in server.requests].count("COMPLETE") == 1
+    assert not server.uploads
+
+
+def test_s3_replica_reuses_identical_concurrent_create_and_aborts_its_upload(
+    tmp_path, endpoint
+):
+    server, client = endpoint
+    source, manifest, options, _ = _replica_inputs(tmp_path, large=True)
+    encoded = source.read_bytes()
+
+    def win_race():
+        if server.current is None:
+            server.store(encoded)
+
+    server.on_part = win_race
+    result = replicate_archive_to_s3(
+        source,
+        DESTINATION,
+        manifest,
+        s3_client=client,
+        multipart_threshold=1,
+        part_size=5 * MIB,
+        **options,
+    )
+    assert result.version_id == server.current and result.parts == 0
+    assert len(server.versions) == 1 and not server.uploads
+    assert [row[0] for row in server.requests].count("ABORT") == 1
+
+
+def test_s3_replica_aborts_when_pinned_http_source_changes_after_the_first_part(
+    tmp_path, endpoint
+):
+    server, client = endpoint
+    source, manifest, options, _ = _replica_inputs(tmp_path, large=True)
+    previous, etag = server.store(b"previous destination")
+    with _read_endpoint(source, ()) as (origin, paths, _, faults, _):
+        server.on_part = lambda: faults.__setitem__(paths[0], "revision")
+        with pytest.raises(IntegrityError, match="HTTP archive changed"):
+            replicate_archive_to_s3(
+                origin + paths[0],
+                DESTINATION,
+                manifest,
+                http=True,
+                s3_client=client,
+                if_match=etag,
+                multipart_threshold=1,
+                part_size=5 * MIB,
+                **options,
+            )
+    assert server.current == previous and len(server.versions) == 1
+    assert [row[0] for row in server.requests].count("PART") == 1
+    assert [row[0] for row in server.requests].count("ABORT") == 1
+    assert all(row[0] != "COMPLETE" for row in server.requests)
+
+
+def test_s3_replica_refuses_missing_acknowledged_version_id(tmp_path, endpoint):
+    server, client = endpoint
+    source, manifest, options, _ = _replica_inputs(tmp_path)
+    server.omit_version = True
+    with pytest.raises(IntegrityError, match="non-null object version"):
+        replicate_archive_to_s3(
+            source, DESTINATION, manifest, s3_client=client, **options
+        )
+    assert all(row[0] != "GET" for row in server.requests)
+    assert server.versions[server.current][1] == source.read_bytes()
+
+
+def test_s3_replica_cli_uses_authenticated_catalog(
+    tmp_path, endpoint, monkeypatch, capsys
+):
+    server, client = endpoint
+    source, manifest, options, _ = _replica_inputs(tmp_path, encrypted=False)
+    monkeypatch.setattr(boto3, "client", lambda *args, **kwargs: client)
+    main(
+        [
+            "replicate-archive-to-s3",
+            str(source),
+            DESTINATION,
+            str(manifest),
+            "--manifest-sha256",
+            options["expected_manifest_sha256"],
+        ]
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert result["version_id"] == server.current
+    assert result["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()

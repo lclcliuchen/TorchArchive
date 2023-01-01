@@ -278,13 +278,12 @@ def _open_source(source, http, s3, s3_client, timeout):
             )
 
 
-def _transfer(stream, stage, catalog, start, cancel):
+def _verified_source_blocks(stream, catalog, start, cancel):
     if stream.seek(0, os.SEEK_END) != catalog.size:
         raise IntegrityError(
             "Replica source length disagrees with its manifest"
         )
     stream.seek(start)
-    last_sync = start
     for offset, width, digest in catalog.blocks(start):
         _cancel_if_requested(cancel)
         data = _read_exact(stream, width)
@@ -292,8 +291,14 @@ def _transfer(stream, stage, catalog, start, cancel):
             raise IntegrityError(
                 f"Replica source block at byte {offset} failed SHA-256 verification"
             )
+        yield data
+
+
+def _transfer(stream, stage, catalog, start, cancel):
+    end = last_sync = start
+    for data in _verified_source_blocks(stream, catalog, start, cancel):
         _write(stage, data)
-        end = offset + width
+        end += len(data)
         if end - last_sync >= _SYNC_BYTES:
             os.fsync(stage.fileno())
             last_sync = end
@@ -325,6 +330,14 @@ def _verify_stage(stage, catalog, cancel):
     return initial
 
 
+def _source_location(source, http, s3, s3_client):
+    if http and s3:
+        raise ValueError("Choose one replica source transport")
+    if s3_client is not None and not s3:
+        raise ValueError("An S3 client requires S3 replica source transport")
+    return source if http or s3 else Path(source)
+
+
 def replicate_archive(
     source,
     destination,
@@ -339,10 +352,7 @@ def replicate_archive(
 ):
     """Verify, resume, and atomically publish an exact native archive replica."""
     _validate_cancel(cancel)
-    if http and s3:
-        raise ValueError("Choose one replica source transport")
-    if s3_client is not None and not s3:
-        raise ValueError("An S3 client requires S3 replica source transport")
+    source = _source_location(source, http, s3, s3_client)
     destination, manifest = Path(destination), Path(manifest)
     name = _stage_name(destination)
     stage_path = destination.with_name(name)
@@ -350,7 +360,6 @@ def replicate_archive(
     _separate_paths(manifest, stage_path)
     _separate_paths(destination, stage_path)
     if not http and not s3:
-        source = Path(source)
         _separate_paths(source, destination)
         _separate_paths(source, stage_path)
     catalog = _read_catalog(manifest, expected_manifest_sha256)

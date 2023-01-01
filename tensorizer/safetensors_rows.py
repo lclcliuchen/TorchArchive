@@ -1,0 +1,357 @@
+"""Verify selected first-axis ranges from indexed Safetensors checkpoints."""
+
+import hashlib
+import json
+import struct
+import sys
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+
+from ._ranges import MAX_RANGE_BYTES
+from .archive import ArchiveWriter, _AtomicFile, _separate_paths, _write
+from .format import (
+    DTYPES,
+    MAX_INDEX_BYTES,
+    MAX_OFFSET,
+    ArchiveError,
+    IntegrityError,
+    _no_duplicate_fields,
+)
+from .rows import _DigestWriter, _page_bytes, _row_index
+from .safetensors_index import _fingerprint, _shard_path
+from .safetensors_io import (
+    _header_integer,
+    _name,
+    _noninteger_number,
+    _open_local,
+    _read_exact,
+    _verify_source,
+)
+from .safetensors_remote import RemoteSafetensorsIndexReader
+
+_MAGIC = b"TZSFROW\x01"
+_HEADER = struct.Struct("<8sI")
+_DIGEST_BYTES = hashlib.sha256().digest_size
+
+
+@dataclass(frozen=True, slots=True)
+class _Location:
+    member: str
+    header_sha256: str
+    offset: int
+    nbytes: int
+
+
+def _require_reader(reader):
+    if not isinstance(reader, RemoteSafetensorsIndexReader):
+        raise TypeError("Expected a remote Safetensors index reader")
+
+
+def _block_count(nbytes, block_bytes):
+    return (nbytes + block_bytes - 1) // block_bytes
+
+
+def _wire_location(path, shard, name):
+    record = shard.records[name]
+    if not record.shape:
+        raise ArchiveError(f"Safetensors tensor {name!r} has no row axis")
+    return _Location(
+        "/".join(path),
+        shard.header_sha256,
+        shard.start + record.start,
+        record.end - record.start,
+    )
+
+
+def build_safetensors_row_catalog(
+    reader, destination, *, names, block_bytes=MAX_RANGE_BYTES
+):
+    """Build an anchored catalog from fully verified remote tensor payloads."""
+    _require_reader(reader)
+    block_bytes = _page_bytes(block_bytes)
+    with reader._lock:
+        if not reader._index_pinned:
+            raise IntegrityError(
+                "Catalog construction needs a trusted Safetensors index digest"
+            )
+        selected, groups = reader._select(names)
+        if not selected:
+            raise ArchiveError(
+                "A Safetensors row catalog needs at least one tensor"
+            )
+        if any(
+            reader._expected_shards is None
+            or reader._expected_shards[path].header_sha256 is None
+            for path in groups
+        ) or any(
+            reader._expected_tensor_digest(name) is None for name in selected
+        ):
+            raise IntegrityError(
+                "Catalog construction needs trusted shard-header and tensor digests"
+            )
+
+        locations = {}
+        for name in sorted(selected):
+            path = reader._weights[name]
+            locations[name] = _wire_location(path, reader._shards[path], name)
+        manifest = {
+            "index_sha256": reader._index_sha256,
+            "block_bytes": block_bytes,
+            "tensors": {
+                name: [obj.member, obj.header_sha256, obj.offset, obj.nbytes]
+                for name, obj in locations.items()
+            },
+        }
+        document = json.dumps(
+            manifest, ensure_ascii=True, separators=(",", ":")
+        ).encode("ascii")
+        count = sum(
+            _block_count(item.nbytes, block_bytes)
+            for item in locations.values()
+        )
+        if (
+            _HEADER.size + len(document) + count * _DIGEST_BYTES
+            > MAX_INDEX_BYTES
+        ):
+            raise ArchiveError("Safetensors row catalog exceeds the size limit")
+
+        with _AtomicFile(destination) as output:
+            writer = _DigestWriter(output.file)
+            _write(writer, _HEADER.pack(_MAGIC, len(document)))
+            _write(writer, document)
+            for name, location in locations.items():
+                size = 0
+                with closing(
+                    reader.iter_bytes(name, chunk_bytes=block_bytes)
+                ) as blocks:
+                    for block in blocks:
+                        if len(block) != min(
+                            block_bytes, location.nbytes - size
+                        ):
+                            raise IntegrityError(
+                                f"Unexpected Safetensors block width for {name!r}"
+                            )
+                        _write(writer, hashlib.sha256(block).digest())
+                        size += len(block)
+                if size != location.nbytes:
+                    raise IntegrityError(
+                        f"Truncated Safetensors tensor {name!r}"
+                    )
+            output.commit()
+        return writer.digest.hexdigest()
+
+
+def _read_catalog(path, expected_sha256):
+    expected_sha256 = _fingerprint(expected_sha256)
+    file, initial = _open_local(path)
+    with file:
+        if not _HEADER.size < initial.st_size <= MAX_INDEX_BYTES:
+            raise ArchiveError(
+                "Safetensors row catalog is outside the size limit"
+            )
+        data = _read_exact(file, initial.st_size, "row catalog")
+        _verify_source(file, path, initial)
+    if hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise IntegrityError(
+            "Safetensors row catalog SHA-256 does not match the trusted fingerprint"
+        )
+
+    magic, length = _HEADER.unpack_from(data)
+    tables = _HEADER.size + length
+    if magic != _MAGIC or not _HEADER.size < tables <= len(data):
+        raise ArchiveError("Invalid Safetensors row catalog format")
+    try:
+        manifest = json.loads(
+            data[_HEADER.size : tables].decode("utf-8"),
+            object_pairs_hook=_no_duplicate_fields,
+            parse_int=_header_integer,
+            parse_float=_noninteger_number,
+            parse_constant=_noninteger_number,
+        )
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
+        raise ArchiveError(
+            "Invalid Safetensors row catalog metadata"
+        ) from error
+    if not isinstance(manifest, dict) or manifest.keys() != {
+        "index_sha256",
+        "block_bytes",
+        "tensors",
+    }:
+        raise ArchiveError("Invalid Safetensors row catalog fields")
+    fingerprint = _fingerprint(manifest["index_sha256"])
+    block_bytes = _page_bytes(manifest["block_bytes"])
+    members = manifest["tensors"]
+    if not isinstance(members, dict) or not members:
+        raise ArchiveError(
+            "A Safetensors row catalog needs at least one tensor"
+        )
+
+    locations = {}
+    for name, item in members.items():
+        _name(name)
+        if not isinstance(item, list) or len(item) != 4:
+            raise ArchiveError(
+                "Invalid Safetensors row catalog tensor descriptor"
+            )
+        member, header, offset, nbytes = item
+        _shard_path(member)
+        if (
+            type(offset) is not int
+            or type(nbytes) is not int
+            or not 8 <= offset <= MAX_OFFSET
+            or not 0 <= nbytes <= MAX_OFFSET - offset
+        ):
+            raise ArchiveError("Invalid Safetensors row catalog tensor extent")
+        locations[name] = (
+            _Location(member, _fingerprint(header), offset, nbytes),
+            tables,
+        )
+        tables += _block_count(nbytes, block_bytes) * _DIGEST_BYTES
+        if tables > len(data):
+            raise ArchiveError("Truncated Safetensors row catalog block table")
+    if tables != len(data):
+        raise ArchiveError("Safetensors row catalog has trailing data")
+    return fingerprint, block_bytes, locations, data
+
+
+class SafetensorsRowReader:
+    """Borrow a remote reader and verify only the blocks used by a row slice."""
+
+    def __init__(self, reader, catalog, *, expected_sha256):
+        _require_reader(reader)
+        self._catalog = Path(catalog)
+        fingerprint, self._block_bytes, self._locations, self._data = (
+            _read_catalog(self._catalog, expected_sha256)
+        )
+        with reader._lock:
+            if reader._resources is None:
+                raise ValueError("Remote Safetensors index reader is closed")
+            if fingerprint != reader._index_sha256:
+                raise IntegrityError(
+                    "Safetensors row catalog belongs to a different index"
+                )
+            if self._locations.keys() - reader._weights.keys():
+                raise IntegrityError(
+                    "Safetensors row catalog names disagree with the index"
+                )
+        self._reader = reader
+
+    def _selection(self, name, start, stop):
+        location, table = self._locations[name]
+        reader = self._reader
+        reader._select((name,))
+        path = reader._weights[name]
+        shard = reader._shards[path]
+        record = shard.records[name]
+        if location != _wire_location(path, shard, name):
+            raise IntegrityError(
+                f"Safetensors row catalog header or extent mismatch for {name!r}"
+            )
+        first, last = _row_index(start), _row_index(stop)
+        if not 0 <= first <= last <= record.shape[0]:
+            raise ValueError(
+                f"Safetensors row bounds must be between 0 and {record.shape[0]} in order"
+            )
+        row_bytes = location.nbytes // record.shape[0] if record.shape[0] else 0
+        shape = (last - first, *record.shape[1:])
+        return (
+            record.dtype,
+            shape,
+            (last - first) * row_bytes,
+            self._blocks(
+                name,
+                path,
+                shard,
+                location,
+                table,
+                first * row_bytes,
+                last * row_bytes,
+            ),
+        )
+
+    def _blocks(self, name, path, shard, location, table, start, stop):
+        if start == stop:
+            return
+        reader = self._reader
+        width = self._block_bytes
+        with reader._open_shard(
+            path, shard.identity, shard.size, pinned=True
+        ) as (file, _, _):
+            for block in range(start // width, (stop - 1) // width + 1):
+                offset = block * width
+                size = min(width, location.nbytes - offset)
+                file.seek(location.offset + offset)
+                data = _read_exact(file, size, "row block")
+                digest = table + block * _DIGEST_BYTES
+                if (
+                    hashlib.sha256(data).digest()
+                    != self._data[digest : digest + _DIGEST_BYTES]
+                ):
+                    raise IntegrityError(
+                        f"Safetensors tensor {name!r} row block {block} failed SHA-256 verification"
+                    )
+                left, right = max(offset, start), min(offset + size, stop)
+                yield memoryview(data)[left - offset : right - offset]
+
+    def read_rows(self, name, start, stop):
+        """Return verified rows in a contiguous CPU tensor."""
+        with self._reader._lock:
+            dtype, shape, nbytes, blocks = self._selection(name, start, stop)
+            if nbytes > min(
+                self._reader._max_tensor_bytes, self._reader._selection_limit
+            ):
+                raise ArchiveError(
+                    "Safetensors row selection exceeds the materialization byte limit"
+                )
+            torch_dtype = getattr(torch, dtype, None)
+            if not isinstance(torch_dtype, torch.dtype):
+                raise ArchiveError(
+                    f"This PyTorch build does not support dtype {dtype!r}"
+                )
+            try:
+                result = torch.empty(shape, dtype=torch_dtype, device="cpu")
+            except (RuntimeError, OverflowError) as error:
+                raise ArchiveError(
+                    f"Cannot allocate Safetensors rows {name!r} with shape {shape}"
+                ) from error
+            if nbytes:
+                raw = result.reshape(-1).view(torch.uint8).numpy()
+                offset = 0
+                with memoryview(raw) as target, closing(blocks):
+                    for data in blocks:
+                        target[offset : offset + len(data)] = data
+                        offset += len(data)
+                lane = DTYPES[dtype][1]
+                if sys.byteorder != "little" and lane > 1:
+                    raw.view(f"u{lane}").byteswap(inplace=True)
+            return result
+
+    def write_archive(
+        self,
+        destination,
+        name,
+        start,
+        stop,
+        *,
+        compression="raw",
+        encryption_key=None,
+    ):
+        """Stream verified rows to a standalone native archive and publish atomically."""
+        destination = Path(destination)
+        _separate_paths(self._catalog, destination)
+        with self._reader._lock:
+            dtype, shape, nbytes, blocks = self._selection(name, start, stop)
+            with (
+                closing(blocks),
+                ArchiveWriter(
+                    destination,
+                    compression=compression,
+                    encryption_key=encryption_key,
+                ) as output,
+            ):
+                output._check_entry(name)
+                output._append(name, dtype, shape, nbytes, blocks)
+        return destination

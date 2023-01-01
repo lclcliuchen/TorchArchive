@@ -5,7 +5,7 @@ import os
 import stat
 import tempfile
 from base64 import b64encode
-from contextlib import closing, nullcontext, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
@@ -46,6 +46,10 @@ class S3PublicationCancelled(ArchiveError):
 
 class S3PublicationConflict(ArchiveError):
     """An S3 object failed a required identity or write condition."""
+
+
+class _S3PublicationUnconfirmed(ArchiveError):
+    """The endpoint may have committed despite a failed response."""
 
 
 def _cancel_if_requested(cancel):
@@ -214,7 +218,7 @@ class _Publisher:
             if operation == "abort_multipart_upload" and code == "NoSuchUpload":
                 return {}
             if operation in _COMMIT and metadata.get("RetryAttempts", 0):
-                raise ArchiveError(
+                raise _S3PublicationUnconfirmed(
                     "S3 could not confirm the publication outcome after an SDK retry"
                 ) from None
             if operation in _COMMIT and (
@@ -225,7 +229,7 @@ class _Publisher:
                     "S3 archive destination condition failed"
                 ) from None
             if operation in _COMMIT and type(status) is int and status >= 500:
-                raise ArchiveError(
+                raise _S3PublicationUnconfirmed(
                     "S3 could not confirm the publication outcome"
                 ) from None
             detail = (
@@ -236,7 +240,7 @@ class _Publisher:
             raise ArchiveError(f"S3 {operation} failed ({detail})") from None
         except self.sdk_error as error:
             if operation in _COMMIT:
-                raise ArchiveError(
+                raise _S3PublicationUnconfirmed(
                     "S3 could not confirm the publication outcome"
                 ) from None
             raise ArchiveError(
@@ -250,6 +254,21 @@ class _Publisher:
         return response
 
     def multipart(self, staged, size, part_size, condition, cancel):
+        @contextmanager
+        def prepare(offset, length):
+            body = _FileSlice(staged, offset, length)
+            digest = hashlib.sha256()
+            while data := body.read(MAX_RANGE_BYTES):
+                _cancel_if_requested(cancel)
+                digest.update(data)
+            body.seek(0)
+            yield body, b64encode(digest.digest()).decode("ascii")
+
+        return self.multipart_parts(size, part_size, condition, cancel, prepare)
+
+    def multipart_parts(
+        self, size, part_size, condition, cancel, prepare, *, before_commit=None
+    ):
         started = self.request(
             "create_multipart_upload",
             ChecksumAlgorithm="SHA256",
@@ -265,21 +284,15 @@ class _Publisher:
             for number, offset in enumerate(range(0, size, part_size), start=1):
                 _cancel_if_requested(cancel)
                 length = min(part_size, size - offset)
-                body = _FileSlice(staged, offset, length)
-                digest = hashlib.sha256()
-                while data := body.read(MAX_RANGE_BYTES):
-                    _cancel_if_requested(cancel)
-                    digest.update(data)
-                checksum = b64encode(digest.digest()).decode("ascii")
-                body.seek(0)
-                part = self.request(
-                    "upload_part",
-                    UploadId=upload_id,
-                    PartNumber=number,
-                    Body=body,
-                    ContentLength=length,
-                    ChecksumSHA256=checksum,
-                )
+                with prepare(offset, length) as (body, checksum):
+                    part = self.request(
+                        "upload_part",
+                        UploadId=upload_id,
+                        PartNumber=number,
+                        Body=body,
+                        ContentLength=length,
+                        ChecksumSHA256=checksum,
+                    )
                 if part.get("ChecksumSHA256") != checksum:
                     raise IntegrityError(
                         f"S3 multipart part {number} SHA-256 did not verify"
@@ -291,6 +304,8 @@ class _Publisher:
                         "ChecksumSHA256": checksum,
                     }
                 )
+            if before_commit is not None:
+                before_commit()
             _cancel_if_requested(cancel)
             response = self.request(
                 "complete_multipart_upload",
@@ -348,11 +363,12 @@ def _verify_object(
         while data := remote.read(MAX_RANGE_BYTES):
             _cancel_if_requested(cancel)
             remote_digest.update(data)
-    if remote_digest.digest() != digest.digest():
+    expected = digest if isinstance(digest, bytes) else digest.digest()
+    if remote_digest.digest() != expected:
         raise IntegrityError(
             "published archive SHA-256 differs from the local archive"
         )
-    return S3Publication(size, digest.hexdigest(), etag, version, parts)
+    return S3Publication(size, expected.hex(), etag, version, parts)
 
 
 def _readback(

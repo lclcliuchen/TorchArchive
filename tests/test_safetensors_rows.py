@@ -1,0 +1,307 @@
+import hashlib
+import json
+import struct
+
+import pytest
+import torch
+
+from tensorizer import (
+    ArchiveError,
+    ArchiveReader,
+    IntegrityError,
+    RemoteSafetensorsIndexReader,
+    SafetensorsRowReader,
+    build_safetensors_row_catalog,
+    load_s3_safetensors_receipt,
+    publish_s3_safetensors,
+    safetensors_remote,
+    save_state_dict,
+)
+from tensorizer.cli import main
+from test_s3_shards import _loopback
+from test_safetensors_publish import INDEX, INDEX_PATH, OBJECT_ROOT
+from test_safetensors_remote import INDEX_NAME, _Object
+from test_safetensors_remote import storage_server as _storage_server
+
+_BLOCK = 4096
+_NAME = "embedding.weight"
+storage_server = _storage_server
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+@pytest.fixture
+def publication(tmp_path):
+    official = pytest.importorskip("safetensors.torch")
+    model = torch.nn.Embedding(32769, 4)
+    with torch.no_grad():
+        values = torch.arange(model.weight.numel()).reshape(model.weight.shape)
+        model.weight.copy_(values / 16)
+    native = tmp_path / "model.tza"
+    save_state_dict(
+        {
+            _NAME: model.weight,
+            "z.empty": torch.empty(0, 5, dtype=torch.bfloat16),
+            "z.empty-width": torch.empty(4, 0),
+            "z.unused": torch.arange(4096, dtype=torch.uint8),
+        },
+        native,
+    )
+    with _loopback() as (server, client):
+        receipt = publish_s3_safetensors(
+            native, INDEX, max_shard_bytes=model.weight.nbytes, s3_client=client
+        )
+        index = server.object(INDEX_PATH).data
+        mapping = json.loads(index)["weight_map"]
+        selected = mapping[_NAME]
+        path = f"{OBJECT_ROOT}/{selected}"
+        selected_object = server.object(path)
+        wire = selected_object.data
+        local = tmp_path / "original.safetensors"
+        local.write_bytes(wire)
+        reference = official.load_file(local)[_NAME]
+        assert torch.equal(reference, model.weight)
+        yield server, client, receipt, model, reference, path, wire
+
+
+def _ranges(server, path=None):
+    return [
+        (event[0], event[2], event[3], event[4])
+        for event in server.events
+        if event[1] == "GET" and (path is None or event[0] == path)
+    ]
+
+
+def _build(tmp_path, receipt, client, *, names=(_NAME,)):
+    path = tmp_path / "model.rows"
+    with receipt.open_reader(s3_client=client) as reader:
+        anchor = build_safetensors_row_catalog(
+            reader, path, names=names, block_bytes=_BLOCK
+        )
+    assert anchor == _sha(path.read_bytes())
+    return path, anchor
+
+
+def test_s3_read_rows_checks_only_intersecting_blocks(publication, tmp_path):
+    server, client, receipt, model, reference, path, wire = publication
+    catalog, anchor = _build(
+        tmp_path, receipt, client, names=(_NAME, "z.empty", "z.empty-width")
+    )
+    selected = next(
+        shard
+        for shard in receipt.shards
+        if shard.uri.endswith(path.split("/")[-1])
+    )
+    with server.lock:
+        server.object(INDEX_PATH).store(b"new pointer")
+        server.object(path).store(b"new payload")
+    with receipt.open_reader(s3_client=client) as network:
+        rows = SafetensorsRowReader(network, catalog, expected_sha256=anchor)
+        network.info(_NAME)
+        server.events.clear()
+        result = rows.read_rows(_NAME, 253, 259)
+        assert torch.equal(result, reference[253:259])
+        assert torch.equal(result, model(torch.arange(253, 259)).detach())
+        header = 8 + struct.unpack_from("<Q", wire)[0]
+        version = selected.publication.version_id
+        assert _ranges(server) == [
+            (path, version, header, header + _BLOCK - 1),
+            (path, version, header + _BLOCK, header + 2 * _BLOCK - 1),
+        ]
+        server.events.clear()
+        assert torch.equal(rows.read_rows(_NAME, 32768, 32769), reference[-1:])
+        assert _ranges(server) == [
+            (path, version, header + 128 * _BLOCK, len(wire) - 1)
+        ]
+        output = tmp_path / "selected.tza"
+        rows.write_archive(output, _NAME, 4095, 4100, compression="zlib")
+        with ArchiveReader(output) as reader:
+            assert torch.equal(reader.read(_NAME), reference[4095:4100])
+        assert rows.read_rows("z.empty", 0, 0).shape == (0, 5)
+        assert rows.read_rows("z.empty-width", 1, 3).shape == (2, 0)
+        with pytest.raises(ValueError, match="row bounds"):
+            rows.read_rows(_NAME, 4, 3)
+        with pytest.raises(TypeError, match="integers"):
+            rows.read_rows(_NAME, True, 2)
+        with pytest.raises(KeyError):
+            rows.read_rows("z.unused", 0, 1)
+
+    with receipt.open_reader(
+        s3_client=client, max_selection_bytes=32
+    ) as network:
+        rows = SafetensorsRowReader(network, catalog, expected_sha256=anchor)
+        with pytest.raises(ArchiveError, match="materialization byte limit"):
+            rows.read_rows(_NAME, 253, 259)
+        rows.write_archive(output, _NAME, 253, 259)
+        with ArchiveReader(output) as reader:
+            assert torch.equal(reader.read(_NAME), reference[253:259])
+
+
+def test_http_mirror_reads_with_same_catalog_and_checks_revision(
+    publication, tmp_path, storage_server
+):
+    server, client, receipt, _, reference, _, wire = publication
+    catalog, anchor = _build(tmp_path, receipt, client)
+    index = server.object(INDEX_PATH).data
+    member = json.loads(index)["weight_map"][_NAME]
+    storage_server.objects[INDEX_NAME] = _Object(index, '"mirror-index"', "v1")
+    storage_server.objects[member] = _Object(wire, '"mirror-shard"', "v1")
+    with RemoteSafetensorsIndexReader(
+        storage_server.index, http=True
+    ) as reader:
+        rows = SafetensorsRowReader(reader, catalog, expected_sha256=anchor)
+        reader.info(_NAME)
+        storage_server.requests.clear()
+        assert torch.equal(rows.read_rows(_NAME, 256, 257), reference[256:257])
+        payload = 8 + struct.unpack_from("<Q", wire)[0]
+        assert [
+            request[2]
+            for request in storage_server.requests
+            if request[0] == "GET"
+        ] == [(0, 0), (payload + _BLOCK, payload + 2 * _BLOCK - 1)]
+        cli_output = tmp_path / "mirror.tza"
+        main(
+            [
+                "read-safetensors-rows",
+                storage_server.index,
+                str(catalog),
+                str(cli_output),
+                _NAME,
+                "256",
+                "257",
+                "--http",
+                "--catalog-sha256",
+                anchor,
+            ]
+        )
+        with ArchiveReader(cli_output) as archive:
+            assert torch.equal(archive.read(_NAME), reference[256:257])
+        destination = tmp_path / "previous.tza"
+        destination.write_bytes(b"previous")
+        storage_server.objects[member].etag = '"changed"'
+        with pytest.raises(IntegrityError, match="changed"):
+            rows.write_archive(destination, _NAME, 7, 10)
+        assert destination.read_bytes() == b"previous"
+
+
+def test_catalog_substitution_and_corrupt_late_block_preserve_prior_output(
+    publication, tmp_path
+):
+    server, client, receipt, _, _, object_path, wire = publication
+    catalog, anchor = _build(tmp_path, receipt, client)
+    output = tmp_path / "prior.tza"
+    output.write_bytes(b"prior")
+    raw = catalog.read_bytes()
+    magic, size = struct.unpack_from("<8sI", raw)
+    manifest = json.loads(raw[12 : 12 + size])
+    digests = raw[12 + size :]
+
+    def replace_manifest(data):
+        encoded = json.dumps(data, separators=(",", ":")).encode()
+        body = struct.pack("<8sI", magic, len(encoded)) + encoded + digests
+        catalog.write_bytes(body)
+        return _sha(body)
+
+    with receipt.open_reader(s3_client=client) as reader:
+        manifest["index_sha256"] = "0" * 64
+        replaced = replace_manifest(manifest)
+        with pytest.raises(IntegrityError, match="trusted fingerprint"):
+            SafetensorsRowReader(reader, catalog, expected_sha256=anchor)
+        with pytest.raises(IntegrityError, match="different index"):
+            SafetensorsRowReader(reader, catalog, expected_sha256=replaced)
+
+        manifest["index_sha256"] = receipt.index.sha256
+        manifest["tensors"][_NAME][2] += 1
+        replaced = replace_manifest(manifest)
+        rows = SafetensorsRowReader(reader, catalog, expected_sha256=replaced)
+        reader.info(_NAME)
+        server.events.clear()
+        with pytest.raises(IntegrityError, match="header or extent mismatch"):
+            rows.write_archive(output, _NAME, 253, 259)
+        assert not _ranges(server)
+        assert output.read_bytes() == b"prior"
+
+        catalog.write_bytes(raw[:-1])
+        with pytest.raises(ArchiveError, match="Truncated"):
+            SafetensorsRowReader(
+                reader, catalog, expected_sha256=_sha(raw[:-1])
+            )
+
+        catalog.write_bytes(raw)
+        rows = SafetensorsRowReader(reader, catalog, expected_sha256=anchor)
+        payload = 8 + struct.unpack_from("<Q", wire)[0]
+        modified_at = payload + 2 * _BLOCK + 10
+        with server.lock:
+            item = server.object(object_path)
+            version = item.current
+            etag, data = item.versions[version]
+            item.versions[version] = (
+                etag,
+                data[:modified_at]
+                + bytes([data[modified_at] ^ 1])
+                + data[modified_at + 1 :],
+            )
+        rows.read_rows(_NAME, 253, 259)
+        with pytest.raises(IntegrityError, match="row block 2"):
+            rows.write_archive(output, _NAME, 500, 520)
+        assert output.read_bytes() == b"prior"
+        assert not list(tmp_path.glob(".tensorizer-*"))
+        with pytest.raises(IntegrityError, match="SHA-256"):
+            build_safetensors_row_catalog(
+                reader, catalog, names=[_NAME], block_bytes=_BLOCK
+            )
+        assert catalog.read_bytes() == raw
+
+
+def test_cli_catalog_and_native_rows(
+    publication, tmp_path, monkeypatch, capsys
+):
+    _, client, published, _, reference, _, _ = publication
+    original = safetensors_remote._open_s3_client
+    monkeypatch.setattr(
+        safetensors_remote,
+        "_open_s3_client",
+        lambda timeout, _: original(timeout, client),
+    )
+    receipt = tmp_path / "receipt.json"
+    receipt_sha = published.write_receipt(receipt)
+    catalog = tmp_path / "model.rows"
+    main(
+        [
+            "build-safetensors-row-catalog",
+            str(receipt),
+            str(catalog),
+            _NAME,
+            "--receipt-sha256",
+            receipt_sha,
+            "--block-bytes",
+            str(_BLOCK),
+        ]
+    )
+    checksum = capsys.readouterr().out.strip()
+    assert checksum == _sha(catalog.read_bytes())
+    with load_s3_safetensors_receipt(receipt).open_reader(
+        s3_client=client
+    ) as reader:
+        rows = SafetensorsRowReader(reader, catalog, expected_sha256=checksum)
+        assert torch.equal(rows.read_rows(_NAME, 253, 259), reference[253:259])
+    output = tmp_path / "rows.tza"
+    main(
+        [
+            "read-safetensors-rows",
+            str(receipt),
+            str(catalog),
+            str(output),
+            _NAME,
+            "253",
+            "259",
+            "--catalog-sha256",
+            checksum,
+            "--receipt-sha256",
+            receipt_sha,
+        ]
+    )
+    with ArchiveReader(output) as reader:
+        assert torch.equal(reader.read(_NAME), reference[253:259])

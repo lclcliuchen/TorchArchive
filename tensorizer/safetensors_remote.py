@@ -35,7 +35,6 @@ from .format import (
 from .remote_shards import _manifest_location
 from .safetensors_index import (
     _MAX_TOTAL_HEADERS,
-    _check_index_fingerprint,
     _combine_strings,
     _decode_index,
     _fingerprint,
@@ -81,6 +80,7 @@ class _RemoteShard:
     start: int
     size: int
     identity: SafetensorsShardIdentity
+    header_sha256: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,7 +283,15 @@ class RemoteSafetensorsIndexReader(Mapping):
                     )
                 file.seek(0)
                 data = _read_exact(file, length, "index")
-            _check_index_fingerprint(data, expected_index_sha256)
+            self._index_sha256 = hashlib.sha256(data).hexdigest()
+            self._index_pinned = expected_index_sha256 is not None
+            if (
+                self._index_pinned
+                and self._index_sha256 != expected_index_sha256
+            ):
+                raise IntegrityError(
+                    "Safetensors index SHA-256 does not match the expected fingerprint"
+                )
             (
                 self._weights,
                 self._sources,
@@ -426,7 +434,7 @@ class RemoteSafetensorsIndexReader(Mapping):
         with self._open_shard(
             path, expected, self._expected_sizes.get(path)
         ) as (file, identity, size):
-            records, strings, start = _read_header(
+            records, strings, start, header_sha256 = _read_header(
                 file,
                 size,
                 remaining_header_bytes=min(
@@ -435,6 +443,7 @@ class RemoteSafetensorsIndexReader(Mapping):
                 expected_header_sha256=(
                     expected.header_sha256 if expected is not None else None
                 ),
+                include_sha256=True,
             )
         if records.keys() != self._sources[path]:
             raise ArchiveError(
@@ -460,7 +469,9 @@ class RemoteSafetensorsIndexReader(Mapping):
         self._headers_remaining -= start
         self._admitted_payload = total
         self._shard_strings = strings
-        self._shards[path] = _RemoteShard(records, start, size, identity)
+        self._shards[path] = _RemoteShard(
+            records, start, size, identity, header_sha256
+        )
 
     def _select(self, names):
         if self._resources is None:

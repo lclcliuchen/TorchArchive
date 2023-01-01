@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 
 from ._http import DEFAULT_HTTP_TIMEOUT
+from ._ranges import MAX_RANGE_BYTES
 from ._s3_publish import (
     DEFAULT_MULTIPART_THRESHOLD,
     DEFAULT_PART_SIZE,
@@ -105,6 +106,24 @@ def _replicate_archive(args):
         expected_manifest_sha256=args.manifest_sha256,
         http=args.http,
         s3=args.s3,
+        timeout=args.timeout,
+    )
+    print(json.dumps(asdict(result)))
+
+
+def _replicate_archive_to_s3(args):
+    from .s3_replication import replicate_archive_to_s3
+
+    result = replicate_archive_to_s3(
+        args.source,
+        args.destination,
+        args.manifest,
+        expected_manifest_sha256=args.manifest_sha256,
+        http=args.http,
+        s3=args.s3,
+        if_match=args.if_match,
+        multipart_threshold=args.multipart_threshold,
+        part_size=args.part_size,
         timeout=args.timeout,
     )
     print(json.dumps(asdict(result)))
@@ -537,6 +556,56 @@ def _restore_s3_safetensors(args):
     )
 
 
+def _build_safetensors_row_catalog(args):
+    from .safetensors_receipt import load_s3_safetensors_receipt
+    from .safetensors_rows import build_safetensors_row_catalog
+
+    _separate_paths(args.receipt, args.catalog)
+    receipt = load_s3_safetensors_receipt(
+        args.receipt, expected_sha256=args.receipt_sha256
+    )
+    with receipt.open_reader(timeout=args.timeout) as reader:
+        checksum = build_safetensors_row_catalog(
+            reader, args.catalog, names=args.names, block_bytes=args.block_bytes
+        )
+    print(checksum)
+
+
+def _read_safetensors_rows(args):
+    from .safetensors_receipt import load_s3_safetensors_receipt
+    from .safetensors_remote import RemoteSafetensorsIndexReader
+    from .safetensors_rows import SafetensorsRowReader
+
+    _separate_paths(args.catalog, args.destination)
+    key = _key_file(args.key_file, output=args.destination)
+    if args.http:
+        if args.receipt_sha256 is not None:
+            raise ValueError(
+                "A receipt fingerprint requires an S3 receipt source"
+            )
+        source = RemoteSafetensorsIndexReader(
+            args.source, http=True, timeout=args.timeout
+        )
+    else:
+        _separate_paths(Path(args.source), args.destination)
+        receipt = load_s3_safetensors_receipt(
+            args.source, expected_sha256=args.receipt_sha256
+        )
+        source = receipt.open_reader(timeout=args.timeout)
+    with source:
+        rows = SafetensorsRowReader(
+            source, args.catalog, expected_sha256=args.catalog_sha256
+        )
+        rows.write_archive(
+            args.destination,
+            args.tensor,
+            args.start,
+            args.stop,
+            compression=args.compression,
+            encryption_key=key,
+        )
+
+
 def _create_delta(args):
     from .delta import create_delta
 
@@ -730,6 +799,27 @@ def main(argv=None):
     _timeout_option(replica)
     replica.set_defaults(run=_replicate_archive)
 
+    s3_replica = commands.add_parser(
+        "replicate-archive-to-s3",
+        help="stream a verified archive replica into a versioned S3 bucket",
+    )
+    s3_replica.add_argument("source")
+    s3_replica.add_argument("destination")
+    s3_replica.add_argument("manifest", type=Path)
+    s3_replica.add_argument("--manifest-sha256", required=True)
+    source_transport = s3_replica.add_mutually_exclusive_group()
+    source_transport.add_argument("--http", action="store_true")
+    source_transport.add_argument("--s3", action="store_true")
+    s3_replica.add_argument(
+        "--if-match", help="current destination ETag for replacement"
+    )
+    s3_replica.add_argument(
+        "--multipart-threshold", type=int, default=DEFAULT_MULTIPART_THRESHOLD
+    )
+    s3_replica.add_argument("--part-size", type=int, default=DEFAULT_PART_SIZE)
+    _timeout_option(s3_replica)
+    s3_replica.set_defaults(run=_replicate_archive_to_s3)
+
     legacy = commands.add_parser(
         "import-legacy", help="migrate an upstream Tensorizer 2.x checkpoint"
     )
@@ -886,6 +976,40 @@ def main(argv=None):
     _timeout_option(restore_safetensors)
     _key_option(restore_safetensors)
     restore_safetensors.set_defaults(run=_restore_s3_safetensors)
+
+    build_safe_rows = commands.add_parser(
+        "build-safetensors-row-catalog",
+        help="build a block verification catalog from an S3 receipt",
+    )
+    build_safe_rows.add_argument("receipt", type=Path)
+    build_safe_rows.add_argument("catalog", type=Path)
+    build_safe_rows.add_argument("names", nargs="+")
+    build_safe_rows.add_argument("--receipt-sha256")
+    build_safe_rows.add_argument(
+        "--block-bytes", type=int, default=MAX_RANGE_BYTES
+    )
+    _timeout_option(build_safe_rows)
+    build_safe_rows.set_defaults(run=_build_safetensors_row_catalog)
+
+    read_safe_rows = commands.add_parser(
+        "read-safetensors-rows",
+        help="verify selected Safetensors rows and save them as a native archive",
+    )
+    read_safe_rows.add_argument(
+        "source", help="S3 publication receipt or an HTTP index URL with --http"
+    )
+    read_safe_rows.add_argument("catalog", type=Path)
+    read_safe_rows.add_argument("destination", type=Path)
+    read_safe_rows.add_argument("tensor")
+    read_safe_rows.add_argument("start", type=int)
+    read_safe_rows.add_argument("stop", type=int)
+    read_safe_rows.add_argument("--http", action="store_true")
+    read_safe_rows.add_argument("--receipt-sha256")
+    read_safe_rows.add_argument("--catalog-sha256", required=True)
+    read_safe_rows.add_argument("--compression", choices=CODECS, default="raw")
+    _timeout_option(read_safe_rows)
+    _key_option(read_safe_rows)
+    read_safe_rows.set_defaults(run=_read_safetensors_rows)
 
     row_index = commands.add_parser(
         "build-row-index",

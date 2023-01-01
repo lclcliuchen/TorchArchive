@@ -32,6 +32,7 @@ from .replication import (
     replicate_archive,
 )
 from .rows import TensorRowReader, build_row_index
+from .s3_replication import replicate_archive_to_s3
 from .s3_shards import S3ShardedPublication, publish_s3_shards
 from .safetensors_index import (
     export_safetensors_index,
@@ -50,6 +51,10 @@ from .safetensors_receipt import (
 from .safetensors_remote import (
     RemoteSafetensorsIndexReader,
     SafetensorsShardIdentity,
+)
+from .safetensors_rows import (
+    SafetensorsRowReader,
+    build_safetensors_row_catalog,
 )
 from .shards import (
     ShardedArchiveReader,
@@ -84,6 +89,7 @@ __all__ = [
     "S3SafetensorsPublication",
     "S3SafetensorsShard",
     "S3ShardedPublication",
+    "SafetensorsRowReader",
     "SafetensorsShardIdentity",
     "ShardPublicationCancelled",
     "ShardTensorInfo",
@@ -95,6 +101,7 @@ __all__ = [
     "apply_delta",
     "build_replica_manifest",
     "build_row_index",
+    "build_safetensors_row_catalog",
     "create_delta",
     "export_legacy_archive",
     "export_safetensors",
@@ -116,6 +123,7 @@ __all__ = [
     "repack_archive",
     "restore_s3_safetensors",
     "replicate_archive",
+    "replicate_archive_to_s3",
     "save_state_dict",
     "save_torch_checkpoint",
     "split_archive",
