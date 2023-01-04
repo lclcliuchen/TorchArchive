@@ -6,6 +6,7 @@ import hashlib
 import io
 import operator
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -160,6 +161,14 @@ def _little_endian_chunks(tensor, lane_bytes):
                     )
 
 
+def _byte_chunks(chunks):
+    for chunk in chunks:
+        with memoryview(chunk) as view, view.cast("B") as data:
+            for offset in range(0, len(data), CHUNK_BYTES):
+                with data[offset : offset + CHUNK_BYTES] as part:
+                    yield part
+
+
 def _parallel_cpu_tensor(pair):
     tensor = pair[1]
     return (
@@ -274,6 +283,27 @@ class ArchiveWriter:
             _little_endian_chunks(tensor, DTYPES[encoding.dtype][1])
         ) as chunks:
             return self._write_encoding(encoding, encoding.encode(chunks))
+
+    def add_bytes(self, name, dtype, shape, chunks, *, expected_sha256=None):
+        """Append contiguous little-endian tensor bytes from an iterable of buffers."""
+        self._check_entry(name)
+        nbytes = tensor_nbytes(dtype, shape)
+        if expected_sha256 is not None:
+            if (
+                not isinstance(expected_sha256, str)
+                or re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256) is None
+            ):
+                raise ValueError("Expected a hexadecimal SHA-256 fingerprint")
+            expected_sha256 = expected_sha256.lower()
+        with contextlib.closing(_byte_chunks(chunks)) as bounded:
+            return self._append(
+                name,
+                dtype,
+                tuple(shape),
+                nbytes,
+                bounded,
+                expected_sha256=expected_sha256,
+            )
 
     def _append(
         self, name, dtype, shape, nbytes, chunks, *, expected_sha256=None

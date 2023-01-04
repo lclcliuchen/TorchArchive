@@ -356,6 +356,36 @@ PyTorch's weights-only loader. Pass `--encode-workers 2` to enable parallel
 CPU encoding. `unpack` can accept tensor names to export a subset. The same
 commands are available through `python -m tensorizer`.
 
+### Pack raw tensor files
+
+Use `ArchiveWriter.add_bytes` when a producer already emits little-endian tensor
+bytes. It accepts an iterable of contiguous buffers in row-major order and can
+verify an expected SHA-256 before publishing the archive.
+
+```python
+from tensorizer import ArchiveWriter
+
+with open("weight.f32", "rb") as payload, ArchiveWriter("weights.tza") as writer:
+    writer.add_bytes("weight", "float32", (2, 3), iter(lambda: payload.read(65536), b""))
+```
+
+The CLI takes a JSON manifest with a nonempty `tensors` list and optional
+`state_metadata`. Each record names a separate raw file beside the manifest
+and gives its tensor name, dtype, shape and optional `sha256`. Records appear
+in archive order. Shape `[]` represents a scalar. Each file must match the
+declared byte length.
+
+```json
+{"tensors":[{"file":"weight.f32","name":"weight","dtype":"float32","shape":[2,3]}]}
+```
+
+```sh
+tensorizer pack-raw weights.json weights.tza --compression zlib
+```
+
+`--key-file` encrypts the output. A size mismatch, digest mismatch, or source
+read failure aborts publication and preserves an existing destination.
+
 ### Convert a PyTorch training checkpoint
 
 The [structured checkpoint guide](docs/structured-checkpoints.md) demonstrates

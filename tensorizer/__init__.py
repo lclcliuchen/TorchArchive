@@ -24,6 +24,7 @@ from .legacy import (
     migrate_legacy_archive,
 )
 from .legacy_export import export_legacy_archive
+from .raw import pack_raw_archive
 from .remote_shards import RemoteShardedArchiveReader
 from .replication import (
     ArchiveReplica,
@@ -116,6 +117,7 @@ __all__ = [
     "load_torch_checkpoint",
     "merge_sharded_archive",
     "migrate_legacy_archive",
+    "pack_raw_archive",
     "publish_redis_archive",
     "publish_s3_archive",
     "publish_s3_safetensors",

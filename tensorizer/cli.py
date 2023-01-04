@@ -86,6 +86,17 @@ def _pack(args):
     )
 
 
+def _pack_raw(args):
+    from .raw import pack_raw_archive
+
+    pack_raw_archive(
+        args.manifest,
+        args.destination,
+        compression=args.compression,
+        encryption_key=_key_file(args.key_file, output=args.destination),
+    )
+
+
 def _build_replica_manifest(args):
     from .replication import build_replica_manifest
 
@@ -775,6 +786,16 @@ def main(argv=None):
     )
     _key_option(pack)
     pack.set_defaults(run=_pack)
+
+    raw = commands.add_parser(
+        "pack-raw",
+        help="stream little-endian tensor files from a JSON manifest",
+    )
+    raw.add_argument("manifest", type=Path)
+    raw.add_argument("destination", type=Path)
+    raw.add_argument("--compression", choices=CODECS, default="raw")
+    _key_option(raw)
+    raw.set_defaults(run=_pack_raw)
 
     catalog = commands.add_parser(
         "build-replica-manifest",
