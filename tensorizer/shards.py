@@ -12,7 +12,7 @@ import tempfile
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
@@ -316,7 +316,7 @@ def _decode_manifest(data, encrypted):
 
 
 @contextmanager
-def _read_manifest(file, key):
+def _read_manifest(file, key, *, expected_sha256=None):
     with ExitStack() as cleanup:
         physical_size = file.seek(0, os.SEEK_END)
         file.seek(0)
@@ -327,9 +327,29 @@ def _read_manifest(file, key):
                 "Shard manifest encryption requires the matching key option"
             )
         if encrypted:
+            encrypted_archive = _encrypted_archive()
+            if expected_sha256 is not None:
+                if physical_size > encrypted_archive._physical_size(
+                    MAX_INDEX_BYTES
+                ):
+                    raise ArchiveError("Shard manifest exceeds its size limit")
+                digest = hashlib.sha256()
+                file.seek(0)
+                for offset in range(0, physical_size, CHUNK_BYTES):
+                    width = min(CHUNK_BYTES, physical_size - offset)
+                    block = file.read(width)
+                    if len(block) != width:
+                        raise IntegrityError(
+                            "Truncated encrypted shard manifest"
+                        )
+                    digest.update(block)
+                if digest.hexdigest() != expected_sha256:
+                    raise IntegrityError(
+                        "Shard manifest SHA-256 does not match its trusted fingerprint"
+                    )
             file.seek(0)
             reader = cleanup.enter_context(
-                closing(_encrypted_archive().EncryptedReader(file, key))
+                closing(encrypted_archive.EncryptedReader(file, key))
             )
             size = reader.seek(0, os.SEEK_END)
             if size > MAX_INDEX_BYTES:
@@ -343,12 +363,23 @@ def _read_manifest(file, key):
             data = prefix + file.read(size - len(prefix))
         if len(data) != size:
             raise ArchiveError("Truncated shard manifest")
+        if (
+            not encrypted
+            and expected_sha256 is not None
+            and (hashlib.sha256(data).hexdigest() != expected_sha256)
+        ):
+            raise IntegrityError(
+                "Shard manifest SHA-256 does not match its trusted fingerprint"
+            )
         yield _decode_manifest(data, encrypted)
 
 
-def _manifest(path, key):
+def _manifest(path, key, *, expected_sha256=None):
     file, metadata = _regular_file(path)
-    with file, _read_manifest(file, key) as manifest:
+    with (
+        file,
+        _read_manifest(file, key, expected_sha256=expected_sha256) as manifest,
+    ):
         _assert_unchanged(file, metadata, "Shard manifest changed during read")
         return manifest
 
@@ -426,6 +457,7 @@ class ShardedArchiveReader(Mapping):
         encryption_key=None,
         max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
         prefetch_workers=1,
+        expected_manifest_sha256=None,
     ):
         self._max_tensor_bytes = _positive_integer(
             max_tensor_bytes, "Tensor byte limit"
@@ -438,8 +470,11 @@ class ShardedArchiveReader(Mapping):
                 f"Prefetch supports at most {MAX_PREFETCH_WORKERS} workers"
             )
         path = Path(manifest)
+        self._manifest_path = path
+        if expected_manifest_sha256 is not None:
+            _sha256(expected_manifest_sha256)
         directory, self._metadata, self._shards = _manifest(
-            path, encryption_key
+            path, encryption_key, expected_sha256=expected_manifest_sha256
         )
         self._entries = {
             tensor.name: tensor
@@ -805,7 +840,10 @@ def _merge_names(reader, names, cancel):
     return selected
 
 
-def _check_merge_destination(manifest, reader, destination):
+def _check_merge_destination(reader, destination):
+    manifest = reader._manifest_path
+    if manifest is None:
+        return
     _separate_paths(manifest, destination)
     if destination.resolve().is_relative_to(reader._directory.path.resolve()):
         raise ArchiveError(
@@ -860,7 +898,7 @@ def merge_sharded_archive(
     chunk_bytes=CHUNK_BYTES,
     cancel=None,
 ):
-    """Stream a snapshot of selected shards into one verified indexed archive."""
+    """Stream selected shards from a local manifest or open reader into one archive."""
     _validate_cancel(cancel)
     chunk_bytes = _positive_integer(chunk_bytes, "Merge chunk size")
     if chunk_bytes > CHUNK_BYTES:
@@ -869,6 +907,13 @@ def merge_sharded_archive(
         )
     if compression not in CODECS:
         raise ValueError(f"Compression must be one of {CODECS}")
+    borrowed = isinstance(manifest, ShardedArchiveReader)
+    if borrowed:
+        if source_encryption_key is not None:
+            raise ValueError(
+                "An open shard reader already has its source encryption key"
+            )
+        source_encryption_key = manifest._key
     if plaintext_output:
         if destination_encryption_key is not None:
             raise ValueError(
@@ -877,13 +922,20 @@ def merge_sharded_archive(
     elif destination_encryption_key is None:
         destination_encryption_key = source_encryption_key
 
-    manifest, destination = Path(manifest), Path(destination)
+    destination = Path(destination)
+    source = (
+        nullcontext(manifest)
+        if borrowed
+        else ShardedArchiveReader(
+            manifest, encryption_key=source_encryption_key
+        )
+    )
     staged = None
     try:
-        with ShardedArchiveReader(
-            manifest, encryption_key=source_encryption_key
-        ) as reader:
-            _check_merge_destination(manifest, reader, destination)
+        with source as reader, reader._lock:
+            if reader._closed:
+                raise ValueError("Sharded archive reader is closed")
+            _check_merge_destination(reader, destination)
             selected = _merge_names(reader, names, cancel)
             metadata = reader.state_metadata
             with tempfile.NamedTemporaryFile(
@@ -914,7 +966,7 @@ def merge_sharded_archive(
                 chunk_bytes,
                 cancel,
             )
-            _check_merge_destination(manifest, reader, destination)
+            _check_merge_destination(reader, destination)
         _cancel_if_requested(cancel)
         if _revision(staged.lstat()) != revision:
             raise IntegrityError("Merged archive changed before publication")

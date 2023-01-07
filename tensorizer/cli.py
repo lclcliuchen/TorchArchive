@@ -683,22 +683,31 @@ def _extract_delta(args):
     )
 
 
-def _verify_shards(args):
+def _shard_reader(args, key):
     from .remote_shards import RemoteShardedArchiveReader
     from .shards import ShardedArchiveReader
 
-    key = _key_file(args.key_file)
     if args.http or args.s3:
-        source = RemoteShardedArchiveReader(
+        return RemoteShardedArchiveReader(
             args.manifest,
             encryption_key=key,
             http=args.http,
             s3=args.s3,
             timeout=args.timeout,
+            expected_manifest_sha256=args.manifest_sha256,
+            range_only=args.range_only,
         )
-    else:
-        source = ShardedArchiveReader(args.manifest, encryption_key=key)
-    with source as reader:
+    if args.range_only:
+        raise ValueError("Shard range mode requires an HTTP(S) or S3 source")
+    return ShardedArchiveReader(
+        args.manifest,
+        encryption_key=key,
+        expected_manifest_sha256=args.manifest_sha256,
+    )
+
+
+def _verify_shards(args):
+    with _shard_reader(args, _key_file(args.key_file)) as reader:
         reader.verify(args.names or None)
         print(
             json.dumps(
@@ -713,17 +722,37 @@ def _verify_shards(args):
 def _merge_shards(args):
     from .shards import merge_sharded_archive
 
-    merge_sharded_archive(
-        args.manifest,
-        args.destination,
-        names=args.names or None,
-        compression=args.compression,
-        source_encryption_key=_key_file(args.key_file, output=args.destination),
-        destination_encryption_key=_key_file(
-            args.output_key_file, output=args.destination
-        ),
-        plaintext_output=args.plaintext_output,
+    key = _key_file(args.key_file, output=args.destination)
+    output_key = _key_file(args.output_key_file, output=args.destination)
+    with _shard_reader(args, key) as reader:
+        merge_sharded_archive(
+            reader,
+            args.destination,
+            names=args.names or None,
+            compression=args.compression,
+            destination_encryption_key=output_key,
+            plaintext_output=args.plaintext_output,
+        )
+
+
+def _shard_source_options(parser):
+    transport = parser.add_mutually_exclusive_group()
+    transport.add_argument(
+        "--http", action="store_true", help="read an HTTP(S) manifest URL"
     )
+    transport.add_argument(
+        "--s3", action="store_true", help="read an S3 manifest URI"
+    )
+    parser.add_argument(
+        "--manifest-sha256", help="trusted SHA-256 of the manifest file"
+    )
+    parser.add_argument(
+        "--range-only",
+        action="store_true",
+        help="read selected tensor ranges from a trusted remote shard manifest",
+    )
+    _timeout_option(parser)
+    _key_option(parser)
 
 
 def _key_option(parser):
@@ -1111,25 +1140,17 @@ def main(argv=None):
     )
     verify_shards.add_argument("manifest")
     verify_shards.add_argument("names", nargs="*")
-    shard_transport = verify_shards.add_mutually_exclusive_group()
-    shard_transport.add_argument(
-        "--http", action="store_true", help="read an HTTP(S) manifest URL"
-    )
-    shard_transport.add_argument(
-        "--s3", action="store_true", help="read an S3 manifest URI"
-    )
-    _timeout_option(verify_shards)
-    _key_option(verify_shards)
+    _shard_source_options(verify_shards)
     verify_shards.set_defaults(run=_verify_shards)
 
     merge = commands.add_parser(
         "merge-shards", help="reassemble indexed shards into a verified archive"
     )
-    merge.add_argument("manifest", type=Path)
+    merge.add_argument("manifest")
     merge.add_argument("destination", type=Path)
     merge.add_argument("names", nargs="*")
     merge.add_argument("--compression", choices=CODECS, default="raw")
-    _key_option(merge)
+    _shard_source_options(merge)
     merge_output = merge.add_mutually_exclusive_group()
     merge_output.add_argument(
         "--output-key-file",

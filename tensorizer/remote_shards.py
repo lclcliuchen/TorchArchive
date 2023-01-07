@@ -25,6 +25,7 @@ from .shards import (
     _cancel_if_requested,
     _check_shard_index,
     _read_manifest,
+    _sha256,
 )
 
 DEFAULT_REMOTE_SHARD_BYTES = 8 << 30
@@ -70,7 +71,7 @@ def _manifest_location(manifest, s3):
 
 
 class RemoteShardedArchiveReader(ShardedArchiveReader):
-    """Download and verify a shard before exposing its indexed tensor ranges."""
+    """Verify whole shards by default, or selected ranges with a trusted manifest."""
 
     def __init__(
         self,
@@ -84,6 +85,8 @@ class RemoteShardedArchiveReader(ShardedArchiveReader):
         max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
         max_shard_bytes=DEFAULT_REMOTE_SHARD_BYTES,
         spool_memory_bytes=DEFAULT_REMOTE_SPOOL_MEMORY_BYTES,
+        expected_manifest_sha256=None,
+        range_only=False,
     ):
         if bool(http) == bool(s3):
             raise ValueError(
@@ -91,6 +94,18 @@ class RemoteShardedArchiveReader(ShardedArchiveReader):
             )
         if s3_client is not None and not s3:
             raise ValueError("An S3 client requires S3 shard transport")
+        if type(range_only) is not bool:
+            raise ValueError("Shard range mode must be a boolean")
+        if range_only and expected_manifest_sha256 is None:
+            raise ValueError(
+                "Shard range mode requires a trusted manifest SHA-256"
+            )
+        if expected_manifest_sha256 is not None:
+            _sha256(expected_manifest_sha256)
+        self._range_only = range_only
+        self._range_revisions = {}
+        self._range_archives = {}
+        self._manifest_path = None
         self._max_tensor_bytes = _positive_integer(
             max_tensor_bytes, "Tensor byte limit"
         )
@@ -123,8 +138,12 @@ class RemoteShardedArchiveReader(ShardedArchiveReader):
                 )
             else:
                 self._connect = partial(HTTPRangeFile, timeout=timeout)
-            with closing(self._connect(manifest)) as source:
-                with _read_manifest(source, encryption_key) as parsed:
+            with self._remote_file(manifest) as source:
+                with _read_manifest(
+                    source,
+                    encryption_key,
+                    expected_sha256=expected_manifest_sha256,
+                ) as parsed:
                     directory, self._metadata, self._shards = parsed
             self._paths = {
                 name: urlunsplit(
@@ -154,6 +173,50 @@ class RemoteShardedArchiveReader(ShardedArchiveReader):
     def shard_files(self):
         """The checked shard URLs or S3 URIs in manifest order."""
         return tuple(self._paths.values())
+
+    @contextmanager
+    def _remote_file(self, uri):
+        with closing(self._connect(uri)) as remote:
+            if isinstance(remote, S3RangeFile) and remote._version is not None:
+                with closing(remote.fork()) as versioned:
+                    yield versioned
+            else:
+                yield remote
+
+    @contextmanager
+    def _open_ranges(self, shard):
+        if len(self._range_archives) == _MAX_OPEN_SHARDS:
+            raise ArchiveError(
+                "At most two remote shard streams can be active at once"
+            )
+        if shard.size > self._max_shard_bytes:
+            raise ArchiveError(
+                f"Remote shard {shard.file!r} exceeds the configured byte limit"
+            )
+        identity = self._range_revisions.get(shard.file)
+        uri = self._paths[shard.file]
+        if identity is not None and identity[1] is not None:
+            uri += "?versionId=" + quote(identity[1], safe="")
+        with self._remote_file(uri) as file:
+            actual = file._etag, getattr(file, "_version", None)
+            if identity is not None and identity != actual:
+                raise IntegrityError(
+                    f"Remote shard {shard.file!r} changed after opening"
+                )
+            if file.seek(0, os.SEEK_END) != shard.size:
+                raise IntegrityError(
+                    f"Remote shard {shard.file!r} disagrees with its manifest size"
+                )
+            file.seek(0)
+            with ArchiveReader._from_stream(file, self._key) as archive:
+                _check_shard_index(archive, shard)
+                archive._max_tensor_bytes = self._max_tensor_bytes
+                self._range_revisions[shard.file] = actual
+                self._range_archives[id(archive)] = archive
+                try:
+                    yield archive
+                finally:
+                    self._range_archives.pop(id(archive), None)
 
     def _download(self, shard, cancel):
         _cancel_if_requested(cancel)
@@ -239,6 +302,10 @@ class RemoteShardedArchiveReader(ShardedArchiveReader):
             if self._closed:
                 raise ValueError("Sharded archive reader is closed")
             _cancel_if_requested(cancel)
+            if self._range_only:
+                with self._open_ranges(self._shards[filename]) as archive:
+                    yield archive
+                return
             spool = self._get_spool(filename, cancel)
             spool.uses += 1
             try:
@@ -269,5 +336,8 @@ class RemoteShardedArchiveReader(ShardedArchiveReader):
                     cleanup.callback(self._owned_client.close)
                 for spool in self._spools.values():
                     cleanup.callback(spool.archive.close)
+                for archive in self._range_archives.values():
+                    cleanup.callback(archive.close)
                 self._spools.clear()
+                self._range_archives.clear()
                 self._key = None

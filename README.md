@@ -325,6 +325,28 @@ when spooling moves from memory to a temporary file.
 tensorizer verify-shards https://storage.example/model.tzm encoder.weight --http
 ```
 
+For selective access within large shards, provide a trusted SHA-256 of the
+manifest file and use `range_only=True` or `--range-only`. The reader checks
+each opened shard's index against the trusted manifest, pins its transport
+revision, and verifies the selected tensor payloads. It reads the native
+index and the byte ranges needed by the selection. An encrypted shard also
+reads and authenticates the surrounding encryption blocks. The default mode
+verifies each opened shard's complete physical contents.
+When using `iter_bytes` directly, exhaust the iterator to complete the logical
+tensor digest check before publishing its output.
+
+```sh
+tensorizer verify-shards https://storage.example/model.tzm encoder.weight \
+  --http --range-only --manifest-sha256 "$MANIFEST_SHA256"
+tensorizer merge-shards https://storage.example/model.tzm encoder.tza encoder.weight \
+  --http --range-only --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+Distribute the manifest SHA-256 separately from the download URL. For versioned
+S3 publications, use the exact manifest version and its SHA-256 from the
+publication receipt. `merge_sharded_archive` accepts an open remote shard reader
+and publishes the local archive only after its selected tensors verify.
+
 ### Assemble shards into one archive
 
 ```sh
