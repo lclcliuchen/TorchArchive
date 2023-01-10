@@ -197,7 +197,9 @@ tensorizer replicate-archive https://mirror.example/model.tza model-copy.tza \
 The source can be a local file, HTTP(S) endpoint, or S3 object. Replica
 publication requires POSIX file locking. Each destination has one adjacent
 private `.tensorizer-replica-*.part` file. Run the same command after an
-interruption to revalidate the retained prefix and fetch the missing blocks.
+interruption to revalidate retained blocks and fetch missing or damaged ones.
+Valid blocks after a damaged block are reused as well. The command reports
+the number of reused and transferred bytes.
 The staging file becomes the destination once a complete readback matches
 the trusted SHA-256. Earlier failures keep the previous destination in place.
 
@@ -225,7 +227,7 @@ On a pre-commit failure or cancellation, the publisher aborts an active
 multipart upload. If S3's commit response is lost, it checks the current
 version against the catalog before returning a result. Rerunning an aborted
 multipart transfer starts a new upload. The local replica command retains
-its verified prefix across interruptions.
+staged blocks across interruptions and verifies them again before reuse.
 
 ## Repack an archive
 

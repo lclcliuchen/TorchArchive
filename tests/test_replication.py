@@ -137,7 +137,7 @@ def test_loopback_replica_resumes_ciphertext_without_fetching_the_prefix(
         )
 
 
-def test_damaged_progress_resumes_from_first_unverified_block(tmp_path):
+def test_damaged_progress_reuses_valid_blocks_after_a_bad_block(tmp_path):
     source, manifest, output, fingerprint, _ = _fixture(tmp_path)
     original = source.read_bytes()
     stage = _stage(output)
@@ -147,9 +147,61 @@ def test_damaged_progress_resumes_from_first_unverified_block(tmp_path):
     result = replicate_archive(
         source, output, manifest, expected_manifest_sha256=fingerprint
     )
-    assert result.reused_bytes == _CHUNK
-    assert result.transferred_bytes == len(original) - _CHUNK
+    assert result.reused_bytes == 2 * _CHUNK
+    assert result.transferred_bytes == len(original) - 2 * _CHUNK
     assert output.read_bytes() == original
+
+
+def test_failed_middle_block_repair_preserves_verified_suffix(tmp_path, capsys):
+    source, manifest, output, fingerprint, _ = _fixture(tmp_path)
+    original, previous = source.read_bytes(), output.read_bytes()
+    stage = _stage(output)
+    first_bad, second_bad = _CHUNK + 17, 3 * _CHUNK + 19
+    partial = bytearray(original)
+    partial[first_bad] ^= 1
+    partial[second_bad] ^= 1
+    _write_stage(stage, partial)
+    with _endpoint(source, ()) as (origin, paths, objects, _, requests):
+        remote = origin + paths[0]
+        objects[paths[0]] = (
+            original[:second_bad]
+            + bytes([original[second_bad] ^ 1])
+            + original[second_bad + 1 :]
+        )
+        with pytest.raises(IntegrityError, match=f"block at byte {3 * _CHUNK}"):
+            replicate_archive(
+                remote,
+                output,
+                manifest,
+                http=True,
+                expected_manifest_sha256=fingerprint,
+            )
+        assert output.read_bytes() == previous
+        partial[first_bad] = original[first_bad]
+        assert stage.read_bytes() == partial
+
+        objects[paths[0]] = original
+        requests.clear()
+        main(
+            [
+                "replicate-archive",
+                remote,
+                str(output),
+                str(manifest),
+                "--http",
+                "--manifest-sha256",
+                fingerprint,
+            ]
+        )
+        report = json.loads(capsys.readouterr().out)
+        assert report["transferred_bytes"] == _CHUNK
+        assert report["reused_bytes"] == len(original) - _CHUNK
+        payload_reads = [row for row in requests if row[4] > 1]
+        assert [(row[2], row[4]) for row in payload_reads] == [
+            (f"bytes={3 * _CHUNK}-{4 * _CHUNK - 1}", _CHUNK)
+        ]
+    assert output.read_bytes() == original
+    assert not stage.exists()
 
 
 def test_local_origin_changes_are_rejected_and_resume_reuses_verified_progress(
@@ -307,9 +359,9 @@ def test_readback_detects_bad_staged_write_and_resumes_safely(
     repaired = replicate_archive(
         source, output, manifest, expected_manifest_sha256=fingerprint
     )
-    assert (
-        repaired.reused_bytes == 2 * _CHUNK and output.read_bytes() == expected
-    )
+    assert repaired.reused_bytes == len(expected) - _CHUNK
+    assert repaired.transferred_bytes == _CHUNK
+    assert output.read_bytes() == expected
 
 
 def test_cancelled_catalog_build_preserves_previous_manifest(tmp_path):

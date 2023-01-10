@@ -6,7 +6,7 @@ import os
 import re
 import stat
 import struct
-from contextlib import closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -245,20 +245,6 @@ def _open_stage(destination, name):
         os.close(directory)
 
 
-def _verified_prefix(stage, catalog, cancel):
-    end = 0
-    for offset, width, digest in catalog.blocks():
-        _cancel_if_requested(cancel)
-        data = stage.read(width)
-        if len(data) != width or hashlib.sha256(data).digest() != digest:
-            break
-        end = offset + width
-    if end != os.fstat(stage.fileno()).st_size:
-        stage.truncate(end)
-    stage.seek(end)
-    return end
-
-
 @contextmanager
 def _open_source(source, http, s3, s3_client, timeout):
     if http or s3:
@@ -278,30 +264,61 @@ def _open_source(source, http, s3, s3_client, timeout):
             )
 
 
-def _verified_source_blocks(stream, catalog, start, cancel):
+def _check_source_size(stream, catalog):
     if stream.seek(0, os.SEEK_END) != catalog.size:
         raise IntegrityError(
             "Replica source length disagrees with its manifest"
         )
+
+
+def _verified_source_block(stream, offset, width, digest):
+    data = _read_exact(stream, width)
+    if hashlib.sha256(data).digest() != digest:
+        raise IntegrityError(
+            f"Replica source block at byte {offset} failed SHA-256 verification"
+        )
+    return data
+
+
+def _verified_source_blocks(stream, catalog, start, cancel):
+    _check_source_size(stream, catalog)
     stream.seek(start)
     for offset, width, digest in catalog.blocks(start):
         _cancel_if_requested(cancel)
-        data = _read_exact(stream, width)
-        if hashlib.sha256(data).digest() != digest:
-            raise IntegrityError(
-                f"Replica source block at byte {offset} failed SHA-256 verification"
-            )
-        yield data
+        yield _verified_source_block(stream, offset, width, digest)
 
 
-def _transfer(stream, stage, catalog, start, cancel):
-    end = last_sync = start
-    for data in _verified_source_blocks(stream, catalog, start, cancel):
-        _write(stage, data)
-        end += len(data)
-        if end - last_sync >= _SYNC_BYTES:
-            os.fsync(stage.fileno())
-            last_sync = end
+def _repair_stage(stage, catalog, source, cancel):
+    existing_size = os.fstat(stage.fileno()).st_size
+    reused = since_sync = 0
+    stream = None
+    with ExitStack() as resources:
+        for offset, width, digest in catalog.blocks():
+            _cancel_if_requested(cancel)
+            if offset + width <= existing_size:
+                stage.seek(offset)
+                candidate = stage.read(width)
+                if (
+                    len(candidate) == width
+                    and hashlib.sha256(candidate).digest() == digest
+                ):
+                    reused += width
+                    continue
+            if stream is None:
+                stream = resources.enter_context(source)
+                _check_source_size(stream, catalog)
+            if stream.tell() != offset:
+                stream.seek(offset)
+            data = _verified_source_block(stream, offset, width, digest)
+            stage.seek(offset)
+            _write(stage, data)
+            since_sync += width
+            if since_sync >= _SYNC_BYTES:
+                os.fsync(stage.fileno())
+                since_sync = 0
+        if existing_size > catalog.size:
+            stage.truncate(catalog.size)
+    return reused
 
 
 def _verify_stage(stage, catalog, cancel):
@@ -365,12 +382,12 @@ def replicate_archive(
     catalog = _read_catalog(manifest, expected_manifest_sha256)
     with _open_stage(destination, name) as (stage, directory):
         try:
-            reused = _verified_prefix(stage, catalog, cancel)
-            if reused < catalog.size:
-                with _open_source(
-                    source, http, s3, s3_client, timeout
-                ) as stream:
-                    _transfer(stream, stage, catalog, reused, cancel)
+            reused = _repair_stage(
+                stage,
+                catalog,
+                _open_source(source, http, s3, s3_client, timeout),
+                cancel,
+            )
             initial = _verify_stage(stage, catalog, cancel)
             _cancel_if_requested(cancel)
             stage_stat = os.stat(name, dir_fd=directory, follow_symlinks=False)
