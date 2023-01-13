@@ -519,6 +519,7 @@ class ArchiveReader(Mapping):
         self._prefetch_workers = prefetch_workers
         self._prefetch_fork = None
         self._active_prefetch = None
+        self._tensor_streams = set()
         try:
             if prefetch_workers > 1:
                 self._prefetch_fork = (
@@ -826,6 +827,71 @@ class ArchiveReader(Mapping):
             result._metadata = self.state_metadata
         return result
 
+    def iter_tensors(self, names=None, *, prefetch_workers=None):
+        """Yield `(name, tensor)` in selection order after each payload verifies."""
+        workers = (
+            self._prefetch_workers
+            if prefetch_workers is None
+            else prefetch_workers
+        )
+        workers, _ = _archive_read_limits(workers, MAX_INDEX_BYTES)
+        if isinstance(names, str):
+            names = (names,)
+        selected = {}
+        for name in self if names is None else names:
+            check_name(name)
+            if name in selected:
+                raise ArchiveError(
+                    f"Tensor {name!r} was selected more than once"
+                )
+            selected[name] = self.info(name)
+
+        with contextlib.ExitStack() as resources:
+            with self._lock:
+                if self._file.closed:
+                    raise ValueError("Archive reader is closed")
+                if not selected:
+                    return
+                fork = self._module_payload_fork()
+                if workers > 1:
+                    if fork is None:
+                        raise ArchiveError(
+                            "Tensor stream prefetch requires a local, HTTP, or S3 snapshot"
+                        )
+                    ranges = (
+                        span
+                        for info in selected.values()
+                        for span in self._stored_ranges(info, CHUNK_BYTES)
+                    )
+                    prefetch = resources.enter_context(
+                        RangePrefetch(coalesce_ranges(ranges), fork, workers)
+                    )
+                    read_at = prefetch.read
+                else:
+                    file = (
+                        self._file
+                        if fork is None
+                        else resources.enter_context(contextlib.closing(fork()))
+                    )
+                    read_at = partial(self._read_from, file)
+                self._tensor_streams.add(resources)
+
+            try:
+                for name in selected:
+                    with self._lock:
+                        if self._file.closed:
+                            raise ValueError("Archive reader is closed")
+                        with contextlib.closing(
+                            self._iter_payload(name, CHUNK_BYTES, True, read_at)
+                        ) as chunks:
+                            tensor = self._read_tensor(name, chunks)
+                    yield name, tensor
+                    del tensor
+            finally:
+                with self._lock:
+                    self._tensor_streams.discard(resources)
+                    resources.close()
+
     def _restore_targets(self, module):
         if not isinstance(module, torch.nn.Module):
             raise TypeError("Expected an initialized torch.nn.Module")
@@ -946,8 +1012,11 @@ class ArchiveReader(Mapping):
         )
 
     def close(self):
-        with self._lock:
-            self._file.close()
+        with self._lock, contextlib.ExitStack() as resources:
+            resources.callback(self._file.close)
+            for stream in self._tensor_streams:
+                resources.callback(stream.close)
+            self._tensor_streams.clear()
 
     def __enter__(self):
         return self
