@@ -614,6 +614,30 @@ version ID. Supplied S3 clients must be safe to use from multiple threads.
 Local workers use POSIX positional reads on the original open file. Use atomic
 replacement to publish a new local archive while other readers are active.
 
+#### Stream one verified tensor at a time
+
+Use `iter_tensors` when the consumer can process or release each tensor as it
+arrives. It yields `(name, tensor)` in the requested order, or in archive
+order when the selection is omitted. Each yielded tensor is already decoded
+and verified. Remaining selected ranges can be fetched in the background.
+
+```python
+from contextlib import closing
+
+with ArchiveReader("model.tza") as archive:
+    with closing(archive.iter_tensors(["weight", "bias"], prefetch_workers=2)) as tensors:
+        for name, tensor in tensors:
+            consume(name, tensor)
+```
+
+The iterator materializes one tensor per step and shares the same range and
+worker limits as bulk loading. The reader checks all names before reading
+payloads. A corrupt tensor raises before it is yielded, and earlier yielded
+tensors can still be used. Separate iterators can be interleaved on the same
+archive. Close an iterator when stopping early to cancel reads that have not
+started and release its connections. Closing the archive also closes active
+iterators. Redis uses one worker.
+
 ## Read an archive directly from S3
 
 Install `tensorizer[s3]` and configure credentials and a region for the AWS
