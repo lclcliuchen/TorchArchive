@@ -34,6 +34,7 @@ from ._prefetch import (
 from ._ranges import MAX_RANGE_BYTES, RangeFile
 from ._redis import open_redis_archive, put_verified_redis_archive
 from ._s3 import S3RangeFile
+from ._tensor_out import read_into as _read_into
 from .format import (
     CODECS,
     DTYPES,
@@ -657,6 +658,13 @@ class ArchiveReader(Mapping):
     def read(self, name, *, verify=True):
         """Materialize a named tensor on CPU."""
         return self._read_tensor(name, self.iter_bytes(name, verify=verify))
+
+    def read_into(self, name, destination):
+        """Verify and copy a tensor into an existing contiguous CPU destination."""
+        with self._lock:
+            if self._file.closed:
+                raise ValueError("Archive reader is closed")
+            return _read_into(self, name, destination)
 
     def _read_tensor(self, name, chunks):
         info = self.info(name)

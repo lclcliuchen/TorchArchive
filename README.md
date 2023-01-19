@@ -51,6 +51,30 @@ serial normalization. Keep the state dictionary and its tensors stable while
 saving. Entries stay in state-dictionary order, and the writer finishes any
 authenticated framing before replacing the destination.
 
+### Read into an existing CPU tensor
+
+Use `read_into` to reuse caller-allocated storage. The destination must be
+contiguous and match the archived shape and dtype. A contiguous slice of a
+larger CPU allocation can serve as the destination.
+
+```python
+import torch
+from tensorizer import ArchiveReader
+
+with ArchiveReader("model.tza") as archive:
+    info = archive.info("weight")
+    weight = torch.empty(info.shape, dtype=getattr(torch, info.dtype), device="cpu")
+    archive.read_into("weight", weight)
+```
+
+The reader verifies the payload in a temporary file before copying it to the
+destination. It journals the original destination bytes so a copy failure
+can be rolled back. Temporary journals are encrypted when the archive is
+encrypted. Scratch memory stays bounded as tensor size grows. Plan for up to
+two tensor-sized temporary files and coordinate any concurrent access to the
+destination. The materialization limit on `read` does not restrict a caller's
+existing allocation.
+
 ### Restore directly into a CPU model
 
 An initialized CPU model can receive the archive directly. This uses at most
