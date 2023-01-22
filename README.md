@@ -75,6 +75,12 @@ two tensor-sized temporary files and coordinate any concurrent access to the
 destination. The materialization limit on `read` does not restrict a caller's
 existing allocation.
 
+Local and remote shard readers expose the same method. Use a trusted manifest
+with remote range mode to fetch the selected native tensor directly. With
+`RemoteSafetensorsIndexReader`, supply `tensor_sha256` or open from an S3
+publication receipt to check the payload against an independent digest. The
+Safetensors reader always checks its pinned transport representation.
+
 ### Restore directly into a CPU model
 
 An initialized CPU model can receive the archive directly. This uses at most

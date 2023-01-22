@@ -20,6 +20,7 @@ from pathlib import Path
 from ._module_select import load_into_module as _load_into_module
 from ._prefetch import MAX_PREFETCH_WORKERS
 from ._shard_prefetch import visit_prefetched_shards
+from ._tensor_out import read_into as _read_into
 from .archive import (
     CHUNK_BYTES,
     DEFAULT_MAX_TENSOR_BYTES,
@@ -534,6 +535,13 @@ class ShardedArchiveReader(Mapping):
         """Materialize one verified tensor on CPU."""
         with self._open(self.info(name).shard) as archive:
             return archive.read(name)
+
+    def read_into(self, name, destination):
+        """Verify a selected sharded tensor before filling an existing CPU tensor."""
+        with self._lock:
+            if self._closed:
+                raise ValueError("Sharded archive reader is closed")
+            return _read_into(self, name, destination)
 
     def iter_bytes(self, name, *, chunk_bytes=CHUNK_BYTES):
         """Stream a tensor directly from its verified shard."""

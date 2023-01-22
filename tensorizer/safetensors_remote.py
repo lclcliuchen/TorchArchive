@@ -19,6 +19,7 @@ from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile
 from ._module_select import load_into_module as _load_into_module
 from ._ranges import MAX_RANGE_BYTES, RangeFile, strong_etag
 from ._s3 import S3RangeFile, _open_s3_client
+from ._tensor_out import read_into as _read_into
 from .archive import (
     CHUNK_BYTES,
     DEFAULT_MAX_TENSOR_BYTES,
@@ -505,6 +506,11 @@ class RemoteSafetensorsIndexReader(Mapping):
     def read(self, name):
         """Materialize one tensor without fetching other tensor payloads."""
         return self.load_state_dict((name,))[name]
+
+    def read_into(self, name, destination):
+        """Read a selected Safetensors tensor into an existing CPU destination."""
+        with self._lock:
+            return _read_into(self, name, destination)
 
     def iter_bytes(self, name, *, chunk_bytes=CHUNK_BYTES):
         """Yield bounded wire bytes. Exhaust the iterator to verify its digest."""
