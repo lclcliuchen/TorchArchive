@@ -217,6 +217,53 @@ def _check_overlapping_storage(storage_ranges):
                 selected_end, selected_name = end, name
 
 
+def _check_registered_storage(slots, groups):
+    seen = set()
+    views, ranges = {}, {}
+    for name, slot in slots.items():
+        tensor = slot.tensor
+        identifier = id(tensor)
+        if (
+            identifier in seen
+            or torch.nn.parameter.is_lazy(tensor)
+            or tensor.layout != torch.strided
+            or tensor.is_nested
+        ):
+            continue
+        seen.add(identifier)
+        storage = tensor.untyped_storage()
+        group = groups.get(identifier)
+        views.setdefault(storage, []).append((name, group))
+        if not tensor.is_meta and tensor.numel():
+            width = tensor.element_size()
+            first = storage.data_ptr() + tensor.storage_offset() * width
+            last = (
+                first
+                + (
+                    1
+                    + sum(
+                        (size - 1) * step
+                        for size, step in zip(tensor.shape, tensor.stride())
+                    )
+                )
+                * width
+            )
+            ranges.setdefault(tensor.device, []).append(
+                (first, last, name, group is not None)
+            )
+    for members in views.values():
+        if len(members) == 1:
+            continue
+        for name, group in members:
+            if group is not None and (
+                not _in_place(group) or group.original.device.type != "cpu"
+            ):
+                raise ArchiveError(
+                    f"Module tensor {name!r} shares storage through distinct tensors and requires an in-place CPU load"
+                )
+    _check_overlapping_storage(ranges)
+
+
 def _plan(
     reader,
     module,
@@ -251,8 +298,6 @@ def _plan(
         groups.setdefault(id(slot.tensor), _TiedState(slot.tensor))
 
     payload_names = []
-    storages, storage_ranges = {}, {}
-    seen = set()
     module_names = {identifier: [] for identifier in groups}
     for name, tensor in state.items():
         if id(tensor) in groups:
@@ -266,32 +311,6 @@ def _plan(
                     f"Module state {name!r} has a custom registration dictionary"
                 )
             group.registrations[id(slot.registry), slot.key] = slot
-        tensor = slot.tensor
-        if (
-            identifier not in seen
-            and not torch.nn.parameter.is_lazy(tensor)
-            and tensor.layout == torch.strided
-        ):
-            seen.add(identifier)
-            storage = tensor.untyped_storage()
-            previous = storages.setdefault(storage, (name, identifier))
-            if previous[1] != identifier and (
-                group is not None or previous[1] in groups
-            ):
-                raise ArchiveError(
-                    f"Module tensors {previous[0]!r} and {name!r} share storage through distinct tensors"
-                )
-            if not tensor.is_meta and storage.nbytes():
-                address = storage.data_ptr()
-                storage_ranges.setdefault(tensor.device, []).append(
-                    (
-                        address,
-                        address + storage.nbytes(),
-                        name,
-                        group is not None,
-                    )
-                )
-    _check_overlapping_storage(storage_ranges)
     for name in reader:
         slot = slots.get(name)
         if slot is None or name not in state or id(slot.tensor) not in groups:
@@ -335,6 +354,7 @@ def _plan(
         group.device = _device_for_group(
             group, module_names[identifier], place, default_device
         )
+    _check_registered_storage(slots, groups)
     if max_selection_bytes is not None:
         source_bytes = sum(reader.info(name).nbytes for name in payload_names)
         target_bytes = sum(
@@ -583,6 +603,7 @@ def load_into_module(
             raise ArchiveError(
                 "Module state changed during selective archive loading"
             )
+        _check_registered_storage(slots, groups)
 
     key = os.urandom(32) if reader._encrypted else None
     with (
