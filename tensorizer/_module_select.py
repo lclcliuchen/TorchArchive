@@ -217,9 +217,24 @@ def _check_overlapping_storage(storage_ranges):
                 selected_end, selected_name = end, name
 
 
+def _byte_span(tensor):
+    width = tensor.element_size()
+    first = tensor.storage_offset() * width
+    span = (
+        1
+        + sum(
+            (size - 1) * step
+            for size, step in zip(tensor.shape, tensor.stride())
+        )
+        if tensor.numel()
+        else 0
+    )
+    return first, first + span * width
+
+
 def _check_registered_storage(slots, groups):
     seen = set()
-    views, ranges = {}, {}
+    views, ranges, shared_meta = {}, {}, {}
     for name, slot in slots.items():
         tensor = slot.tensor
         identifier = id(tensor)
@@ -233,35 +248,41 @@ def _check_registered_storage(slots, groups):
         seen.add(identifier)
         storage = tensor.untyped_storage()
         group = groups.get(identifier)
-        views.setdefault(storage, []).append((name, group))
+        views.setdefault(storage, []).append((name, tensor, group))
         if not tensor.is_meta and tensor.numel():
-            width = tensor.element_size()
-            first = storage.data_ptr() + tensor.storage_offset() * width
-            last = (
-                first
-                + (
-                    1
-                    + sum(
-                        (size - 1) * step
-                        for size, step in zip(tensor.shape, tensor.stride())
-                    )
-                )
-                * width
-            )
+            start, stop = _byte_span(tensor)
+            address = storage.data_ptr()
             ranges.setdefault(tensor.device, []).append(
-                (first, last, name, group is not None)
+                (address + start, address + stop, name, group is not None)
             )
-    for members in views.values():
+    for storage, members in views.items():
         if len(members) == 1:
             continue
-        for name, group in members:
+        if all(
+            group is not None and tensor.is_meta and group.device.type == "cpu"
+            for _, tensor, group in members
+        ):
+            spans = []
+            for name, tensor, _ in members:
+                start, stop = _byte_span(tensor)
+                if not 0 <= start <= stop <= storage.nbytes():
+                    raise ArchiveError(
+                        f"Module tensor {name!r} extends beyond its shared meta storage"
+                    )
+                if start < stop:
+                    spans.append((start, stop, name, True))
+                shared_meta[id(tensor)] = storage
+            _check_overlapping_storage({storage: spans})
+            continue
+        for name, _, group in members:
             if group is not None and (
                 not _in_place(group) or group.original.device.type != "cpu"
             ):
                 raise ArchiveError(
-                    f"Module tensor {name!r} shares storage through distinct tensors and requires an in-place CPU load"
+                    f"Module tensor {name!r} shares storage through distinct tensors and requires in-place CPU loading or complete CPU materialization of the meta storage"
                 )
     _check_overlapping_storage(ranges)
+    return shared_meta
 
 
 def _plan(
@@ -354,12 +375,18 @@ def _plan(
         group.device = _device_for_group(
             group, module_names[identifier], place, default_device
         )
-    _check_registered_storage(slots, groups)
+    shared_meta = _check_registered_storage(slots, groups)
+    backing_sizes = [storage.nbytes() for storage in set(shared_meta.values())]
+    if any(size > reader._max_tensor_bytes for size in backing_sizes):
+        raise ArchiveError(
+            "Shared meta storage exceeds the materialization limit"
+        )
     if max_selection_bytes is not None:
         source_bytes = sum(reader.info(name).nbytes for name in payload_names)
-        target_bytes = sum(
+        target_bytes = sum(backing_sizes) + sum(
             group.original.numel() * group.original.element_size()
-            for group in groups.values()
+            for identifier, group in groups.items()
+            if identifier not in shared_meta
         )
         if max(source_bytes, target_bytes) > max_selection_bytes:
             raise ArchiveError(
@@ -367,7 +394,7 @@ def _plan(
             )
     if configure_payloads is not None:
         configure_payloads(groups)
-    return slots, groups, payload_names
+    return slots, groups, payload_names, shared_meta
 
 
 def _value_chunks(reader, name, target_dtype, payload=None):
@@ -479,7 +506,7 @@ def _in_place(group):
 def _signature(tensor):
     """Catch ordinary in-place updates and storage reassignment while staging."""
     return (
-        tensor._version,
+        None if tensor.is_inference() else tensor._version,
         tensor.untyped_storage(),
         tuple(tensor.shape),
         tensor.stride(),
@@ -491,9 +518,16 @@ def _signature(tensor):
 
 
 def _prepare(
-    names, slots, groups, journal, visit_payloads, staging, decode_workers
+    names,
+    slots,
+    groups,
+    journal,
+    visit_payloads,
+    staging,
+    decode_workers,
+    shared_meta,
 ):
-    pending, replacements = {}, {}
+    pending, replacements, backings = {}, {}, {}
 
     def visit(source, name, payload=None):
         identifier = id(slots[name].tensor)
@@ -511,9 +545,22 @@ def _prepare(
             size = original.numel() * original.element_size()
             pending[identifier] = journal.put(chunks, size)
         else:
-            data = torch.empty(
-                original.shape, dtype=original.dtype, device=group.device
-            )
+            storage = shared_meta.get(identifier)
+            if storage is None:
+                data = torch.empty(
+                    original.shape, dtype=original.dtype, device=group.device
+                )
+            else:
+                if storage not in backings:
+                    backings[storage] = torch.zeros(
+                        storage.nbytes(), dtype=torch.uint8, device="cpu"
+                    )
+                data = torch.empty(0, dtype=original.dtype, device="cpu").set_(
+                    backings[storage].untyped_storage(),
+                    original.storage_offset(),
+                    original.shape,
+                    original.stride(),
+                )
             if staging.enabled_for(group.device):
                 staging.copy(_raw_view(data), chunks)
             else:
@@ -575,7 +622,7 @@ def load_into_module(
 ):
     decode_workers = check_decode_workers(decode_workers)
     staging = _CudaStaging(cuda_staging_buffers)
-    slots, groups, payload_names = _plan(
+    slots, groups, payload_names, shared_meta = _plan(
         reader,
         module,
         names,
@@ -592,7 +639,6 @@ def load_into_module(
     signatures = {
         identifier: _signature(group.original)
         for identifier, group in groups.items()
-        if not group.original.is_meta
     }
 
     def check_unchanged():
@@ -622,6 +668,7 @@ def load_into_module(
                 visit_payloads,
                 staging,
                 decode_workers,
+                shared_meta,
             )
         check_unchanged()
         originals = {

@@ -215,6 +215,21 @@ publication fails and rollback succeeds. Keep the model stable throughout and
 finish loading before starting a forward or backward pass. Rollback can still
 advance PyTorch's tensor version counters.
 
+`load_into_module` can also materialize a shared meta allocation on CPU when
+the selection includes every registered view of that allocation. Contiguous
+views must occupy disjoint byte ranges. They retain their storage offsets,
+strides, and trainability. The reader initializes any gaps to zero and applies
+its materialization byte limit to the entire backing allocation.
+
+```python
+with ShardedArchiveReader("model.tzm") as archive:
+    archive.load_into_module(model, names=["weights.left", "weights.right"], device="cpu")
+```
+
+Use both names when those are the registered views of one meta allocation.
+The views can come from different shards. A failed payload check leaves the
+model's original meta registrations available for a retry.
+
 ## Resume an archive copy
 
 Build a replica manifest from a trusted local `.tza` or `.tze` file. Distribute
