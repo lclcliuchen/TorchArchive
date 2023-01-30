@@ -183,8 +183,7 @@ class RemoteShardedArchiveReader(ShardedArchiveReader):
             else:
                 yield remote
 
-    @contextmanager
-    def _open_ranges(self, shard):
+    def _range_archive(self, shard, resources):
         if len(self._range_archives) == _MAX_OPEN_SHARDS:
             raise ArchiveError(
                 "At most two remote shard streams can be active at once"
@@ -197,26 +196,24 @@ class RemoteShardedArchiveReader(ShardedArchiveReader):
         uri = self._paths[shard.file]
         if identity is not None and identity[1] is not None:
             uri += "?versionId=" + quote(identity[1], safe="")
-        with self._remote_file(uri) as file:
-            actual = file._etag, getattr(file, "_version", None)
-            if identity is not None and identity != actual:
-                raise IntegrityError(
-                    f"Remote shard {shard.file!r} changed after opening"
-                )
-            if file.seek(0, os.SEEK_END) != shard.size:
-                raise IntegrityError(
-                    f"Remote shard {shard.file!r} disagrees with its manifest size"
-                )
-            file.seek(0)
-            with ArchiveReader._from_stream(file, self._key) as archive:
-                _check_shard_index(archive, shard)
-                archive._max_tensor_bytes = self._max_tensor_bytes
-                self._range_revisions[shard.file] = actual
-                self._range_archives[id(archive)] = archive
-                try:
-                    yield archive
-                finally:
-                    self._range_archives.pop(id(archive), None)
+        file = resources.enter_context(self._remote_file(uri))
+        actual = file._etag, getattr(file, "_version", None)
+        if identity is not None and identity != actual:
+            raise IntegrityError(
+                f"Remote shard {shard.file!r} changed after opening"
+            )
+        if file.seek(0, os.SEEK_END) != shard.size:
+            raise IntegrityError(
+                f"Remote shard {shard.file!r} disagrees with its manifest size"
+            )
+        file.seek(0)
+        archive = resources.enter_context(
+            ArchiveReader._from_stream(file, self._key)
+        )
+        _check_shard_index(archive, shard)
+        archive._max_tensor_bytes = self._max_tensor_bytes
+        self._range_revisions[shard.file] = actual
+        return archive
 
     def _download(self, shard, cancel):
         _cancel_if_requested(cancel)
@@ -298,26 +295,35 @@ class RemoteShardedArchiveReader(ShardedArchiveReader):
 
     @contextmanager
     def _open(self, filename, *, cancel=None):
-        with self._lock:
-            if self._closed:
-                raise ValueError("Sharded archive reader is closed")
-            _cancel_if_requested(cancel)
-            if self._range_only:
-                with self._open_ranges(self._shards[filename]) as archive:
-                    yield archive
-                return
-            spool = self._get_spool(filename, cancel)
-            spool.uses += 1
+        with ExitStack() as resources:
+            with self._lock:
+                if self._closed:
+                    raise ValueError("Sharded archive reader is closed")
+                _cancel_if_requested(cancel)
+                if self._range_only:
+                    spool = None
+                    archive = self._range_archive(
+                        self._shards[filename], resources
+                    )
+                    self._range_archives[id(archive)] = archive
+                else:
+                    spool = self._get_spool(filename, cancel)
+                    spool.uses += 1
+                    archive = spool.archive
             try:
-                yield spool.archive
+                yield archive
             finally:
-                spool.uses -= 1
-                if (
-                    filename != self._cached
-                    and not spool.uses
-                    and filename in self._spools
-                ):
-                    self._discard(filename)
+                with self._lock:
+                    if spool is None:
+                        self._range_archives.pop(id(archive), None)
+                    else:
+                        spool.uses -= 1
+                        if (
+                            filename != self._cached
+                            and not spool.uses
+                            and filename in self._spools
+                        ):
+                            self._discard(filename)
 
     def _visit_module_payloads(self, names, visit, *, decode_workers=1):
         for filename, group in self._groups(names):

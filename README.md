@@ -686,6 +686,13 @@ archive. Close an iterator when stopping early to cancel reads that have not
 started and release its connections. Closing the archive also closes active
 iterators. Redis uses one worker.
 
+Local and remote shard readers also offer `iter_tensors`. A run of consecutive
+selections in the same shard shares one open reader. The next shard opens
+when its first tensor is needed. A selection can revisit a shard in any
+order, and skipped shards stay unopened. Use one worker for shards spooled
+entirely in memory. Remote range mode can prefetch directly from the pinned
+object.
+
 ## Read an archive directly from S3
 
 Install `tensorizer[s3]` and configure credentials and a region for the AWS

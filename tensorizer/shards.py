@@ -26,6 +26,7 @@ from .archive import (
     DEFAULT_MAX_TENSOR_BYTES,
     ArchiveReader,
     ArchiveWriter,
+    _archive_read_limits,
     _encrypted_archive,
     _positive_integer,
     _separate_paths,
@@ -486,6 +487,7 @@ class ShardedArchiveReader(Mapping):
         self._directory = _ShardDirectory(path.parent / directory)
         self._lock = threading.RLock()
         self._closed = False
+        self._open_archives = {}
 
     def __iter__(self):
         return iter(self._entries)
@@ -519,17 +521,25 @@ class ShardedArchiveReader(Mapping):
 
     @contextmanager
     def _open(self, filename, *, cancel=None):
-        with self._lock:
-            if self._closed:
-                raise ValueError("Sharded archive reader is closed")
-            with _verified_shard(
-                self._directory,
-                self._shards[filename],
-                self._key,
-                self._max_tensor_bytes,
-                cancel,
-            ) as archive:
+        with ExitStack() as resources:
+            with self._lock:
+                if self._closed:
+                    raise ValueError("Sharded archive reader is closed")
+                archive = resources.enter_context(
+                    _verified_shard(
+                        self._directory,
+                        self._shards[filename],
+                        self._key,
+                        self._max_tensor_bytes,
+                        cancel,
+                    )
+                )
+                self._open_archives[id(archive)] = archive
+            try:
                 yield archive
+            finally:
+                with self._lock:
+                    self._open_archives.pop(id(archive), None)
 
     def read(self, name):
         """Materialize one verified tensor on CPU."""
@@ -547,6 +557,19 @@ class ShardedArchiveReader(Mapping):
         """Stream a tensor directly from its verified shard."""
         with self._open(self.info(name).shard) as archive:
             yield from archive.iter_bytes(name, chunk_bytes=chunk_bytes)
+
+    def iter_tensors(self, names=None, *, prefetch_workers=1):
+        """Yield verified CPU tensors in the requested order across selected shards."""
+        workers, _ = _archive_read_limits(prefetch_workers, MAX_INDEX_BYTES)
+        with self._lock:
+            if self._closed:
+                raise ValueError("Sharded archive reader is closed")
+            selected = _merge_names(self, names, None)
+        for filename, group in groupby(selected, key=lambda info: info.shard):
+            with self._open(filename) as archive:
+                yield from archive.iter_tensors(
+                    (info.name for info in group), prefetch_workers=workers
+                )
 
     def _groups(self, names):
         if isinstance(names, str):
@@ -632,9 +655,12 @@ class ShardedArchiveReader(Mapping):
             )
 
     def close(self):
-        with self._lock:
+        with self._lock, ExitStack() as resources:
             self._closed = True
-            self._directory.close()
+            resources.callback(self._directory.close)
+            for archive in self._open_archives.values():
+                resources.callback(archive.close)
+            self._open_archives.clear()
 
     def __enter__(self):
         return self
