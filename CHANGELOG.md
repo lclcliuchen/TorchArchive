@@ -295,7 +295,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Tensor encryption
-  - Refer to [docs/encryption.md](/docs/encryption.md) for details 
+  - Refer to [docs/encryption.md](https://github.com/coreweave/tensorizer/blob/ff36daeff9d9f64bc87520b0493dad80146a3190/docs/encryption.md) for details
   - Encrypts all tensor weights in a file with minimal overhead
   - Doesn't encrypt tensor metadata, such as:
     - Tensor name
@@ -308,9 +308,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - Takes up less than 500 KiB once installed
   - Uses a parallelized version of XSalsa20-Poly1305 as its encryption algorithm
     - Splits each tensor's weights into &leq; 2 MiB chunks, encrypted separately
-  - Example usage: see [examples/encryption.py](examples/encryption.py)
+  - Example usage: see [examples/encryption.py](https://github.com/coreweave/tensorizer/blob/ff36daeff9d9f64bc87520b0493dad80146a3190/examples/encryption.py)
   - Example CLI tool to add or remove encryption from pre-serialized models:
-    [examples/encrypt_existing.py](examples/encrypt_existing.py)
+    [examples/encrypt_existing.py](https://github.com/coreweave/tensorizer/blob/ff36daeff9d9f64bc87520b0493dad80146a3190/examples/encrypt_existing.py)
 
 ### Changed
 
