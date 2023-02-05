@@ -874,23 +874,21 @@ def _merge_names(reader, names, cancel):
     return selected
 
 
-def _check_merge_destination(reader, destination):
+def _check_shard_destination(reader, destination):
     manifest = reader._manifest_path
     if manifest is None:
         return
     _separate_paths(manifest, destination)
     if destination.resolve().is_relative_to(reader._directory.path.resolve()):
         raise ArchiveError(
-            "Merge destination must be outside the source shard directory"
+            "Destination must be outside the source shard directory"
         )
     if destination.is_file() and destination.stat().st_nlink > 1:
         if any(
             shard.is_file() and shard.samefile(destination)
             for shard in reader.shard_files
         ):
-            raise ArchiveError(
-                "Merge destination must not refer to a source shard"
-            )
+            raise ArchiveError("Destination must not refer to a source shard")
 
 
 def _verify_merge(staged, expected, metadata, key, chunk_bytes, cancel):
@@ -969,7 +967,7 @@ def merge_sharded_archive(
         with source as reader, reader._lock:
             if reader._closed:
                 raise ValueError("Sharded archive reader is closed")
-            _check_merge_destination(reader, destination)
+            _check_shard_destination(reader, destination)
             selected = _merge_names(reader, names, cancel)
             metadata = reader.state_metadata
             with tempfile.NamedTemporaryFile(
@@ -1000,7 +998,7 @@ def merge_sharded_archive(
                 chunk_bytes,
                 cancel,
             )
-            _check_merge_destination(reader, destination)
+            _check_shard_destination(reader, destination)
         _cancel_if_requested(cancel)
         if _revision(staged.lstat()) != revision:
             raise IntegrityError("Merged archive changed before publication")

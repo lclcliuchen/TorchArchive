@@ -8,8 +8,9 @@ import re
 import stat
 import tempfile
 from collections import defaultdict
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from functools import partial
 from itertools import groupby
 from pathlib import Path
 
@@ -51,7 +52,11 @@ from .safetensors_io import (
     _verify_source,
     _write_checkpoint,
 )
-from .shards import _sync_directory
+from .shards import (
+    ShardedArchiveReader,
+    _check_shard_destination,
+    _sync_directory,
+)
 
 _MAX_SHARDS = 10_000
 _MAX_TOTAL_HEADERS = 100_000_000
@@ -585,6 +590,66 @@ def _commit_index(output, parent, generation):
         os.close(descriptor)
 
 
+class _ShardExport:
+    def __init__(self, reader, resources):
+        self._reader = reader
+        self._resources = resources
+        self._current = None
+        self._archive = None
+
+    @property
+    def state_metadata(self):
+        return self._reader.state_metadata
+
+    def __iter__(self):
+        return iter(self._reader)
+
+    def __contains__(self, name):
+        return name in self._reader
+
+    def info(self, name):
+        return self._reader.info(name)
+
+    def iter_bytes(self, name, *, chunk_bytes):
+        filename = self.info(name).shard
+        if filename != self._current:
+            self._resources.close()
+            self._archive = self._resources.enter_context(
+                self._reader._open(filename)
+            )
+            self._current = filename
+        yield from self._archive.iter_bytes(name, chunk_bytes=chunk_bytes)
+
+
+@contextmanager
+def _export_source(source, index, key, plaintext_output):
+    if isinstance(source, ShardedArchiveReader):
+        if key is not None:
+            raise ValueError(
+                "An open shard reader already has its source encryption key"
+            )
+        with source._lock, ExitStack() as shards:
+            if source._closed:
+                raise ValueError("Sharded archive reader is closed")
+            _check_plaintext_output(source._key, plaintext_output)
+            check = partial(_check_shard_destination, source, index)
+            check()
+            yield _ShardExport(source, shards), check
+        return
+
+    _check_plaintext_output(key, plaintext_output)
+    source = Path(source)
+    _separate_paths(source, index)
+    file, initial = _open_local(source)
+
+    def check():
+        _verify_source(file, source, initial)
+        _separate_paths(source, index)
+
+    with file, ArchiveReader._from_stream(file, key) as reader:
+        yield reader, check
+
+
 def export_safetensors_index(
     source,
     index,
@@ -596,23 +661,21 @@ def export_safetensors_index(
     metadata=None,
     chunk_bytes=CHUNK_BYTES,
 ):
-    """Publish verified sharded Safetensors files through an atomic index."""
-    _check_plaintext_output(source_encryption_key, plaintext_output)
+    """Export a native archive or open shard reader through an atomic Safetensors index."""
     chunk_bytes = _chunk_size(chunk_bytes)
     budget = _positive_integer(max_shard_bytes, "Safetensors shard byte budget")
     if budget > MAX_OFFSET:
         raise ValueError(
             "Safetensors shard byte budget exceeds the signed file length limit"
         )
-    source, index = Path(source), Path(index)
-    _separate_paths(source, index)
+    index = Path(index)
     output_directory = _CheckpointDirectory(index.parent.resolve(strict=True))
     index_target = output_directory.path / index.name
-    file, initial = _open_local(source)
     with ExitStack() as inputs:
-        inputs.enter_context(file)
-        reader = inputs.enter_context(
-            ArchiveReader._from_stream(file, source_encryption_key)
+        reader, check_source = inputs.enter_context(
+            _export_source(
+                source, index, source_encryption_key, plaintext_output
+            )
         )
         selected, strings = _export_selection(reader, names, metadata)
         strings = {"format": "pt", **(strings or {})}
@@ -669,8 +732,7 @@ def export_safetensors_index(
                 raise ArchiveError(
                     "Safetensors output index exceeds its size limit"
                 )
-            _verify_source(file, source, initial)
-            _separate_paths(source, index)
+            check_source()
             inputs.close()
             _sync_directory(stage)
             output_directory._check_root()

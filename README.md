@@ -1030,6 +1030,25 @@ to read or create the native encrypted archive. Export from an encrypted
 archive requires `--plaintext-output`. The Python equivalents are
 `import_safetensors_index` and `export_safetensors_index`.
 
+The exporter also accepts an open native shard reader. It streams selected
+tensors directly into Safetensors files and verifies the completed generation
+before publishing its index. Consecutive tensors from one source shard share
+the same open reader, even when they go to different output files.
+
+```python
+from tensorizer import ShardedArchiveReader, export_safetensors_index
+
+with ShardedArchiveReader("model.tzm") as checkpoint:
+    export_safetensors_index(
+        checkpoint, "encoder.safetensors.index.json",
+        names=["encoder.weight", "encoder.bias"], max_shard_bytes=64 << 20,
+    )
+```
+
+An open `RemoteShardedArchiveReader` works the same way. Its range mode uses
+the trusted native manifest to verify only the selected source tensors, so the
+export can stream from remote storage without a merged staging archive.
+
 #### Read selected remote Safetensors shards
 
 ```sh
