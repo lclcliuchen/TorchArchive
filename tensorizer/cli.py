@@ -495,14 +495,28 @@ def _import_safetensors_index(args):
 def _export_safetensors_index(args):
     from .safetensors_index import export_safetensors_index
 
-    export_safetensors_index(
-        args.source,
-        args.index,
-        max_shard_bytes=args.max_shard_bytes,
-        names=args.names or None,
-        source_encryption_key=_key_file(args.key_file, output=args.index),
-        plaintext_output=args.plaintext_output,
-    )
+    key = _key_file(args.key_file, output=args.index)
+    options = {
+        "max_shard_bytes": args.max_shard_bytes,
+        "names": args.names or None,
+        "plaintext_output": args.plaintext_output,
+    }
+    if args.sharded_source:
+        with _shard_reader(args.source, args, key) as source:
+            export_safetensors_index(source, args.index, **options)
+    else:
+        if (
+            args.http
+            or args.s3
+            or args.range_only
+            or args.manifest_sha256 is not None
+        ):
+            raise ValueError(
+                "Native shard source options require --sharded-source"
+            )
+        export_safetensors_index(
+            args.source, args.index, source_encryption_key=key, **options
+        )
 
 
 def _publish_s3_safetensors(args):
@@ -683,13 +697,13 @@ def _extract_delta(args):
     )
 
 
-def _shard_reader(args, key):
+def _shard_reader(location, args, key):
     from .remote_shards import RemoteShardedArchiveReader
     from .shards import ShardedArchiveReader
 
     if args.http or args.s3:
         return RemoteShardedArchiveReader(
-            args.manifest,
+            location,
             encryption_key=key,
             http=args.http,
             s3=args.s3,
@@ -700,14 +714,14 @@ def _shard_reader(args, key):
     if args.range_only:
         raise ValueError("Shard range mode requires an HTTP(S) or S3 source")
     return ShardedArchiveReader(
-        args.manifest,
+        location,
         encryption_key=key,
         expected_manifest_sha256=args.manifest_sha256,
     )
 
 
 def _verify_shards(args):
-    with _shard_reader(args, _key_file(args.key_file)) as reader:
+    with _shard_reader(args.manifest, args, _key_file(args.key_file)) as reader:
         reader.verify(args.names or None)
         print(
             json.dumps(
@@ -724,7 +738,7 @@ def _merge_shards(args):
 
     key = _key_file(args.key_file, output=args.destination)
     output_key = _key_file(args.output_key_file, output=args.destination)
-    with _shard_reader(args, key) as reader:
+    with _shard_reader(args.manifest, args, key) as reader:
         merge_sharded_archive(
             reader,
             args.destination,
@@ -975,7 +989,7 @@ def main(argv=None):
         "export-safetensors-index",
         help="publish content-addressed shards and a local Safetensors index",
     )
-    index_export.add_argument("source", type=Path)
+    index_export.add_argument("source")
     index_export.add_argument("index", type=Path)
     index_export.add_argument("names", nargs="*")
     index_export.add_argument(
@@ -985,7 +999,12 @@ def main(argv=None):
         help="logical tensor payload limit per shard",
     )
     index_export.add_argument("--plaintext-output", action="store_true")
-    _key_option(index_export)
+    index_export.add_argument(
+        "--sharded-source",
+        action="store_true",
+        help="read a native shard manifest as the source",
+    )
+    _shard_source_options(index_export)
     index_export.set_defaults(run=_export_safetensors_index)
 
     publish_safetensors = commands.add_parser(

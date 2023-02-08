@@ -1049,6 +1049,17 @@ An open `RemoteShardedArchiveReader` works the same way. Its range mode uses
 the trusted native manifest to verify only the selected source tensors, so the
 export can stream from remote storage without a merged staging archive.
 
+```sh
+tensorizer export-safetensors-index model.tzm encoder.safetensors.index.json \
+  encoder.weight encoder.bias --sharded-source --max-shard-bytes 67108864
+tensorizer export-safetensors-index https://storage.example/model.tzm encoder.safetensors.index.json \
+  encoder.weight encoder.bias --sharded-source --http --range-only \
+  --manifest-sha256 "$TRUSTED_MANIFEST_SHA256" --max-shard-bytes 67108864
+```
+
+Use `--s3` for an S3 manifest. An encrypted native source requires its key
+and the same explicit plaintext-output option as a single native archive.
+
 #### Read selected remote Safetensors shards
 
 ```sh

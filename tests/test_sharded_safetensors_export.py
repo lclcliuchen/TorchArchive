@@ -1,6 +1,7 @@
 import hashlib
 import json
 from contextlib import contextmanager
+from urllib.parse import quote
 
 import pytest
 import torch
@@ -11,10 +12,13 @@ from tensorizer import (
     RemoteShardedArchiveReader,
     ShardedArchiveReader,
     export_safetensors_index,
+    remote_shards,
     save_state_dict,
     split_archive,
 )
+from tensorizer.cli import main
 from test_remote_shards import _endpoint
+from test_s3_shards import _loopback
 
 
 def _fixture(folder, key=None):
@@ -157,3 +161,87 @@ def test_remote_native_shards_export_only_selected_checked_payloads(tmp_path):
     assert all(
         torch.equal(value, expected[name]) for name, value in official.items()
     )
+
+
+def test_cli_exports_local_and_remote_native_shards(tmp_path):
+    _, manifest, files, expected = _fixture(tmp_path)
+    local = tmp_path / "local.safetensors.index.json"
+    remote = tmp_path / "remote.safetensors.index.json"
+    anchor = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    command = "export-safetensors-index"
+    options = [
+        "--sharded-source",
+        "--max-shard-bytes",
+        "12",
+        "--manifest-sha256",
+        anchor,
+    ]
+    main([command, str(manifest), str(local), "beta", *options])
+    with _endpoint(manifest, files) as (origin, paths, _, _, requests):
+        with pytest.raises(SystemExit, match="1"):
+            main(
+                [
+                    command,
+                    origin + paths[0],
+                    str(remote),
+                    "beta",
+                    "--http",
+                    "--max-shard-bytes",
+                    "12",
+                ]
+            )
+        assert not requests
+        main(
+            [
+                command,
+                origin + paths[0],
+                str(remote),
+                "beta",
+                *options,
+                "--http",
+                "--range-only",
+            ]
+        )
+        assert {row[1] for row in requests} == {paths[0], paths[1]}
+    assert local.read_bytes() == remote.read_bytes()
+    assert torch.equal(_official_values(remote)["beta"], expected["beta"])
+
+
+def test_cli_exports_native_shards_through_the_s3_sdk(tmp_path, monkeypatch):
+    _, manifest, files, values = _fixture(tmp_path)
+    output = tmp_path / "s3.safetensors.index.json"
+    anchor = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    origin = "/synthetic-models/checkpoints"
+    with _loopback() as (server, client):
+        stored_manifest = f"{origin}/{manifest.name}"
+        manifest_version, _ = server.object(stored_manifest).store(
+            manifest.read_bytes()
+        )
+        uri = f"s3:/{stored_manifest}?versionId={quote(manifest_version, safe='')}"
+        path = f"{origin}/{files[0].parent.name}/{files[0].name}"
+        source_version, _ = server.object(path).store(files[0].read_bytes())
+        original = remote_shards._open_s3_client
+        monkeypatch.setattr(
+            remote_shards,
+            "_open_s3_client",
+            lambda timeout, _: original(timeout, client),
+        )
+        main(
+            [
+                "export-safetensors-index",
+                uri,
+                str(output),
+                "alpha",
+                "--sharded-source",
+                "--s3",
+                "--range-only",
+                "--manifest-sha256",
+                anchor,
+                "--max-shard-bytes",
+                "12",
+            ]
+        )
+        assert {
+            (entry[0], entry[2]) for entry in server.events if entry[1] == "GET"
+        } == {(stored_manifest, manifest_version), (path, source_version)}
+    assert torch.equal(_official_values(output)["alpha"], values["alpha"])
