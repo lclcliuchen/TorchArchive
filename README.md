@@ -293,6 +293,33 @@ Omit `names` to copy every tensor in index order. An explicit selection determin
 the output order and verifies only selected payloads. The destination must be
 separate from the source.
 
+### Compose a checkpoint and rename tensor keys
+
+Use `compose_archive` to copy selected tensors from open native archives or
+shard readers. Each selection names an input and an output key. The selection
+order determines the output index order. Specify `state_metadata` for the
+target model when it needs module version metadata.
+
+```python
+from tensorizer import ArchiveReader, ShardedArchiveReader, TensorSelection, compose_archive
+
+with ArchiveReader("base.tza") as base, ShardedArchiveReader("head.tzm") as head:
+    compose_archive(
+        "model.tza", {"base": base, "head": head},
+        [TensorSelection("base", "module.encoder.weight", "encoder.weight"),
+         TensorSelection("head", "classifier.bias", "head.bias")],
+        compression="zlib",
+    )
+```
+
+The composer rejects duplicate output names, checks each selected payload,
+then verifies the staged archive before replacing the destination. Optional
+`TensorSelection.sha256` values pin logical tensor bytes. With the same
+encoder, repeated plaintext exports with the same ordered selection, tensor
+bytes, metadata, and codec produce identical files. When any selected source
+is encrypted, supply an output encryption key or explicitly authorize
+plaintext output.
+
 ## Split a checkpoint into independently readable shards
 
 `split_archive` streams tensors from a local archive into native indexed

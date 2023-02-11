@@ -891,14 +891,16 @@ def _check_shard_destination(reader, destination):
             raise ArchiveError("Destination must not refer to a source shard")
 
 
-def _verify_merge(staged, expected, metadata, key, chunk_bytes, cancel):
+def _verify_merge(
+    staged, expected, metadata, key, chunk_bytes, cancel, *, label="Merged"
+):
     file, initial = _regular_file(staged)
     with file, ArchiveReader._from_stream(file, key) as archive:
         if archive.state_metadata != metadata or tuple(archive) != tuple(
             info.name for info in expected
         ):
             raise IntegrityError(
-                "Merged archive index disagrees with the source selection"
+                f"{label} archive index disagrees with the source selection"
             )
         for info in expected:
             _cancel_if_requested(cancel)
@@ -906,14 +908,14 @@ def _verify_merge(staged, expected, metadata, key, chunk_bytes, cancel):
                 info
             ):
                 raise IntegrityError(
-                    f"Merged tensor {info.name!r} disagrees with the source"
+                    f"{label} tensor {info.name!r} disagrees with the source"
                 )
             for _ in _chunks(
                 archive, info.name, cancel, chunk_bytes, verify=True
             ):
                 pass
         _assert_unchanged(
-            file, initial, "Merged archive changed during verification"
+            file, initial, f"{label} archive changed during verification"
         )
     return _revision(initial)
 

@@ -15,6 +15,7 @@ from .archive import (
     repack_archive,
     save_state_dict,
 )
+from .compose import TensorSelection, compose_archive
 from .delta import apply_delta, create_delta
 from .delta_overlay import DeltaArchiveReader, extract_delta
 from .format import ArchiveError, IntegrityError, TensorInfo
@@ -97,12 +98,14 @@ __all__ = [
     "ShardedArchiveReader",
     "TensorInfo",
     "TensorRowReader",
+    "TensorSelection",
     "TorchCheckpointReader",
     "__version__",
     "apply_delta",
     "build_replica_manifest",
     "build_row_index",
     "build_safetensors_row_catalog",
+    "compose_archive",
     "create_delta",
     "export_legacy_archive",
     "export_safetensors",
