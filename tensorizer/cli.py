@@ -97,6 +97,26 @@ def _pack_raw(args):
     )
 
 
+def _compose_archive(args):
+    from .compose_plan import compose_from_plan
+
+    keys = {}
+    for name, filename in args.source_key:
+        if name in keys:
+            raise ValueError(
+                f"More than one key file given for source {name!r}"
+            )
+        keys[name] = _key_file(Path(filename), output=args.destination)
+    compose_from_plan(
+        args.plan,
+        args.destination,
+        compression=args.compression,
+        source_keys=keys,
+        encryption_key=_key_file(args.output_key_file, output=args.destination),
+        plaintext_output=args.plaintext_output,
+    )
+
+
 def _build_replica_manifest(args):
     from .replication import build_replica_manifest
 
@@ -839,6 +859,26 @@ def main(argv=None):
     raw.add_argument("--compression", choices=CODECS, default="raw")
     _key_option(raw)
     raw.set_defaults(run=_pack_raw)
+
+    composition = commands.add_parser(
+        "compose-archive",
+        help="combine and rename tensors from native checkpoints",
+    )
+    composition.add_argument("plan", type=Path)
+    composition.add_argument("destination", type=Path)
+    composition.add_argument("--compression", choices=CODECS, default="raw")
+    composition.add_argument(
+        "--source-key",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("SOURCE", "KEY_FILE"),
+        help="key file for one named native source",
+    )
+    composition_output = composition.add_mutually_exclusive_group()
+    composition_output.add_argument("--output-key-file", type=Path)
+    composition_output.add_argument("--plaintext-output", action="store_true")
+    composition.set_defaults(run=_compose_archive)
 
     catalog = commands.add_parser(
         "build-replica-manifest",

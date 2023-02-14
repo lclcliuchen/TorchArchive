@@ -320,6 +320,32 @@ bytes, metadata, and codec produce identical files. When any selected source
 is encrypted, supply an output encryption key or explicitly authorize
 plaintext output.
 
+For repeated conversions, save the selections in a version 1 JSON plan.
+Source paths are relative to the plan directory. A native shard source can
+also specify `manifest_sha256` for the exact manifest file.
+
+```json
+{
+  "version": 1,
+  "sources": {
+    "base": {"format": "archive", "path": "base.tza"},
+    "head": {"format": "shards", "path": "head.tzm"}
+  },
+  "tensors": [
+    {"source": "base", "tensor": "module.encoder.weight", "output": "encoder.weight"},
+    {"source": "head", "tensor": "classifier.bias", "output": "head.bias"}
+  ]
+}
+```
+
+```sh
+tensorizer compose-archive compose.json model.tza --compression zlib
+```
+
+An encrypted source uses `--source-key SOURCE KEY_FILE`, where `SOURCE` is
+its label in the plan. Use `--output-key-file` to encrypt the result or
+`--plaintext-output` to explicitly authorize a plaintext result.
+
 ## Split a checkpoint into independently readable shards
 
 `split_archive` streams tensors from a local archive into native indexed
