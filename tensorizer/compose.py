@@ -20,6 +20,7 @@ from .format import (
     decode_index,
     encode_index,
 )
+from .safetensors_remote import RemoteSafetensorsIndexReader, _TensorInfo
 from .shards import (
     ShardedArchiveReader,
     ShardTensorInfo,
@@ -43,10 +44,10 @@ class TensorSelection:
 
 @dataclass(frozen=True, slots=True)
 class _Planned:
-    reader: ArchiveReader | ShardedArchiveReader
+    reader: ArchiveReader | ShardedArchiveReader | RemoteSafetensorsIndexReader
     original: str
-    output: TensorInfo | ShardTensorInfo
-    shard: str | None
+    output: TensorInfo | ShardTensorInfo | _TensorInfo
+    shard: str | tuple[str, ...] | None
 
 
 def _selected(sources, selections):
@@ -67,9 +68,12 @@ def _selected(sources, selections):
             raise ArchiveError(f"Duplicate composed tensor name {name!r}")
         outputs.add(name)
         reader = sources[selection.source]
-        if not isinstance(reader, (ArchiveReader, ShardedArchiveReader)):
+        if not isinstance(
+            reader,
+            (ArchiveReader, ShardedArchiveReader, RemoteSafetensorsIndexReader),
+        ):
             raise TypeError(
-                "Composition requires a native archive or shard reader"
+                "Composition requires a native archive, shard, or pinned Safetensors reader"
             )
         used[id(reader)] = reader
         plan.append((selection, reader))
@@ -79,6 +83,10 @@ def _selected(sources, selections):
 
 
 def _check_destination(reader, destination):
+    if isinstance(reader, RemoteSafetensorsIndexReader):
+        if reader._resources is None:
+            raise ValueError("Remote Safetensors index reader is closed")
+        return
     if isinstance(reader, ShardedArchiveReader):
         if reader._closed:
             raise ValueError("Sharded archive reader is closed")
@@ -102,30 +110,65 @@ def _check_destination(reader, destination):
 def _plan_inputs(selections):
     result = []
     for selection, reader in selections:
+        safetensors = isinstance(reader, RemoteSafetensorsIndexReader)
+        if safetensors:
+            shard = reader._weights[selection.tensor]
+            expected_shards = reader._expected_shards
+            identity = (
+                expected_shards.get(shard)
+                if expected_shards is not None
+                else None
+            )
+            if (
+                not reader._index_pinned
+                or identity is None
+                or identity.header_sha256 is None
+            ):
+                raise IntegrityError(
+                    "Safetensors composition requires trusted index and shard header digests"
+                )
         info = reader.info(selection.tensor)
+        digest = info.sha256
         if selection.sha256 is not None:
             if (
                 not isinstance(selection.sha256, str)
                 or re.fullmatch(r"[0-9a-fA-F]{64}", selection.sha256) is None
             ):
                 raise ValueError("Expected a hexadecimal SHA-256 fingerprint")
-            if selection.sha256.lower() != info.sha256:
+            provided = selection.sha256.lower()
+            if digest is not None and provided != digest:
                 raise IntegrityError(
                     f"Composed tensor {selection.tensor!r} does not match its trusted SHA-256"
                 )
+            digest = provided
+        if digest is None:
+            raise IntegrityError(
+                f"Composed tensor {selection.tensor!r} requires a trusted payload digest"
+            )
+        if not safetensors:
+            shard = (
+                info.shard if isinstance(reader, ShardedArchiveReader) else None
+            )
         result.append(
             _Planned(
                 reader,
                 selection.tensor,
-                replace(info, name=selection.output),
-                (
-                    info.shard
-                    if isinstance(reader, ShardedArchiveReader)
-                    else None
-                ),
+                replace(info, name=selection.output, sha256=digest),
+                shard,
             )
         )
     return result
+
+
+def _write_tensor(writer, info, chunks):
+    with closing(chunks):
+        writer.add_bytes(
+            info.name,
+            info.dtype,
+            info.shape,
+            chunks,
+            expected_sha256=info.sha256,
+        )
 
 
 def _write_selection(writer, selected):
@@ -133,24 +176,32 @@ def _write_selection(writer, selected):
         selected, key=lambda entry: (id(entry.reader), entry.shard)
     ):
         first = next(group)
+        entries = chain((first,), group)
+        if isinstance(first.reader, RemoteSafetensorsIndexReader):
+            reader = first.reader
+            stored = reader._shards[shard]
+            with reader._open_shard(
+                shard, stored.identity, stored.size, pinned=True
+            ) as (file, _, _):
+                for entry in entries:
+                    _write_tensor(
+                        writer,
+                        entry.output,
+                        reader._tensor_chunks(file, stored, entry.original),
+                    )
+            continue
         source = (
             first.reader._open(shard)
             if shard is not None
             else nullcontext(first.reader)
         )
         with source as reader:
-            for entry in chain((first,), group):
-                info = entry.output
-                with closing(
-                    reader.iter_bytes(entry.original, verify=False)
-                ) as chunks:
-                    writer.add_bytes(
-                        info.name,
-                        info.dtype,
-                        info.shape,
-                        chunks,
-                        expected_sha256=info.sha256,
-                    )
+            for entry in entries:
+                _write_tensor(
+                    writer,
+                    entry.output,
+                    reader.iter_bytes(entry.original, verify=False),
+                )
 
 
 def compose_archive(

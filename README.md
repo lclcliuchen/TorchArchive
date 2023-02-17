@@ -346,6 +346,22 @@ An encrypted source uses `--source-key SOURCE KEY_FILE`, where `SOURCE` is
 its label in the plan. Use `--output-key-file` to encrypt the result or
 `--plaintext-output` to explicitly authorize a plaintext result.
 
+Python compositions also accept a pinned `RemoteSafetensorsIndexReader`.
+An S3 publication receipt supplies the trusted index, shard header, and
+tensor digests. A manually configured reader needs the same pins. A selection
+can supply its own payload SHA-256 when the reader lacks that tensor digest.
+
+```python
+from tensorizer import TensorSelection, compose_archive, load_s3_safetensors_receipt
+
+receipt = load_s3_safetensors_receipt("published.receipt.json", expected_sha256=trusted_receipt_sha256)
+with receipt.open_reader() as published:
+    compose_archive(
+        "encoder.tza", {"published": published},
+        [TensorSelection("published", "model.encoder.weight", "encoder.weight")],
+    )
+```
+
 ## Split a checkpoint into independently readable shards
 
 `split_archive` streams tensors from a local archive into native indexed
