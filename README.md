@@ -396,8 +396,10 @@ the manifest and verifies selected tensors as it reads them. Use
 Keep the manifest and its sibling generation directory together when moving a
 checkpoint.
 
-Publication installs the manifest with an atomic hard link and a
-create-only destination rule. Use a filesystem with hard-link support.
+Publication checks the staged shard indexes and reads back each tensor to
+verify its logical checksum. It then installs the manifest with an atomic
+hard link and a create-only destination rule. Use a filesystem with
+hard-link support.
 `cancel` accepts an event and discards incomplete shards before publication.
 Encrypted source archives carry their key to the destination by default.
 Set `destination_encryption_key` to rotate the key or encrypt plaintext

@@ -330,3 +330,83 @@ def test_split_encrypted_manifest_and_native_shard_support_key_rotation(
         torch.testing.assert_close(
             native["sensitive-tensor-name"], expected["sensitive-tensor-name"]
         )
+
+
+def test_split_checks_logical_payload_after_the_shard_write(
+    tmp_path, small_archive, monkeypatch
+):
+    from tensorizer import ArchiveWriter
+    from tensorizer.format import HEADER
+
+    source, _ = small_archive
+    manifest = tmp_path / "prior.tzm"
+    finish = ArchiveWriter.commit
+
+    def damaged_commit(writer):
+        finish(writer)
+        path = writer._output.path
+        if path.name == "shard-00002.tza":
+            with path.open("r+b") as output:
+                output.seek(HEADER.size)
+                current = output.read(1)
+                output.seek(HEADER.size)
+                output.write(bytes([current[0] ^ 1]))
+
+    monkeypatch.setattr(ArchiveWriter, "commit", damaged_commit)
+    with pytest.raises(IntegrityError, match="SHA-256"):
+        split_archive(source, manifest, max_shard_bytes=20)
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_split_rechecks_verified_shards_before_link(
+    tmp_path, small_archive, monkeypatch
+):
+    from tensorizer import shards
+
+    source, _ = small_archive
+    manifest = tmp_path / "output.tzm"
+    write_manifest = shards._write_manifest
+
+    def change_first_shard(output, data, key):
+        write_manifest(output, data, key)
+        shard = tmp_path / data["directory"] / data["shards"][0]["file"]
+        with shard.open("ab") as file:
+            file.write(b"unexpected extra bytes")
+
+    monkeypatch.setattr(shards, "_write_manifest", change_first_shard)
+    with pytest.raises(IntegrityError, match="changed before publication"):
+        split_archive(source, manifest, max_shard_bytes=20)
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_split_preserves_an_unrelated_directory_swapped_in_during_staging(
+    tmp_path,
+    small_archive,
+    monkeypatch,
+):
+    from tensorizer import shards
+
+    source, _ = small_archive
+    manifest = tmp_path / "output.tzm"
+    write_manifest = shards._write_manifest
+    moved = tmp_path / "moved-generation"
+    sentinel = b"separate data"
+
+    def exchange_directory(output, data, key):
+        write_manifest(output, data, key)
+        directory = tmp_path / data["directory"]
+        directory.rename(moved)
+        directory.mkdir()
+        (directory / "extra").write_bytes(sentinel)
+
+    monkeypatch.setattr(shards, "_write_manifest", exchange_directory)
+    with pytest.raises(
+        IntegrityError, match="directory changed before publication"
+    ):
+        split_archive(source, manifest, max_shard_bytes=20)
+    assert not manifest.exists()
+    assert (moved / "shard-00001.tza").is_file()
+    assert [
+        path.read_bytes()
+        for path in tmp_path.glob(".tensorizer-shards-*/extra")
+    ] == [sentinel]

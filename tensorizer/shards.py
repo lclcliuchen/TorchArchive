@@ -721,6 +721,26 @@ def _write_shard(path, archive, inputs, compression, key, cancel):
     file, metadata = _regular_file(path)
     with file:
         digest = _file_digest(file, metadata, cancel)
+        expected = _Shard(
+            path.name,
+            metadata.st_size,
+            digest,
+            tuple(
+                ShardTensorInfo(
+                    info.name,
+                    info.dtype,
+                    info.shape,
+                    info.nbytes,
+                    info.sha256,
+                    path.name,
+                )
+                for info in inputs
+            ),
+        )
+        with _read_shard(file, metadata, expected, key, MAX_OFFSET) as staged:
+            for name in staged:
+                for _ in _chunks(staged, name, cancel, verify=True):
+                    pass
     return {
         "file": path.name,
         "size": metadata.st_size,
@@ -735,7 +755,7 @@ def _write_shard(path, archive, inputs, compression, key, cancel):
             }
             for info in inputs
         ],
-    }
+    }, _revision(metadata)
 
 
 def _write_manifest(file, data, key):
@@ -817,8 +837,20 @@ def split_archive(
     ):
         groups = _pack(archive, names, budget, cancel)
         directory = Path(tempfile.mkdtemp(prefix=_PREFIX, dir=manifest.parent))
+        directory_identity = _identity(directory.lstat())
         staged = None
         try:
+            verified = [
+                _write_shard(
+                    directory / _filename(number, key is not None),
+                    archive,
+                    inputs,
+                    compression,
+                    key,
+                    cancel,
+                )
+                for number, inputs in enumerate(groups, start=1)
+            ]
             data = {
                 "format": _FORMAT,
                 "version": _VERSION,
@@ -826,17 +858,7 @@ def split_archive(
                 "encrypted": key is not None,
                 "max_shard_bytes": budget,
                 "state_metadata": archive.state_metadata,
-                "shards": [
-                    _write_shard(
-                        directory / _filename(number, key is not None),
-                        archive,
-                        inputs,
-                        compression,
-                        key,
-                        cancel,
-                    )
-                    for number, inputs in enumerate(groups, start=1)
-                ],
+                "shards": [record for record, _ in verified],
             }
             with tempfile.NamedTemporaryFile(
                 mode="w+b", dir=directory, prefix=".manifest-", delete=False
@@ -846,6 +868,16 @@ def split_archive(
             _sync_directory(directory)
             _sync_directory(manifest.parent)
             _cancel_if_requested(cancel)
+            if _identity(directory.lstat()) != directory_identity:
+                raise IntegrityError(
+                    "Staged shard directory changed before publication"
+                )
+            for record, revision in verified:
+                name = record["file"]
+                if _revision((directory / name).lstat()) != revision:
+                    raise IntegrityError(
+                        f"Staged shard {name!r} changed before publication"
+                    )
             os.link(staged, manifest)
             _sync_directory(manifest.parent)
         except BaseException:
@@ -853,7 +885,9 @@ def split_archive(
                 with suppress(OSError):
                     staged.unlink()
             else:
-                shutil.rmtree(directory)
+                with suppress(OSError):
+                    if _identity(directory.lstat()) == directory_identity:
+                        shutil.rmtree(directory)
             raise
         with suppress(OSError):
             staged.unlink()
