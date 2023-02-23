@@ -514,3 +514,19 @@ def test_remote_revision_failure_during_module_hydration_preserves_state(
             overlay.load_into_module(model, names=("same", "change"))
             assert torch.equal(model.same, target["same"])
             assert torch.equal(model.change, target["change"])
+
+
+def test_reshard_delta_overlay_streams_changed_and_inherited_values(tmp_path):
+    from tensorizer.shards import ShardedArchiveReader, split_archive
+
+    metadata = {"": {"version": 2}}
+    base, delta, _, target = _checkpoint(tmp_path / "inputs", metadata=metadata)
+    selection = ("added", "same", "change")
+    destination = tmp_path / "model.tzm"
+    with DeltaArchiveReader(base, delta) as overlay:
+        split_archive(overlay, destination, names=selection, max_shard_bytes=10)
+        assert overlay.read("added").equal(target["added"])
+    with ShardedArchiveReader(destination) as output:
+        assert list(output) == list(selection)
+        assert output.state_metadata == metadata
+        assert all(output[name].equal(target[name]) for name in selection)

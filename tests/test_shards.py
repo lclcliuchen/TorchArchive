@@ -410,3 +410,107 @@ def test_split_preserves_an_unrelated_directory_swapped_in_during_staging(
         path.read_bytes()
         for path in tmp_path.glob(".tensorizer-shards-*/extra")
     ] == [sentinel]
+
+
+def test_split_borrows_native_reader_with_explicit_encryption_policy(
+    tmp_path, small_archive
+):
+    pytest.importorskip("cryptography")
+    _, state = small_archive
+    source = tmp_path / "source.tze"
+    old_key, new_key = b"s" * 32, b"t" * 32
+    save_state_dict(state, source, encryption_key=old_key)
+    destination = tmp_path / "split.tzm"
+    with ArchiveReader(source, encryption_key=old_key) as reader:
+        with pytest.raises(ValueError, match="destination key"):
+            split_archive(reader, destination, max_shard_bytes=20)
+        assert not destination.exists()
+        split_archive(
+            reader,
+            destination,
+            max_shard_bytes=20,
+            names=("wide", "empty"),
+            destination_encryption_key=new_key,
+        )
+        assert torch.equal(reader["left"], state["left"])
+        decoded = tmp_path / "plaintext.tzm"
+        split_archive(
+            reader,
+            decoded,
+            max_shard_bytes=20,
+            names="scalar",
+            plaintext_output=True,
+        )
+    with ShardedArchiveReader(destination, encryption_key=new_key) as reader:
+        assert list(reader) == ["wide", "empty"]
+        assert reader.state_metadata == state._metadata
+        assert torch.equal(reader["wide"], state["wide"])
+    with ShardedArchiveReader(decoded) as reader:
+        assert torch.equal(reader["scalar"], state["scalar"])
+
+
+def test_reshard_opens_only_one_verified_source_for_adjacent_records(
+    tmp_path, small_archive, monkeypatch
+):
+    from tensorizer import shards as implementation
+
+    source, state = small_archive
+    original, destination = (
+        tmp_path / "original.tzm",
+        tmp_path / "resharded.tzm",
+    )
+    split_archive(source, original, max_shard_bytes=32)
+    with ShardedArchiveReader(original) as reader:
+        first, unused = reader.shard_files
+        unused.write_bytes(b"invalid")
+        selected = ("scalar", "left", "right")
+        assert all(reader.info(name).shard == first.name for name in selected)
+        opened = []
+        open_shard = implementation._verified_shard
+
+        def record(directory, shard, *args):
+            opened.append(shard.file)
+            return open_shard(directory, shard, *args)
+
+        monkeypatch.setattr(implementation, "_verified_shard", record)
+        with pytest.raises(ArchiveError, match="outside the source"):
+            split_archive(
+                reader, first.parent / "nested.tzm", max_shard_bytes=20
+            )
+        split_archive(reader, destination, names=selected, max_shard_bytes=12)
+        assert opened == [first.name]
+        assert not reader._closed
+    with ShardedArchiveReader(destination) as reader:
+        assert list(reader) == list(selected)
+        assert len(reader.shard_files) == 3
+        assert all(torch.equal(reader[name], state[name]) for name in selected)
+
+
+def test_reshard_rejects_late_source_change_before_manifest_link(
+    tmp_path, small_archive, monkeypatch
+):
+    from tensorizer import shards as implementation
+
+    source, _ = small_archive
+    original, destination = (
+        tmp_path / "original.tzm",
+        tmp_path / "resharded.tzm",
+    )
+    split_archive(source, original, max_shard_bytes=32)
+    with ShardedArchiveReader(original) as reader:
+        shard = reader.shard_files[0]
+        initial = set(tmp_path.iterdir())
+        write_manifest = implementation._write_manifest
+
+        def change_input(*args):
+            write_manifest(*args)
+            with shard.open("ab") as file:
+                file.write(b"changed")
+
+        monkeypatch.setattr(implementation, "_write_manifest", change_input)
+        with pytest.raises(IntegrityError, match="changed"):
+            split_archive(
+                reader, destination, names="scalar", max_shard_bytes=12
+            )
+        assert not destination.exists()
+        assert set(tmp_path.iterdir()) == initial

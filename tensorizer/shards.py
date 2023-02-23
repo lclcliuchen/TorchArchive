@@ -800,6 +800,65 @@ def _sync_directory(path):
         os.close(descriptor)
 
 
+class _SequentialShardSource:
+    """Keep one verified source shard open across adjacent output records."""
+
+    def __init__(self, reader, resources, cancel):
+        self.reader = reader
+        self.resources = resources
+        self.cancel = cancel
+        self.filename = None
+        self.archive = None
+
+    def iter_bytes(self, name, *, chunk_bytes, verify):
+        filename = self.reader.info(name).shard
+        if self.filename != filename:
+            self.resources.close()
+            self.archive = self.resources.enter_context(
+                self.reader._open(filename, cancel=self.cancel)
+            )
+            self.filename = filename
+        yield from self.archive.iter_bytes(
+            name, chunk_bytes=chunk_bytes, verify=verify
+        )
+
+
+@contextmanager
+def _split_source(source, manifest, source_key, cancel):
+    from .delta_overlay import DeltaArchiveReader
+
+    if isinstance(
+        source, (ArchiveReader, ShardedArchiveReader, DeltaArchiveReader)
+    ):
+        if source_key is not None:
+            raise ValueError(
+                "An open source already has its source encryption key"
+            )
+        if isinstance(source, DeltaArchiveReader):
+            with source._access():
+                yield source, source, source._encrypted
+        elif isinstance(source, ShardedArchiveReader):
+            with source._lock, ExitStack() as resources:
+                if source._closed:
+                    raise ValueError("Sharded archive reader is closed")
+                _check_shard_destination(source, manifest)
+                yield source, _SequentialShardSource(
+                    source, resources, cancel
+                ), source._encrypted
+        else:
+            with source._lock:
+                if source._file.closed:
+                    raise ValueError("Archive reader is closed")
+                yield source, source, source._encrypted
+    else:
+        file, metadata = _regular_file(source)
+        with file, ArchiveReader._from_stream(file, source_key) as archive:
+            yield archive, archive, False
+            _assert_unchanged(
+                file, metadata, "Source archive changed during split"
+            )
+
+
 def split_archive(
     source,
     manifest,
@@ -809,9 +868,10 @@ def split_archive(
     compression="raw",
     source_encryption_key=None,
     destination_encryption_key=None,
+    plaintext_output=False,
     cancel=None,
 ):
-    """Split an archive without materializing tensors; publish a new manifest."""
+    """Split a local path or open checkpoint reader into new verified shards."""
     budget = _positive_integer(max_shard_bytes, "Shard byte budget")
     if budget > MAX_OFFSET:
         raise ValueError(
@@ -819,31 +879,37 @@ def split_archive(
         )
     if compression not in CODECS:
         raise ValueError(f"Compression must be one of {CODECS}")
+    if plaintext_output and destination_encryption_key is not None:
+        raise ValueError("Plaintext output cannot also have an encryption key")
     _validate_cancel(cancel)
     manifest = Path(manifest)
     if os.path.lexists(manifest):
         raise FileExistsError(f"Shard manifest already exists: {manifest}")
-    key = (
-        source_encryption_key
-        if destination_encryption_key is None
-        else destination_encryption_key
-    )
-    source_file, _ = _regular_file(source)
-    with (
-        source_file,
-        ArchiveReader._from_stream(
-            source_file, source_encryption_key
-        ) as archive,
-    ):
-        groups = _pack(archive, names, budget, cancel)
-        directory = Path(tempfile.mkdtemp(prefix=_PREFIX, dir=manifest.parent))
-        directory_identity = _identity(directory.lstat())
-        staged = None
-        try:
+
+    directory = staged = directory_identity = None
+    try:
+        with _split_source(source, manifest, source_encryption_key, cancel) as (
+            archive,
+            payloads,
+            needs_output_policy,
+        ):
+            key = destination_encryption_key
+            if key is None and not plaintext_output:
+                if needs_output_policy:
+                    raise ValueError(
+                        "An encrypted open source requires a destination key "
+                        "or plaintext_output=True"
+                    )
+                key = source_encryption_key
+            groups = _pack(archive, names, budget, cancel)
+            directory = Path(
+                tempfile.mkdtemp(prefix=_PREFIX, dir=manifest.parent)
+            )
+            directory_identity = _identity(directory.lstat())
             verified = [
                 _write_shard(
                     directory / _filename(number, key is not None),
-                    archive,
+                    payloads,
                     inputs,
                     compression,
                     key,
@@ -865,32 +931,32 @@ def split_archive(
             ) as output:
                 staged = Path(output.name)
                 _write_manifest(output, data, key)
-            _sync_directory(directory)
-            _sync_directory(manifest.parent)
-            _cancel_if_requested(cancel)
-            if _identity(directory.lstat()) != directory_identity:
+        _sync_directory(directory)
+        _sync_directory(manifest.parent)
+        _cancel_if_requested(cancel)
+        if _identity(directory.lstat()) != directory_identity:
+            raise IntegrityError(
+                "Staged shard directory changed before publication"
+            )
+        for record, revision in verified:
+            name = record["file"]
+            if _revision((directory / name).lstat()) != revision:
                 raise IntegrityError(
-                    "Staged shard directory changed before publication"
+                    f"Staged shard {name!r} changed before publication"
                 )
-            for record, revision in verified:
-                name = record["file"]
-                if _revision((directory / name).lstat()) != revision:
-                    raise IntegrityError(
-                        f"Staged shard {name!r} changed before publication"
-                    )
-            os.link(staged, manifest)
-            _sync_directory(manifest.parent)
-        except BaseException:
-            if _still_published(staged, manifest):
-                with suppress(OSError):
-                    staged.unlink()
-            else:
-                with suppress(OSError):
-                    if _identity(directory.lstat()) == directory_identity:
-                        shutil.rmtree(directory)
-            raise
-        with suppress(OSError):
-            staged.unlink()
+        os.link(staged, manifest)
+        _sync_directory(manifest.parent)
+    except BaseException:
+        if _still_published(staged, manifest):
+            with suppress(OSError):
+                staged.unlink()
+        elif directory is not None:
+            with suppress(OSError):
+                if _identity(directory.lstat()) == directory_identity:
+                    shutil.rmtree(directory)
+        raise
+    with suppress(OSError):
+        staged.unlink()
     return manifest
 
 
