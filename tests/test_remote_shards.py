@@ -485,3 +485,33 @@ def test_verify_shards_cli_uses_only_requested_remote_shard(tmp_path):
 def test_invalid_configuration_rejected_without_requests(url, kwargs, message):
     with pytest.raises(ValueError, match=message):
         RemoteShardedArchiveReader(url, **kwargs)
+
+
+def test_split_cli_streams_only_selected_remote_shard(tmp_path):
+    from tensorizer.cli import main
+
+    original, files, values = _fixture(tmp_path)
+    destination = tmp_path / "reshard.tzm"
+    anchor = hashlib.sha256(original.read_bytes()).hexdigest()
+    with _endpoint(original, files) as (origin, paths, data, _, requests):
+        result = main(
+            [
+                "split-archive",
+                origin + paths[0],
+                str(destination),
+                "right",
+                "--source-shards",
+                "--http",
+                "--range-only",
+                "--manifest-sha256",
+                anchor,
+                "--max-shard-bytes",
+                "128",
+            ]
+        )
+        assert result in (None, 0)
+        assert {record[1] for record in requests} == {paths[0], paths[-1]}
+        assert sum(item[4] for item in requests) < sum(map(len, data.values()))
+    with ShardedArchiveReader(destination) as reader:
+        assert list(reader) == ["right"]
+        assert torch.equal(reader["right"], values["right"])

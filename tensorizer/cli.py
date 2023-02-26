@@ -459,17 +459,46 @@ def _export_legacy(args):
 def _split(args):
     from .shards import split_archive
 
-    split_archive(
-        args.source,
-        args.manifest,
-        max_shard_bytes=args.max_shard_bytes,
-        names=args.names or None,
-        compression=args.compression,
-        source_encryption_key=_key_file(args.key_file, output=args.manifest),
-        destination_encryption_key=_key_file(
-            args.output_key_file, output=args.manifest
-        ),
-    )
+    source_key = _key_file(args.key_file, output=args.manifest)
+    output_key = _key_file(args.output_key_file, output=args.manifest)
+    options = {
+        "max_shard_bytes": args.max_shard_bytes,
+        "names": args.names or None,
+        "compression": args.compression,
+        "destination_encryption_key": output_key,
+        "plaintext_output": args.plaintext_output,
+    }
+
+    if args.source_shards:
+        if args.redis:
+            raise ValueError("Redis cannot open a shard manifest")
+        reader = _shard_reader(args.source, args, source_key)
+    elif args.range_only or args.manifest_sha256:
+        raise ValueError(
+            "Manifest verification options require --source-shards"
+        )
+    elif args.http or args.s3 or args.redis:
+        reader = ArchiveReader(
+            args.source,
+            encryption_key=source_key,
+            http=args.http,
+            s3=args.s3,
+            redis=args.redis,
+            timeout=args.timeout,
+        )
+    else:
+        split_archive(
+            args.source,
+            args.manifest,
+            source_encryption_key=source_key,
+            **options,
+        )
+        return
+
+    if output_key is None and not args.plaintext_output:
+        options["destination_encryption_key"] = source_key
+    with reader:
+        split_archive(reader, args.manifest, **options)
 
 
 def _import_safetensors(args):
@@ -1176,7 +1205,7 @@ def main(argv=None):
     split = commands.add_parser(
         "split-archive", help="write indexed shards and a new manifest"
     )
-    split.add_argument("source", type=Path)
+    _archive_input(split, "source")
     split.add_argument("manifest", type=Path)
     split.add_argument("names", nargs="*")
     split.add_argument(
@@ -1186,11 +1215,27 @@ def main(argv=None):
         help="uncompressed bytes per shard",
     )
     split.add_argument("--compression", choices=CODECS, default="raw")
-    _key_option(split)
     split.add_argument(
+        "--source-shards", action="store_true", help="read a shard manifest"
+    )
+    split.add_argument(
+        "--manifest-sha256", help="trusted SHA-256 of the source manifest"
+    )
+    split.add_argument(
+        "--range-only",
+        action="store_true",
+        help="read selected ranges from a trusted remote shard manifest",
+    )
+    split_output = split.add_mutually_exclusive_group()
+    split_output.add_argument(
         "--output-key-file",
         type=Path,
         help="32-byte key for the manifest and shards",
+    )
+    split_output.add_argument(
+        "--plaintext-output",
+        action="store_true",
+        help="write an unencrypted manifest and shards",
     )
     split.set_defaults(run=_split)
 

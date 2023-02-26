@@ -364,8 +364,9 @@ with receipt.open_reader() as published:
 
 ## Split a checkpoint into independently readable shards
 
-`split_archive` streams tensors from a local archive into native indexed
-shards. Each shard fits its uncompressed payload budget, and tensor order
+`split_archive` streams tensors into native indexed shards from a local archive
+path or an open `ArchiveReader`, `ShardedArchiveReader` (including remote
+shards), or `DeltaArchiveReader`. Each shard fits its uncompressed payload budget, and tensor order
 determines placement. A tensor must fit in one shard. The total file size also
 includes the archive index, framing, and any compression overhead.
 
@@ -385,8 +386,24 @@ tensorizer verify-shards model.tzm weight bias
 
 Both commands accept selected tensor names as positional arguments.
 `split-archive --key-file` opens an encrypted source and
-`--output-key-file` sets a new destination key. Use `verify-shards --key-file`
-for encrypted checkpoints.
+`--output-key-file` sets a new destination key. Use `--plaintext-output` to
+explicitly decrypt the output, and `verify-shards --key-file` to check an
+encrypted checkpoint.
+
+Reshard a selected remote checkpoint using a pinned manifest digest. Range
+mode checks the selected tensor digests and transfers their encoded ranges
+and the shard indexes. It skips untouched shards.
+
+```sh
+tensorizer split-archive s3://bucket/model.tzm encoder.tzm encoder.weight \
+  --s3 --source-shards --range-only --manifest-sha256 "$MANIFEST_SHA256" \
+  --max-shard-bytes 67108864
+```
+
+In Python, an open reader stays under the caller's ownership. Set
+`destination_encryption_key` or `plaintext_output=True` when passing an open
+encrypted reader. A local archive path can reuse `source_encryption_key`
+automatically.
 
 The manifest records each shard's exact file size and SHA-256, its tensor
 order and metadata, and the checkpoint's module metadata. The reader opens
