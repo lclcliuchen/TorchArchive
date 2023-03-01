@@ -702,6 +702,20 @@ class ArchiveReader(Mapping):
             for name in selected:
                 self._verify_tensor(name)
 
+    def verify_module(
+        self, module, *, names=None, prefixes=None, verify_payloads=True
+    ):
+        """Compare registered CPU model state and verify selected payloads."""
+        from .module_verification import verify_module
+
+        return verify_module(
+            self,
+            module,
+            names=names,
+            prefixes=prefixes,
+            verify_payloads=verify_payloads,
+        )
+
     def _verify_tensor(self, name):
         for _ in self.iter_bytes(name):
             pass

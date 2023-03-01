@@ -159,6 +159,32 @@ Initialize independent nonpersistent meta buffers separately if the model uses
 them. Hydration replaces parameter objects and skips module load hooks. Create
 optimizers after hydration and keep the module stable throughout the operation.
 
+### Verify a loaded model
+
+Use `verify_module` to compare an existing CPU model with an open native
+checkpoint. The same method supports local or remote indexed archives, sharded
+checkpoints, and delta overlays.
+
+```python
+with ArchiveReader("model.tza") as archive:
+    report = archive.verify_module(model, prefixes="encoder")
+    assert report.matches, report.tensors
+```
+
+By default, verification checks stored payloads and then compares each selected
+registered value with its indexed checksum. The report lists missing entries,
+shape or dtype differences, unsupported state and mismatched values. Exact
+comparison includes floating-point bit patterns such as signed zero. Strided
+tensors are hashed in logical order in blocks of up to 1 MiB. Repeated
+registrations of the same tensor use one computed digest. The stored module
+metadata is checked when present. Nonpersistent buffers are outside the
+PyTorch state dict.
+
+Set `verify_payloads=False` to compare values against the already loaded
+index, for example when its identity has been verified separately. The report's
+`payloads_verified` field records that choice. Keep model values and
+registrations stable during verification.
+
 ### Select and load module weights
 
 Use `load_into_module` to initialize only a named part of an existing or

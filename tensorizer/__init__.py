@@ -25,6 +25,11 @@ from .legacy import (
     migrate_legacy_archive,
 )
 from .legacy_export import export_legacy_archive
+from .module_verification import (
+    ModuleTensorVerification,
+    ModuleVerification,
+    verify_module,
+)
 from .raw import pack_raw_archive
 from .remote_shards import RemoteShardedArchiveReader
 from .replication import (
@@ -83,6 +88,8 @@ __all__ = [
     "IntegrityError",
     "LegacyArchiveReader",
     "LegacyTensorInfo",
+    "ModuleTensorVerification",
+    "ModuleVerification",
     "RemoteShardedArchiveReader",
     "RemoteSafetensorsIndexReader",
     "S3Publication",
@@ -132,4 +139,5 @@ __all__ = [
     "save_state_dict",
     "save_torch_checkpoint",
     "split_archive",
+    "verify_module",
 ]
