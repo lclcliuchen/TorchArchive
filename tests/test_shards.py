@@ -368,10 +368,11 @@ def test_split_rechecks_verified_shards_before_link(
     write_manifest = shards._write_manifest
 
     def change_first_shard(output, data, key):
-        write_manifest(output, data, key)
+        digest = write_manifest(output, data, key)
         shard = tmp_path / data["directory"] / data["shards"][0]["file"]
         with shard.open("ab") as file:
             file.write(b"unexpected extra bytes")
+        return digest
 
     monkeypatch.setattr(shards, "_write_manifest", change_first_shard)
     with pytest.raises(IntegrityError, match="changed before publication"):
@@ -393,11 +394,12 @@ def test_split_preserves_an_unrelated_directory_swapped_in_during_staging(
     sentinel = b"separate data"
 
     def exchange_directory(output, data, key):
-        write_manifest(output, data, key)
+        digest = write_manifest(output, data, key)
         directory = tmp_path / data["directory"]
         directory.rename(moved)
         directory.mkdir()
         (directory / "extra").write_bytes(sentinel)
+        return digest
 
     monkeypatch.setattr(shards, "_write_manifest", exchange_directory)
     with pytest.raises(
@@ -503,9 +505,10 @@ def test_reshard_rejects_late_source_change_before_manifest_link(
         write_manifest = implementation._write_manifest
 
         def change_input(*args):
-            write_manifest(*args)
+            digest = write_manifest(*args)
             with shard.open("ab") as file:
                 file.write(b"changed")
+            return digest
 
         monkeypatch.setattr(implementation, "_write_manifest", change_input)
         with pytest.raises(IntegrityError, match="changed"):
@@ -514,3 +517,36 @@ def test_reshard_rejects_late_source_change_before_manifest_link(
             )
         assert not destination.exists()
         assert set(tmp_path.iterdir()) == initial
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_split_reads_manifest_back_against_its_expected_bytes(
+    tmp_path, small_archive, monkeypatch, encrypted
+):
+    from tensorizer import shards
+
+    source, _ = small_archive
+    manifest = tmp_path / "output.tzm"
+    key = b"o" * 32 if encrypted else None
+    if encrypted:
+        pytest.importorskip("cryptography")
+    real_write = shards._write_manifest
+
+    def substitute_manifest(output, data, output_key):
+        digest = real_write(output, data, output_key)
+        assert data["state_metadata"] == {"": {"version": 1}}
+        # Substitute a valid manifest of the same length with different
+        # module metadata. The encrypted variant also has valid AEAD tags.
+        output.seek(0)
+        output.truncate()
+        real_write(
+            output, {**data, "state_metadata": {"": {"version": 2}}}, output_key
+        )
+        return digest
+
+    monkeypatch.setattr(shards, "_write_manifest", substitute_manifest)
+    with pytest.raises(IntegrityError, match="manifest SHA-256"):
+        split_archive(
+            source, manifest, max_shard_bytes=20, destination_encryption_key=key
+        )
+    assert list(tmp_path.iterdir()) == [source]

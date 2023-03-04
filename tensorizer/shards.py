@@ -318,7 +318,9 @@ def _decode_manifest(data, encrypted):
 
 
 @contextmanager
-def _read_manifest(file, key, *, expected_sha256=None):
+def _read_manifest(
+    file, key, *, expected_sha256=None, expected_logical_sha256=None
+):
     with ExitStack() as cleanup:
         physical_size = file.seek(0, os.SEEK_END)
         file.seek(0)
@@ -372,6 +374,13 @@ def _read_manifest(file, key, *, expected_sha256=None):
         ):
             raise IntegrityError(
                 "Shard manifest SHA-256 does not match its trusted fingerprint"
+            )
+        if (
+            expected_logical_sha256 is not None
+            and hashlib.sha256(data).hexdigest() != expected_logical_sha256
+        ):
+            raise IntegrityError(
+                "Staged shard manifest SHA-256 verification failed"
             )
         yield _decode_manifest(data, encrypted)
 
@@ -790,6 +799,20 @@ def _write_manifest(file, data, key):
         encrypted.finish()
     file.flush()
     os.fsync(file.fileno())
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _verify_staged_manifest(path, key, revision, digest):
+    file, metadata = _regular_file(path)
+    with file:
+        if _revision(metadata) != revision:
+            raise IntegrityError(
+                "Staged shard manifest changed before publication"
+            )
+        with _read_manifest(file, key, expected_logical_sha256=digest):
+            _assert_unchanged(
+                file, metadata, "Staged shard manifest changed during read"
+            )
 
 
 def _still_published(staged, destination):
@@ -944,7 +967,8 @@ def split_archive(
                 mode="w+b", dir=directory, prefix=".manifest-", delete=False
             ) as output:
                 staged = Path(output.name)
-                _write_manifest(output, data, key)
+                staged_digest = _write_manifest(output, data, key)
+                staged_revision = _revision(os.fstat(output.fileno()))
         _sync_directory(directory)
         _sync_directory(manifest.parent)
         _cancel_if_requested(cancel)
@@ -952,12 +976,18 @@ def split_archive(
             raise IntegrityError(
                 "Staged shard directory changed before publication"
             )
+        _verify_staged_manifest(staged, key, staged_revision, staged_digest)
         for record, revision in verified:
             name = record["file"]
             if _revision((directory / name).lstat()) != revision:
                 raise IntegrityError(
                     f"Staged shard {name!r} changed before publication"
                 )
+        if _revision(staged.lstat()) != staged_revision:
+            raise IntegrityError(
+                "Staged shard manifest changed before publication"
+            )
+        _cancel_if_requested(cancel)
         os.link(staged, manifest)
         _sync_directory(manifest.parent)
     except BaseException:
