@@ -794,7 +794,9 @@ with ArchiveReader("model.tza") as archive:
 ```
 
 The iterator materializes one tensor per step and shares the same range and
-worker limits as bulk loading. The reader checks all names before reading
+worker limits as bulk loading. With one worker, unencrypted HTTP and S3
+streams batch adjacent selected payloads in one range of up to 1 MiB.
+Gaps in the selection start a new request. The reader checks all names before reading
 payloads. A corrupt tensor raises before it is yielded, and earlier yielded
 tensors can still be used. Separate iterators can be interleaved on the same
 archive. Close an iterator when stopping early to cancel reads that have not

@@ -30,6 +30,7 @@ from ._prefetch import (
     LocalSnapshot,
     RangePrefetch,
     coalesce_ranges,
+    sequential_ranges,
 )
 from ._ranges import MAX_RANGE_BYTES, RangeFile
 from ._redis import open_redis_archive, put_verified_redis_archive
@@ -875,18 +876,18 @@ class ArchiveReader(Mapping):
                 if not selected:
                     return
                 fork = self._module_payload_fork()
+                ranges = coalesce_ranges(
+                    span
+                    for info in selected.values()
+                    for span in self._stored_ranges(info, CHUNK_BYTES)
+                )
                 if workers > 1:
                     if fork is None:
                         raise ArchiveError(
                             "Tensor stream prefetch requires a local, HTTP, or S3 snapshot"
                         )
-                    ranges = (
-                        span
-                        for info in selected.values()
-                        for span in self._stored_ranges(info, CHUNK_BYTES)
-                    )
                     prefetch = resources.enter_context(
-                        RangePrefetch(coalesce_ranges(ranges), fork, workers)
+                        RangePrefetch(ranges, fork, workers)
                     )
                     read_at = prefetch.read
                 else:
@@ -895,7 +896,12 @@ class ArchiveReader(Mapping):
                         if fork is None
                         else resources.enter_context(contextlib.closing(fork()))
                     )
-                    read_at = partial(self._read_from, file)
+                    if isinstance(file, (HTTPRangeFile, S3RangeFile)):
+                        read_at = resources.enter_context(
+                            sequential_ranges(ranges, file)
+                        )
+                    else:
+                        read_at = partial(self._read_from, file)
                 self._tensor_streams.add(resources)
 
             try:

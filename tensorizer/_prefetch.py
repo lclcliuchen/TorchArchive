@@ -5,7 +5,7 @@ import stat
 import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 
 from ._ranges import MAX_RANGE_BYTES, RangeFile
 from .format import ArchiveError, IntegrityError
@@ -68,6 +68,40 @@ def coalesce_ranges(ranges):
         stop = last
     if start is not None:
         yield start, stop
+
+
+@contextmanager
+def sequential_ranges(ranges, cursor):
+    """Read one checked window at a time, on the caller's thread."""
+    ranges = iter(ranges)
+    position = stop = 0
+    with ExitStack() as window:
+
+        def read(offset, length):
+            nonlocal position, stop
+            if position == stop:
+                bounds = next(ranges, None)
+                if bounds is None:
+                    raise ArchiveError(
+                        "Unexpected read after the archive range plan"
+                    )
+                position, stop = bounds
+                window.enter_context(cursor.read_window(position, stop))
+            end = offset + length
+            if not position == offset < end <= stop:
+                raise ArchiveError(
+                    "Archive reads no longer match the range plan"
+                )
+            cursor.seek(offset)
+            data = cursor.read(length)
+            if len(data) != length:
+                raise ArchiveError("Unexpected end of archive tensor payload")
+            position = end
+            if end == stop:
+                window.close()
+            return data
+
+        yield read
 
 
 class RangePrefetch:

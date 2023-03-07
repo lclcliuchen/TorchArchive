@@ -167,3 +167,64 @@ def test_s3_stream_keeps_the_indexed_version_after_current_object_changes(
             assert all(
                 event[1:3] == ("GET", version) for event in server.events
             )
+
+
+@pytest.mark.parametrize("compression", ["raw", "zlib"])
+def test_single_remote_stream_batches_adjacent_selected_payloads(
+    tmp_path, endpoint, compression
+):
+    state = {
+        name: torch.full((57,), value, dtype=torch.uint8)
+        for value, name in enumerate(("first", "second", "unused", "last"))
+    }
+    path = tmp_path / "batched.tza"
+    save_state_dict(state, path, compression=compression)
+    endpoint.archive = path.read_bytes()
+    names = ["first", "second", "last"]
+    with ArchiveReader(endpoint.url, http=True) as reader:
+        endpoint.requests.clear()
+        actual = dict(reader.iter_tensors(names))
+        assert list(actual) == names
+        assert all(actual[name].equal(state[name]) for name in names)
+        first, second, last = (reader.info(name) for name in names)
+        requests = [
+            (start, end, etag) for start, end, etag, *_ in endpoint.requests
+        ]
+        assert requests == [
+            (
+                first.offset,
+                second.offset + second.stored_nbytes - 1,
+                endpoint.etag,
+            ),
+            (last.offset, last.offset + last.stored_nbytes - 1, endpoint.etag),
+        ]
+        endpoint.requests.clear()
+        with closing(reader.iter_tensors(names)) as stream:
+            assert next(stream)[0] == "first"
+        assert [item[0] for item in endpoint.requests] == [first.offset]
+        assert not reader._tensor_streams
+
+
+def test_single_remote_stream_bounds_requests_across_large_tensor(
+    tmp_path, endpoint
+):
+    from tensorizer.archive import CHUNK_BYTES
+
+    state = {
+        "first": torch.zeros(32, dtype=torch.uint8),
+        "large": torch.zeros(2 * CHUNK_BYTES + 5, dtype=torch.uint8),
+        "tail": torch.arange(11, dtype=torch.uint8),
+    }
+    path = tmp_path / "batched-large.tza"
+    save_state_dict(state, path)
+    endpoint.archive = path.read_bytes()
+    with ArchiveReader(endpoint.url, http=True) as reader:
+        endpoint.requests.clear()
+        actual = dict(reader.iter_tensors())
+        assert all(actual[name].equal(tensor) for name, tensor in state.items())
+        assert [end - start + 1 for start, end, *_ in endpoint.requests] == [
+            32,
+            CHUNK_BYTES,
+            CHUNK_BYTES,
+            5 + 11,
+        ]
