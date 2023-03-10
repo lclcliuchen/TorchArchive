@@ -415,6 +415,9 @@ def _import_legacy(args):
         source_password=password,
         plaintext_output=args.plaintext_output,
         preserve_metadata=args.preserve_metadata,
+        http=args.http,
+        s3=args.s3,
+        timeout=args.timeout,
         max_sequential_bytes=(
             DEFAULT_MAX_SEQUENTIAL_BYTES
             if args.max_sequential_bytes is None
@@ -956,9 +959,17 @@ def main(argv=None):
     legacy = commands.add_parser(
         "import-legacy", help="migrate an upstream Tensorizer 2.x checkpoint"
     )
-    legacy.add_argument("source", type=Path)
+    legacy.add_argument("source")
     legacy.add_argument("destination", type=Path)
     legacy.add_argument("names", nargs="*")
+    transport = legacy.add_mutually_exclusive_group()
+    transport.add_argument(
+        "--http", action="store_true", help="read an HTTP(S) archive"
+    )
+    transport.add_argument(
+        "--s3", action="store_true", help="read an S3 object URI"
+    )
+    _timeout_option(legacy)
     legacy.add_argument("--compression", choices=CODECS, default="raw")
     legacy.add_argument(
         "--preserve-metadata",

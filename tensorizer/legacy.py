@@ -2,18 +2,21 @@
 
 import hashlib
 import os
+import stat
 import struct
 import sys
 import threading
 import zlib
 from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import torch
 
+from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile
 from ._legacy_encryption import (
     DEFAULT_MAX_SEQUENTIAL_BYTES,
     ChunkAuthentication,
@@ -21,6 +24,7 @@ from ._legacy_encryption import (
     password_bytes,
     read_authentication_table,
 )
+from ._s3 import S3RangeFile
 from .archive import (
     CHUNK_BYTES,
     DEFAULT_MAX_TENSOR_BYTES,
@@ -328,8 +332,33 @@ def _read_directory(
     return version, records
 
 
+def _open_legacy_file(path):
+    flags = (
+        os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    )
+    descriptor = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ArchiveError("Legacy checkpoints require regular local files")
+        return os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _legacy_revision(file):
+    metadata = os.fstat(file.fileno())
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
+
+
 class LegacyArchiveReader(Mapping):
-    """Read verified flat tensor state from a local CoreWeave Tensorizer archive."""
+    """Read verified flat tensor state from local or snapshot-pinned archives."""
 
     def __init__(
         self,
@@ -340,7 +369,15 @@ class LegacyArchiveReader(Mapping):
         encryption_key=None,
         password=None,
         preserve_metadata=False,
+        http=False,
+        s3=False,
+        timeout=DEFAULT_HTTP_TIMEOUT,
+        s3_client=None,
     ):
+        if http and s3:
+            raise ValueError("Choose one legacy archive transport: HTTP or S3")
+        if s3_client is not None and not s3:
+            raise ValueError("An S3 client requires S3 archive transport")
         if encryption_key is not None and password is not None:
             raise ValueError("Choose a legacy source key or password")
         password = password_bytes(password)
@@ -354,9 +391,28 @@ class LegacyArchiveReader(Mapping):
             max_sequential_bytes, "Sequential authentication byte limit"
         )
         self._lock = threading.Lock()
-        self._file = Path(path).open("rb")
         self._decryptor = None
+        self._local_revision = None
+        self._resources = ExitStack()
         try:
+            if s3:
+                origin = self._resources.enter_context(
+                    closing(
+                        S3RangeFile(path, timeout=timeout, client=s3_client)
+                    )
+                )
+                self._file = self._resources.enter_context(
+                    closing(origin.fork())
+                )
+            elif http:
+                self._file = self._resources.enter_context(
+                    closing(HTTPRangeFile(path, timeout=timeout))
+                )
+            else:
+                self._file = self._resources.enter_context(
+                    _open_legacy_file(path)
+                )
+                self._local_revision = _legacy_revision(self._file)
             self.format_version, self._records = _read_directory(
                 self._file,
                 decryption_requested=decryption_requested,
@@ -365,9 +421,19 @@ class LegacyArchiveReader(Mapping):
             )
             if decryption_requested:
                 self._unlock(encryption_key, password)
+            self._check_revision()
         except BaseException:
             self.close()
             raise
+
+    def _check_revision(self):
+        if (
+            self._local_revision is not None
+            and _legacy_revision(self._file) != self._local_revision
+        ):
+            raise IntegrityError(
+                "Local legacy archive changed since it was opened"
+            )
 
     def _unlock(self, key, password):
         protected = (
@@ -536,8 +602,10 @@ class LegacyArchiveReader(Mapping):
 
     def close(self):
         with self._lock:
-            self._file.close()
-            self._decryptor = None
+            try:
+                self._resources.close()
+            finally:
+                self._decryptor = None
 
     def __enter__(self):
         return self
@@ -558,8 +626,12 @@ def migrate_legacy_archive(
     plaintext_output=False,
     preserve_metadata=False,
     max_sequential_bytes=DEFAULT_MAX_SEQUENTIAL_BYTES,
+    http=False,
+    s3=False,
+    timeout=DEFAULT_HTTP_TIMEOUT,
+    s3_client=None,
 ):
-    """Verify selected legacy tensors and preserve encryption unless overridden."""
+    """Verify and stream selected legacy tensors into a native archive."""
     if plaintext_output:
         if encryption_key is not None:
             raise ValueError(
@@ -571,47 +643,55 @@ def migrate_legacy_archive(
                 "Password migration requires a destination key or explicit plaintext output"
             )
         encryption_key = source_encryption_key
-    source, destination = Path(source), Path(destination)
-    _separate_paths(source, destination)
+    destination = Path(destination)
+    if not http and not s3:
+        _separate_paths(Path(source), destination)
     if isinstance(names, str):
         names = (names,)
-    with LegacyArchiveReader(
-        source,
-        encryption_key=source_encryption_key,
-        password=source_password,
-        preserve_metadata=preserve_metadata,
-        max_sequential_bytes=max_sequential_bytes,
-    ) as reader:
-        selected = tuple(reader if names is None else names)
-        if len(set(selected)) != len(selected):
-            raise ArchiveError("Duplicate tensor names in legacy selection")
-        infos = [reader.info(name) for name in selected]
-        descriptors = [
-            {
-                "name": info.name,
-                "dtype": info.dtype,
-                "shape": list(info.shape),
-                "nbytes": info.nbytes,
-                "legacy_sha256": info.legacy_sha256,
-            }
-            for info in infos
-            if info.metadata_only
-        ]
-        metadata = None
-        if descriptors:
-            reader.verify(item["name"] for item in descriptors)
-            metadata = {
-                _LEGACY_METADATA: {
-                    "wire_version": reader.format_version,
-                    "metadata_only": descriptors,
+    with ExitStack() as publication:
+        with LegacyArchiveReader(
+            source,
+            encryption_key=source_encryption_key,
+            password=source_password,
+            preserve_metadata=preserve_metadata,
+            max_sequential_bytes=max_sequential_bytes,
+            http=http,
+            s3=s3,
+            timeout=timeout,
+            s3_client=s3_client,
+        ) as reader:
+            selected = tuple(reader if names is None else names)
+            if len(set(selected)) != len(selected):
+                raise ArchiveError("Duplicate tensor names in legacy selection")
+            infos = [reader.info(name) for name in selected]
+            descriptors = [
+                {
+                    "name": info.name,
+                    "dtype": info.dtype,
+                    "shape": list(info.shape),
+                    "nbytes": info.nbytes,
+                    "legacy_sha256": info.legacy_sha256,
                 }
-            }
-        with ArchiveWriter(
-            destination,
-            compression=compression,
-            state_metadata=metadata,
-            encryption_key=encryption_key,
-        ) as writer:
+                for info in infos
+                if info.metadata_only
+            ]
+            metadata = None
+            if descriptors:
+                reader.verify(item["name"] for item in descriptors)
+                metadata = {
+                    _LEGACY_METADATA: {
+                        "wire_version": reader.format_version,
+                        "metadata_only": descriptors,
+                    }
+                }
+            writer = publication.enter_context(
+                ArchiveWriter(
+                    destination,
+                    compression=compression,
+                    state_metadata=metadata,
+                    encryption_key=encryption_key,
+                )
+            )
             for info in infos:
                 if info.metadata_only:
                     continue
@@ -623,3 +703,4 @@ def migrate_legacy_archive(
                     info.nbytes,
                     reader.iter_bytes(info.name),
                 )
+            reader._check_revision()

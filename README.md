@@ -995,6 +995,16 @@ with LegacyArchiveReader("legacy.tensors") as source:
 migrate_legacy_archive("legacy.tensors", "model.tza", names=["layer.weight"])
 ```
 
+Use `--http` or `--s3` to migrate directly from a remote object to a local
+archive. The legacy reader validates the directory and headers, and transfers
+only the selected tensor payloads. HTTP reads use a pinned strong ETag. S3
+reads pin the object version when the service provides one and check its ETag.
+Python exposes the same transport flags on both legacy entry points.
+
+```sh
+tensorizer import-legacy s3://bucket/model.tensors encoder.tza encoder.weight --s3
+```
+
 The key option encrypts the new archive. The legacy reader supports flat tensor
 names and module parameter or buffer paths. It normalizes root-module names
 such as `.weight` to standard state-dictionary names such as `weight`.
