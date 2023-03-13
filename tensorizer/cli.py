@@ -415,6 +415,7 @@ def _import_legacy(args):
         source_password=password,
         plaintext_output=args.plaintext_output,
         preserve_metadata=args.preserve_metadata,
+        lazy_headers=args.lazy_headers,
         http=args.http,
         s3=args.s3,
         timeout=args.timeout,
@@ -970,6 +971,11 @@ def main(argv=None):
         "--s3", action="store_true", help="read an S3 object URI"
     )
     _timeout_option(legacy)
+    legacy.add_argument(
+        "--lazy-headers",
+        action="store_true",
+        help="read only selected plaintext tensor headers",
+    )
     legacy.add_argument("--compression", choices=CODECS, default="raw")
     legacy.add_argument(
         "--preserve-metadata",

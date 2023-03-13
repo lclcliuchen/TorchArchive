@@ -45,6 +45,7 @@ _FILE_PREFIX = struct.Struct("<5sI32sQ8sQQ")
 _MAGIC = b"|TZR|"
 _MAX_INDEX_BYTES = 1 << 20
 _MAX_HEADER_BYTES = 1 << 17
+_MAX_CACHED_HEADERS = 16
 _VERSIONED_INDEX = 2
 _ENCRYPTED = 1
 _LEGACY_METADATA = "__tensorizer_legacy__"
@@ -94,6 +95,22 @@ class _Record:
     crc32: int | None
     big_endian: bool
     encryption: ChunkAuthentication | None
+
+
+@dataclass(frozen=True, slots=True)
+class _IndexEntry:
+    name: str
+    encoded_name: bytes
+    kind: int
+    dtype: str
+    encoded_dtype: bytes
+    shape: tuple[int, ...]
+    width: int
+    start: int
+    offset: int
+    nbytes: int
+    big_endian: bool
+    metadata_only: bool
 
 
 class _Cursor:
@@ -229,9 +246,7 @@ def _parse_header(
     return header_for_hash, digests[1].hex(), crc32, encryption
 
 
-def _read_directory(
-    file, *, decryption_requested, preserve_metadata, max_sequential_bytes
-):
+def _read_directory(file, *, decryption_requested, preserve_metadata):
     size = file.seek(0, os.SEEK_END)
     file.seek(0)
     magic, version, flags_bytes, _, reserved, count, index_bytes = (
@@ -263,7 +278,7 @@ def _read_directory(
         raise ArchiveError("Invalid legacy index length or tensor count")
 
     index = _Cursor(_read_exact(file, index_bytes, "index"), "index entry")
-    records = {}
+    entries = {}
     next_header = _FILE_PREFIX.size + index_bytes
     for _ in range(count):
         entry_version = index.uint(4) if version == 5 else 1
@@ -275,7 +290,7 @@ def _read_directory(
         if kind not in (0, 1, 2):
             raise ArchiveError("Unsupported legacy tensor record kind")
         name = _state_name(encoded_name, kind)
-        if name in records:
+        if name in entries:
             raise ArchiveError(f"Duplicate legacy tensor name {name!r}")
         encoded_dtype = index.take(index.uint(1))
         dtype, big_endian = _dtype(encoded_dtype, version)
@@ -300,22 +315,20 @@ def _read_directory(
             raise ArchiveError(
                 f"Legacy tensor {name!r} has an invalid byte range"
             )
-        file.seek(start)
-        masked, digest, crc32, authentication = _parse_header(
-            _read_exact(file, header_bytes, "tensor header"),
+        entries[name] = _IndexEntry(
+            name,
             encoded_name,
             kind,
+            dtype,
             encoded_dtype,
             shape,
             width,
-            nbytes,
-            encrypted=encrypted,
-            max_sequential_bytes=max_sequential_bytes,
+            start,
+            offset,
+            expected,
+            big_endian,
+            metadata_only,
         )
-        info = LegacyTensorInfo(
-            name, dtype, shape, offset, expected, digest, metadata_only
-        )
-        records[name] = _Record(info, masked, crc32, big_endian, authentication)
         next_header = offset + nbytes
 
     if index.data[index.position :].strip(b"\0"):
@@ -329,7 +342,32 @@ def _read_directory(
         raise ArchiveError(
             "Legacy tensor data does not end at the file terminator"
         )
-    return version, records
+    return version, entries, encrypted
+
+
+def _read_record(file, entry, encrypted, max_sequential_bytes):
+    file.seek(entry.start)
+    masked, digest, crc32, authentication = _parse_header(
+        _read_exact(file, entry.offset - entry.start, "tensor header"),
+        entry.encoded_name,
+        entry.kind,
+        entry.encoded_dtype,
+        entry.shape,
+        entry.width,
+        0 if entry.metadata_only else entry.nbytes,
+        encrypted=encrypted,
+        max_sequential_bytes=max_sequential_bytes,
+    )
+    info = LegacyTensorInfo(
+        entry.name,
+        entry.dtype,
+        entry.shape,
+        entry.offset,
+        entry.nbytes,
+        digest,
+        entry.metadata_only,
+    )
+    return _Record(info, masked, crc32, entry.big_endian, authentication)
 
 
 def _open_legacy_file(path):
@@ -369,6 +407,7 @@ class LegacyArchiveReader(Mapping):
         encryption_key=None,
         password=None,
         preserve_metadata=False,
+        lazy_headers=False,
         http=False,
         s3=False,
         timeout=DEFAULT_HTTP_TIMEOUT,
@@ -384,10 +423,15 @@ class LegacyArchiveReader(Mapping):
         decryption_requested = (
             encryption_key is not None or password is not None
         )
+        if lazy_headers and decryption_requested:
+            raise ValueError(
+                "Lazy legacy headers require a plaintext checkpoint"
+            )
+        self._lazy_headers = lazy_headers
         self._max_tensor_bytes = _positive_integer(
             max_tensor_bytes, "Tensor byte limit"
         )
-        max_sequential_bytes = _positive_integer(
+        self._max_sequential_bytes = _positive_integer(
             max_sequential_bytes, "Sequential authentication byte limit"
         )
         self._lock = threading.Lock()
@@ -413,12 +457,17 @@ class LegacyArchiveReader(Mapping):
                     _open_legacy_file(path)
                 )
                 self._local_revision = _legacy_revision(self._file)
-            self.format_version, self._records = _read_directory(
-                self._file,
-                decryption_requested=decryption_requested,
-                preserve_metadata=preserve_metadata,
-                max_sequential_bytes=max_sequential_bytes,
+            self.format_version, self._entries, self._encrypted = (
+                _read_directory(
+                    self._file,
+                    decryption_requested=decryption_requested,
+                    preserve_metadata=preserve_metadata,
+                )
             )
+            self._records = OrderedDict()
+            if not lazy_headers:
+                for name in self:
+                    self._record(name)
             if decryption_requested:
                 self._unlock(encryption_key, password)
             self._check_revision()
@@ -460,20 +509,46 @@ class LegacyArchiveReader(Mapping):
         )
 
     def __len__(self):
-        return len(self._records)
+        return len(self._entries)
 
     def __iter__(self):
-        return iter(self._records)
+        return iter(self._entries)
 
     def __contains__(self, name):
-        return name in self._records
+        return name in self._entries
 
     def __getitem__(self, name):
         return self.read(name)
 
+    def _record(self, name):
+        with self._lock:
+            record = self._records.get(name)
+            if record is None:
+                if self._file.closed:
+                    raise ValueError("Legacy archive reader is closed")
+                if self._lazy_headers:
+                    self._check_revision()
+                record = _read_record(
+                    self._file,
+                    self._entries[name],
+                    self._encrypted,
+                    self._max_sequential_bytes,
+                )
+                if self._lazy_headers:
+                    self._check_revision()
+                self._records[name] = record
+                if (
+                    self._lazy_headers
+                    and len(self._records) > _MAX_CACHED_HEADERS
+                ):
+                    self._records.popitem(last=False)
+            elif self._lazy_headers:
+                self._records.move_to_end(name)
+            return record
+
     def info(self, name):
-        """Return the tensor descriptor without reading its payload."""
-        return self._records[name].info
+        """Validate the tensor's record header and return its descriptor."""
+        return self._record(name).info
 
     @property
     def state_metadata(self):
@@ -509,7 +584,7 @@ class LegacyArchiveReader(Mapping):
     def iter_bytes(self, name, *, chunk_bytes=CHUNK_BYTES):
         """Yield canonical little-endian bytes and verify on iterator exhaustion."""
         size = min(CHUNK_BYTES, _positive_integer(chunk_bytes, "Chunk size"))
-        record = self._records[name]
+        record = self._record(name)
         info = record.info
         with self._lock:
             if self._file.closed:
@@ -557,7 +632,7 @@ class LegacyArchiveReader(Mapping):
                 f"This PyTorch build does not support dtype {info.dtype!r}"
             )
         if info.metadata_only:
-            self._verify_metadata_only(self._records[name])
+            self._verify_metadata_only(self._record(name))
         try:
             tensor = torch.empty(
                 info.shape,
@@ -586,7 +661,7 @@ class LegacyArchiveReader(Mapping):
         if isinstance(names, str):
             names = (names,)
         for name in self if names is None else names:
-            record = self._records[name]
+            record = self._record(name)
             if record.info.metadata_only:
                 self._verify_metadata_only(record)
                 continue
@@ -626,6 +701,7 @@ def migrate_legacy_archive(
     plaintext_output=False,
     preserve_metadata=False,
     max_sequential_bytes=DEFAULT_MAX_SEQUENTIAL_BYTES,
+    lazy_headers=False,
     http=False,
     s3=False,
     timeout=DEFAULT_HTTP_TIMEOUT,
@@ -655,6 +731,7 @@ def migrate_legacy_archive(
             password=source_password,
             preserve_metadata=preserve_metadata,
             max_sequential_bytes=max_sequential_bytes,
+            lazy_headers=lazy_headers,
             http=http,
             s3=s3,
             timeout=timeout,
@@ -663,21 +740,25 @@ def migrate_legacy_archive(
             selected = tuple(reader if names is None else names)
             if len(set(selected)) != len(selected):
                 raise ArchiveError("Duplicate tensor names in legacy selection")
-            infos = [reader.info(name) for name in selected]
-            descriptors = [
-                {
-                    "name": info.name,
-                    "dtype": info.dtype,
-                    "shape": list(info.shape),
-                    "nbytes": info.nbytes,
-                    "legacy_sha256": info.legacy_sha256,
-                }
-                for info in infos
-                if info.metadata_only
-            ]
+            entries = [reader._entries[name] for name in selected]
+            descriptors = []
+            for entry in entries:
+                if not entry.metadata_only:
+                    continue
+                record = reader._record(entry.name)
+                reader._verify_metadata_only(record)
+                info = record.info
+                descriptors.append(
+                    {
+                        "name": info.name,
+                        "dtype": info.dtype,
+                        "shape": list(info.shape),
+                        "nbytes": info.nbytes,
+                        "legacy_sha256": info.legacy_sha256,
+                    }
+                )
             metadata = None
             if descriptors:
-                reader.verify(item["name"] for item in descriptors)
                 metadata = {
                     _LEGACY_METADATA: {
                         "wire_version": reader.format_version,
@@ -692,15 +773,15 @@ def migrate_legacy_archive(
                     encryption_key=encryption_key,
                 )
             )
-            for info in infos:
-                if info.metadata_only:
+            for entry in entries:
+                if entry.metadata_only:
                     continue
-                writer._check_entry(info.name)
+                writer._check_entry(entry.name)
                 writer._append(
-                    info.name,
-                    info.dtype,
-                    info.shape,
-                    info.nbytes,
-                    reader.iter_bytes(info.name),
+                    entry.name,
+                    entry.dtype,
+                    entry.shape,
+                    entry.nbytes,
+                    reader.iter_bytes(entry.name),
                 )
             reader._check_revision()

@@ -145,3 +145,90 @@ def test_legacy_refuses_fifo_without_waiting_for_a_writer(tmp_path):
     os.mkfifo(path)
     with pytest.raises(ArchiveError, match="regular local files"):
         LegacyArchiveReader(path)
+
+
+def test_lazy_headers_skip_unselected_remote_record_headers(tmp_path, endpoint):
+    source, values = _legacy_fixture(tmp_path)
+    endpoint.archive = source.read_bytes()
+    first, second = tmp_path / "eager.tza", tmp_path / "lazy.tza"
+    migrate_legacy_archive(endpoint.url, first, names="tail", http=True)
+    eager = list(endpoint.requests)
+    endpoint.requests.clear()
+    assert main(
+        [
+            "import-legacy",
+            endpoint.url,
+            str(second),
+            "tail",
+            "--http",
+            "--lazy-headers",
+        ]
+    ) in (None, 0)
+    assert first.read_bytes() == second.read_bytes()
+    assert len(eager) - len(endpoint.requests) == len(values) - 1
+    with ArchiveReader(second) as reader:
+        assert b"".join(reader.iter_bytes("tail")) == values["tail"]
+
+
+def test_lazy_header_corruption_only_fails_when_selected(tmp_path, endpoint):
+    from tensorizer.legacy import _FILE_PREFIX
+
+    source, values = _legacy_fixture(tmp_path)
+    contents = bytearray(source.read_bytes())
+    index_bytes = _FILE_PREFIX.unpack_from(contents)[-1]
+    contents[_FILE_PREFIX.size + index_bytes] = 0
+    endpoint.archive = bytes(contents)
+    destination = tmp_path / "native.tza"
+    with pytest.raises(ArchiveError, match="header disagrees"):
+        migrate_legacy_archive(
+            endpoint.url, destination, http=True, names="tail"
+        )
+    migrate_legacy_archive(
+        endpoint.url, destination, http=True, names="tail", lazy_headers=True
+    )
+    previous = destination.read_bytes()
+    with pytest.raises(ArchiveError, match="header disagrees"):
+        migrate_legacy_archive(
+            endpoint.url,
+            destination,
+            http=True,
+            names=["tail", "small"],
+            lazy_headers=True,
+        )
+    assert destination.read_bytes() == previous
+    with ArchiveReader(destination) as reader:
+        assert b"".join(reader.iter_bytes("tail")) == values["tail"]
+
+
+def test_lazy_header_cache_reuses_recent_records_and_bounds_memory(
+    tmp_path, endpoint
+):
+    from tensorizer.legacy import _MAX_CACHED_HEADERS
+
+    names = [f"p{i}" for i in range(_MAX_CACHED_HEADERS + 3)]
+    endpoint.archive = binary_checkpoint(
+        [Tensor(name.encode(), b"|u1", (1,), b"x") for name in names]
+    )
+    with LegacyArchiveReader(
+        endpoint.url, http=True, lazy_headers=True
+    ) as reader:
+        assert list(reader) == names
+        assert not reader._records
+        for name in names:
+            reader.info(name)
+        assert len(reader._records) == _MAX_CACHED_HEADERS
+        endpoint.requests.clear()
+        assert reader.info(names[-1]).nbytes == 1
+        assert not endpoint.requests
+        assert reader.info(names[0]).nbytes == 1
+        assert len(endpoint.requests) == 1
+        assert len(reader._records) == _MAX_CACHED_HEADERS
+
+
+def test_lazy_headers_require_plaintext(tmp_path):
+    with pytest.raises(ValueError, match="plaintext"):
+        LegacyArchiveReader(
+            tmp_path / "encrypted.tensors",
+            encryption_key=b"x" * 32,
+            lazy_headers=True,
+        )

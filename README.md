@@ -1002,8 +1002,14 @@ reads pin the object version when the service provides one and check its ETag.
 Python exposes the same transport flags on both legacy entry points.
 
 ```sh
-tensorizer import-legacy s3://bucket/model.tensors encoder.tza encoder.weight --s3
+tensorizer import-legacy s3://bucket/model.tensors encoder.tza encoder.weight --s3 --lazy-headers
 ```
+
+For plaintext archives, `--lazy-headers` or `lazy_headers=True` validates the
+complete index and file terminator, then checks individual headers on demand.
+This reduces remote requests when selecting a few names. Eager validation is
+the default and checks every tensor header. A lazy reader's `verify()` checks
+all headers and payloads.
 
 The key option encrypts the new archive. The legacy reader supports flat tensor
 names and module parameter or buffer paths. It normalizes root-module names
