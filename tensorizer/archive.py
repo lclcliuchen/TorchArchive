@@ -163,6 +163,16 @@ def _little_endian_chunks(tensor, lane_bytes):
                     )
 
 
+def _fill_cpu_bytes(raw, chunks, lane):
+    with memoryview(raw) as target:
+        offset = 0
+        for chunk in chunks:
+            target[offset : offset + len(chunk)] = chunk
+            offset += len(chunk)
+    if sys.byteorder != "little" and lane > 1:
+        raw.view(f"u{lane}").byteswap(inplace=True)
+
+
 def _byte_chunks(chunks):
     for chunk in chunks:
         with memoryview(chunk) as view, view.cast("B") as data:
@@ -682,15 +692,38 @@ class ArchiveReader(Mapping):
                 f"Cannot allocate tensor {name!r} with shape {info.shape}: {error}"
             ) from error
         raw = tensor.reshape(-1).view(torch.uint8).numpy()
-        with memoryview(raw) as target:
-            offset = 0
-            for chunk in chunks:
-                target[offset : offset + len(chunk)] = chunk
-                offset += len(chunk)
-        lane = DTYPES[info.dtype][1]
-        if sys.byteorder != "little" and lane > 1:
-            raw.view(f"u{lane}").byteswap(inplace=True)
+        _fill_cpu_bytes(raw, chunks, DTYPES[info.dtype][1])
         return tensor
+
+    def _read_ndarray(self, name, chunks, *, allow_opaque):
+        import numpy as np
+
+        info = self.info(name)
+        self._check_materialization_limit(info)
+        width, lane = DTYPES[info.dtype]
+        try:
+            dtype = np.dtype(info.dtype)
+        except TypeError:
+            dtype = None
+        if (
+            dtype is None
+            or dtype.itemsize != width
+            or dtype.kind not in "biufc"
+        ):
+            if not allow_opaque:
+                raise ArchiveError(
+                    f"Tensor {name!r} dtype {info.dtype!r} requires allow_opaque"
+                )
+            # Opaque NumPy items retain the archive's little-endian bytes.
+            dtype, lane = np.dtype(f"V{width}"), 1
+        try:
+            array = np.empty(info.shape, dtype=dtype)
+        except (MemoryError, ValueError, OverflowError) as error:
+            raise ArchiveError(
+                f"Cannot allocate array {name!r} with shape {info.shape}: {error}"
+            ) from error
+        _fill_cpu_bytes(array.reshape(-1).view(np.uint8), chunks, lane)
+        return array
 
     def verify(self, names=None):
         """Check stored payloads without allocating complete tensors."""
@@ -852,6 +885,23 @@ class ArchiveReader(Mapping):
 
     def iter_tensors(self, names=None, *, prefetch_workers=None):
         """Yield `(name, tensor)` in selection order after each payload verifies."""
+        return self._iter_materialized(
+            names, prefetch_workers, self._read_tensor
+        )
+
+    def iter_numpy_arrays(
+        self, names=None, *, prefetch_workers=None, allow_opaque=False
+    ):
+        """Yield verified CPU NumPy arrays with one final allocation per array."""
+        if not isinstance(allow_opaque, bool):
+            raise TypeError("allow_opaque must be a boolean")
+        return self._iter_materialized(
+            names,
+            prefetch_workers,
+            partial(self._read_ndarray, allow_opaque=allow_opaque),
+        )
+
+    def _iter_materialized(self, names, prefetch_workers, materialize):
         workers = (
             self._prefetch_workers
             if prefetch_workers is None
@@ -912,9 +962,9 @@ class ArchiveReader(Mapping):
                         with contextlib.closing(
                             self._iter_payload(name, CHUNK_BYTES, True, read_at)
                         ) as chunks:
-                            tensor = self._read_tensor(name, chunks)
-                    yield name, tensor
-                    del tensor
+                            value = materialize(name, chunks)
+                    yield name, value
+                    del value
             finally:
                 with self._lock:
                     self._tensor_streams.discard(resources)

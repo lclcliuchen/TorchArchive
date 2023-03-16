@@ -810,6 +810,26 @@ order, and skipped shards stay unopened. Use one worker for shards spooled
 entirely in memory. Remote range mode can prefetch directly from the pinned
 object.
 
+#### Stream directly into NumPy
+
+Use `iter_numpy_arrays` for consumers that work with NumPy arrays. The reader
+decodes and verifies each selected payload directly into one writable CPU
+array, preserving shape and dtype. It uses the same ordered and bounded
+range workers as `iter_tensors`.
+
+```python
+from contextlib import closing
+
+with ArchiveReader("model.tza") as archive:
+    with closing(archive.iter_numpy_arrays("encoder.weight")) as arrays:
+        name, weights = next(arrays)
+```
+
+For dtypes without a native NumPy representation, such as PyTorch bfloat16,
+pass `allow_opaque=True`. The resulting fixed-width void array preserves the
+logical shape and little-endian bytes. The original dtype remains available
+as `archive.info(name).dtype`.
+
 ## Read an archive directly from S3
 
 Install `tensorizer[s3]` and configure credentials and a region for the AWS
