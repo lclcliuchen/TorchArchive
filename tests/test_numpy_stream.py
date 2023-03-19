@@ -90,3 +90,61 @@ def test_numpy_stream_shares_batched_remote_protocol_and_verifies_before_yield(
         assert np.array_equal(
             dict(reader.iter_numpy_arrays("good"))["good"], good.numpy()
         )
+
+
+def test_sharded_numpy_stream_checks_selected_shards_without_torch_materialization(
+    tmp_path, monkeypatch
+):
+    from tensorizer import ShardedArchiveReader, split_archive
+
+    path, manifest = tmp_path / "source.tza", tmp_path / "checkpoint.tzm"
+    state = {
+        "first": torch.arange(16, dtype=torch.float32),
+        "unused": torch.arange(16, dtype=torch.float32),
+        "last": torch.arange(16, dtype=torch.float32) - 5,
+    }
+    save_state_dict(state, path)
+    split_archive(path, manifest, max_shard_bytes=64)
+    expected = {name: tensor.numpy() for name, tensor in state.items()}
+
+    def allocation_attempt(*args, **kwargs):
+        pytest.fail("A direct NumPy stream allocated a PyTorch tensor")
+
+    monkeypatch.setattr(torch, "empty", allocation_attempt)
+    with ShardedArchiveReader(manifest) as reader:
+        reader.shard_files[1].write_bytes(b"damaged unused shard")
+        actual = dict(reader.iter_numpy_arrays(["last", "first"]))
+        assert list(actual) == ["last", "first"]
+        assert all(
+            np.array_equal(array, expected[name])
+            for name, array in actual.items()
+        )
+        with pytest.raises(IntegrityError):
+            dict(reader.iter_numpy_arrays())
+        with closing(reader.iter_numpy_arrays("first")) as stream:
+            assert next(stream)[0] == "first"
+        assert not reader._open_archives
+
+
+def test_sharded_numpy_stream_reads_pinned_remote_ranges(tmp_path):
+    import hashlib
+
+    from tensorizer import RemoteShardedArchiveReader
+    from test_remote_shards import _endpoint, _fixture
+
+    manifest, shards, state = _fixture(tmp_path)
+    anchor = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    with _endpoint(manifest, shards) as (origin, paths, records, _, requests):
+        with RemoteShardedArchiveReader(
+            origin + paths[0],
+            http=True,
+            expected_manifest_sha256=anchor,
+            range_only=True,
+        ) as reader:
+            actual = dict(reader.iter_numpy_arrays("right"))
+        assert list(actual) == ["right"]
+        assert np.array_equal(actual["right"], state["right"].numpy())
+        assert {item[1] for item in requests} == {paths[0], paths[-1]}
+        assert sum(item[4] for item in requests) < sum(
+            map(len, records.values())
+        )

@@ -815,7 +815,8 @@ object.
 Use `iter_numpy_arrays` for consumers that work with NumPy arrays. The reader
 decodes and verifies each selected payload directly into one writable CPU
 array, preserving shape and dtype. It uses the same ordered and bounded
-range workers as `iter_tensors`.
+range workers as `iter_tensors`. Local and remote sharded readers provide
+the same API and open only shards containing selected arrays.
 
 ```python
 from contextlib import closing

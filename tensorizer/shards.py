@@ -14,6 +14,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
+from functools import partial
 from itertools import groupby
 from pathlib import Path
 
@@ -569,6 +570,23 @@ class ShardedArchiveReader(Mapping):
 
     def iter_tensors(self, names=None, *, prefetch_workers=1):
         """Yield verified CPU tensors in the requested order across selected shards."""
+        return self._iter_selected(
+            names, prefetch_workers, ArchiveReader.iter_tensors
+        )
+
+    def iter_numpy_arrays(
+        self, names=None, *, prefetch_workers=1, allow_opaque=False
+    ):
+        """Yield verified NumPy arrays directly from selected shards."""
+        if not isinstance(allow_opaque, bool):
+            raise TypeError("allow_opaque must be a boolean")
+        return self._iter_selected(
+            names,
+            prefetch_workers,
+            partial(ArchiveReader.iter_numpy_arrays, allow_opaque=allow_opaque),
+        )
+
+    def _iter_selected(self, names, prefetch_workers, read):
         workers, _ = _archive_read_limits(prefetch_workers, MAX_INDEX_BYTES)
         with self._lock:
             if self._closed:
@@ -576,8 +594,10 @@ class ShardedArchiveReader(Mapping):
             selected = _merge_names(self, names, None)
         for filename, group in groupby(selected, key=lambda info: info.shard):
             with self._open(filename) as archive:
-                yield from archive.iter_tensors(
-                    (info.name for info in group), prefetch_workers=workers
+                yield from read(
+                    archive,
+                    (info.name for info in group),
+                    prefetch_workers=workers,
                 )
 
     def _groups(self, names):
