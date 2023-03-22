@@ -530,3 +530,70 @@ def test_reshard_delta_overlay_streams_changed_and_inherited_values(tmp_path):
         assert list(output) == list(selection)
         assert output.state_metadata == metadata
         assert all(output[name].equal(target[name]) for name in selection)
+
+
+def test_delta_iterates_selected_native_tensors_and_numpy_arrays(
+    tmp_path, monkeypatch
+):
+    import numpy as np
+
+    base, delta, _, target = _checkpoint(tmp_path / "inputs")
+    _damage(base, "removed")
+    names = ("same", "added", "change", "large")
+    reference = {name: target[name].numpy() for name in names}
+    with DeltaArchiveReader(base, delta) as reader:
+        with closing(reader.iter_tensors(names, prefetch_workers=2)) as tensors:
+            name, first = next(tensors)
+            assert name == "same" and first.equal(target[name])
+
+        def allocation_attempt(*args, **kwargs):
+            pytest.fail(
+                "A direct NumPy overlay stream allocated a PyTorch tensor"
+            )
+
+        monkeypatch.setattr(torch, "empty", allocation_attempt)
+        actual = dict(reader.iter_numpy_arrays(names))
+        assert list(actual) == list(names)
+        assert all(
+            np.array_equal(actual[name], reference[name]) for name in names
+        )
+        with pytest.raises(ArchiveError, match="Duplicate target tensor"):
+            next(reader.iter_numpy_arrays(["same", "same"]))
+        assert list(reader.iter_numpy_arrays([])) == []
+
+
+def test_delta_tensor_stream_checks_revisions_and_releases_early(tmp_path):
+    base, delta, _, target = _checkpoint(tmp_path / "inputs")
+    with DeltaArchiveReader(base, delta) as reader:
+        original = reader._sources["same"]
+        with closing(reader.iter_tensors(["same", "large"])) as stream:
+            assert next(stream)[1].equal(target["same"])
+        assert not original._tensor_streams
+        with closing(reader.iter_tensors(["same", "large"])) as stream:
+            assert next(stream)[1].equal(target["same"])
+            _damage(base, "large")
+            with pytest.raises(IntegrityError, match="changed"):
+                next(stream)
+        assert not original._tensor_streams
+
+
+def test_remote_delta_numpy_stream_fetches_only_selected_payload_ranges(
+    tmp_path,
+):
+    import numpy as np
+
+    base, delta, _, target = _checkpoint(tmp_path / "inputs", large=True)
+    names = ("same", "change", "added")
+    with _endpoint(base, (delta,)) as (origin, paths, _, _, requests):
+        with DeltaArchiveReader(*(origin + path for path in paths)) as overlay:
+            requests.clear()
+            result = dict(overlay.iter_numpy_arrays(names))
+            assert list(result) == list(names)
+            assert all(
+                np.array_equal(result[name], target[name].numpy())
+                for name in names
+            )
+            assert {item[1] for item in requests} == set(paths)
+            assert sum(item[4] for item in requests) == sum(
+                overlay.info(name).nbytes for name in names
+            )

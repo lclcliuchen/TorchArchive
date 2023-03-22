@@ -1392,6 +1392,12 @@ by default. When input keys differ, set `--output-key-file` or explicitly select
 
 ### Read the final checkpoint without reconstruction
 
+Use `DeltaArchiveReader.iter_tensors` or `iter_numpy_arrays` to process
+selected final-state values in order, one tensor or array at a time. Each
+value is read directly from its contributing base or delta and verified
+before it is yielded. Consecutive selections from the same source share
+its ordered range reader.
+
 ```sh
 tensorizer extract-delta base.tza update.tza weights.tza encoder.weight
 tensorizer extract-delta https://storage.example/base.tza \

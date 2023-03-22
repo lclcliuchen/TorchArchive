@@ -5,7 +5,8 @@ import os
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from functools import partial
 from itertools import chain, groupby, islice
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -17,6 +18,7 @@ from .archive import (
     DEFAULT_MAX_TENSOR_BYTES,
     ArchiveReader,
     ArchiveWriter,
+    _archive_read_limits,
     _positive_integer,
     _separate_paths,
 )
@@ -58,6 +60,23 @@ def _delta_sources(deltas, key, keys):
         if len(keys) != len(deltas):
             raise ValueError("Provide one key option for each ordered delta")
     return deltas, keys
+
+
+def _selection(reader, names):
+    names = (
+        reader
+        if names is None
+        else (names,) if isinstance(names, str) else names
+    )
+    selected = {}
+    for name in names:
+        check_name(name)
+        if name in selected:
+            raise ArchiveError(
+                f"Duplicate target tensor {name!r} in delta selection"
+            )
+        selected[name] = reader.info(name)
+    return selected
 
 
 def _transport(location):
@@ -247,6 +266,44 @@ class DeltaArchiveReader(Mapping):
                 name, chunk_bytes=chunk_bytes, verify=verify
             )
 
+    def iter_tensors(self, names=None, *, prefetch_workers=1):
+        """Yield verified PyTorch tensors from base and delta archives in order."""
+        return self._iter_selected(
+            names, prefetch_workers, ArchiveReader.iter_tensors
+        )
+
+    def iter_numpy_arrays(
+        self, names=None, *, prefetch_workers=1, allow_opaque=False
+    ):
+        """Yield verified NumPy arrays directly from base and delta archives."""
+        if not isinstance(allow_opaque, bool):
+            raise TypeError("allow_opaque must be a boolean")
+        return self._iter_selected(
+            names,
+            prefetch_workers,
+            partial(ArchiveReader.iter_numpy_arrays, allow_opaque=allow_opaque),
+        )
+
+    def _iter_selected(self, names, prefetch_workers, read):
+        workers, _ = _archive_read_limits(prefetch_workers, MAX_INDEX_BYTES)
+        with self._access():
+            selected = _selection(self, names)
+        for _, group in groupby(
+            selected, key=lambda name: id(self._sources[name])
+        ):
+            first = next(group)
+            source = self._sources[first]
+            with closing(
+                read(source, chain((first,), group), prefetch_workers=workers)
+            ) as entries:
+                while True:
+                    with self._access():
+                        entry = next(entries, None)
+                    if entry is None:
+                        break
+                    yield entry
+                    del entry
+
     def _visit(self, names, visit, *, decode_workers=1):
         names = (
             self
@@ -382,19 +439,7 @@ def extract_delta(
         timeout=timeout,
         s3_client=s3_client,
     ) as reader:
-        names = (
-            reader
-            if names is None
-            else (names,) if isinstance(names, str) else names
-        )
-        selected = {}
-        for name in names:
-            check_name(name)
-            if name in selected:
-                raise ArchiveError(
-                    f"Duplicate target tensor {name!r} in delta selection"
-                )
-            selected[name] = reader.info(name)
+        selected = _selection(reader, names)
         with ArchiveWriter(
             destination,
             compression=compression,
