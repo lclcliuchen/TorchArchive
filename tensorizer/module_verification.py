@@ -1,7 +1,6 @@
 """Compare registered model values with an indexed checkpoint without restoring it."""
 
 import hashlib
-import math
 from dataclasses import dataclass
 from typing import Literal
 
@@ -9,8 +8,8 @@ import torch
 
 from ._module import _registrations, _unchanged
 from ._module_select import _matches, _metadata_matches, _paths, _signature
-from .archive import CHUNK_BYTES, ArchiveReader, _little_endian_chunks
-from .format import DTYPES, ArchiveError
+from .archive import CHUNK_BYTES, ArchiveReader, _logical_cpu_chunks
+from .format import ArchiveError
 
 _Status = Literal[
     "match",
@@ -71,27 +70,10 @@ def _selected(reader, state, names, prefixes):
     return tuple(selected)
 
 
-def _blocks(tensor, max_elements):
-    if tensor.numel() <= max_elements:
-        yield tensor
-        return
-    elements_per_row = math.prod(tensor.shape[1:])
-    if elements_per_row > max_elements:
-        for row in range(tensor.shape[0]):
-            yield from _blocks(tensor[row], max_elements)
-    else:
-        step = max_elements // elements_per_row
-        for row in range(0, tensor.shape[0], step):
-            yield tensor.narrow(0, row, min(step, tensor.shape[0] - row))
-
-
 def _value_digest(tensor, dtype):
-    width, lane = DTYPES[dtype]
     digest = hashlib.sha256()
-    for block in _blocks(tensor.detach(), max(1, CHUNK_BYTES // width)):
-        contiguous = block.resolve_conj().resolve_neg().contiguous()
-        for chunk in _little_endian_chunks(contiguous, lane):
-            digest.update(chunk)
+    for chunk in _logical_cpu_chunks(tensor, dtype, block_bytes=CHUNK_BYTES):
+        digest.update(chunk)
     return digest.hexdigest()
 
 

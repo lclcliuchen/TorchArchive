@@ -4,6 +4,7 @@ import contextlib
 import copy
 import hashlib
 import io
+import math
 import operator
 import os
 import re
@@ -163,6 +164,32 @@ def _little_endian_chunks(tensor, lane_bytes):
                     )
 
 
+def _tensor_blocks(tensor, max_elements):
+    if tensor.numel() <= max_elements:
+        yield tensor
+        return
+    elements_per_row = math.prod(tensor.shape[1:])
+    if elements_per_row > max_elements:
+        for row in range(tensor.shape[0]):
+            yield from _tensor_blocks(tensor[row], max_elements)
+    else:
+        step = max_elements // elements_per_row
+        for row in range(0, tensor.shape[0], step):
+            yield tensor.narrow(0, row, min(step, tensor.shape[0] - row))
+
+
+def _logical_cpu_chunks(tensor, dtype, *, block_bytes=CHUNK_BYTES):
+    """Yield row-major CPU bytes without a full-size dense copy of a view."""
+    tensor = tensor.detach()
+    width, lane = DTYPES[dtype]
+    if tensor.is_contiguous() and not tensor.is_conj() and not tensor.is_neg():
+        yield from _little_endian_chunks(tensor, lane)
+        return
+    for block in _tensor_blocks(tensor, max(1, block_bytes // width)):
+        resolved = block.resolve_conj().resolve_neg().contiguous()
+        yield from _little_endian_chunks(resolved, lane)
+
+
 def _fill_cpu_bytes(raw, chunks, lane):
     with memoryview(raw) as target:
         offset = 0
@@ -288,11 +315,10 @@ class ArchiveWriter:
         """Append one logical tensor. Returns its immutable index entry."""
         self._check_entry(name)
         encoding = self._tensor_encoding(name, tensor)
-        tensor = (
-            tensor.detach().to("cpu").resolve_conj().resolve_neg().contiguous()
-        )
+        if tensor.device.type != "cpu":
+            tensor = tensor.detach().to("cpu")
         with contextlib.closing(
-            _little_endian_chunks(tensor, DTYPES[encoding.dtype][1])
+            _logical_cpu_chunks(tensor, encoding.dtype)
         ) as chunks:
             return self._write_encoding(encoding, encoding.encode(chunks))
 

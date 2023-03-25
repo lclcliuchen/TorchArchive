@@ -61,13 +61,13 @@ def _damage(path, name):
 def test_verifies_selected_strided_tied_state_in_bounded_blocks(
     tmp_path, monkeypatch
 ):
-    from tensorizer import module_verification
+    from tensorizer import archive, module_verification
 
     path, model = tmp_path / "model.tza", _Model()
     _checkpoint(path, model)
     original = model.encoder.weight
     chunks, hashes = [], []
-    little_endian = module_verification._little_endian_chunks
+    little_endian = archive._little_endian_chunks
     value_digest = module_verification._value_digest
 
     def watch_chunks(block, lane):
@@ -79,9 +79,7 @@ def test_verifies_selected_strided_tied_state_in_bounded_blocks(
         return value_digest(tensor, dtype)
 
     monkeypatch.setattr(module_verification, "CHUNK_BYTES", 16)
-    monkeypatch.setattr(
-        module_verification, "_little_endian_chunks", watch_chunks
-    )
+    monkeypatch.setattr(archive, "_little_endian_chunks", watch_chunks)
     monkeypatch.setattr(module_verification, "_value_digest", watch_hash)
     with ArchiveReader(path, max_tensor_bytes=1) as reader:
         result = reader.verify_module(model, prefixes="encoder")

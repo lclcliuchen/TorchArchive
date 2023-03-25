@@ -543,6 +543,11 @@ PyTorch's weights-only loader. Pass `--encode-workers 2` to enable parallel
 CPU encoding. `unpack` can accept tensor names to export a subset. The same
 commands are available through `python -m tensorizer`.
 
+When writing PyTorch CPU tensors, Tensorizer reads strided views in logical
+row-major order and uses contiguous conversion blocks of up to 1 MiB. This
+covers transposed and channels-last tensors, repeated views, and conjugated
+values. The archive stores values in a packed layout.
+
 ### Pack raw tensor files
 
 Use `ArchiveWriter.add_bytes` when a producer already emits little-endian tensor
