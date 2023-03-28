@@ -77,10 +77,12 @@ def test_multiple_encoders_run_while_one_writer_preserves_checkpoint_order(
     tmp_path, monkeypatch
 ):
     path = tmp_path / "model.tza"
+    with torch.inference_mode():
+        serial = torch.arange(3)
     state = {
-        "first": torch.arange(5),
-        "second": torch.ones(6),
-        "serial": torch.arange(12).reshape(3, 4).t(),
+        "first": torch.arange(24).reshape(4, 6).t(),
+        "second": torch.ones((5, 3)).t(),
+        "serial": serial,
         "last": torch.arange(8),
     }
     main_thread = threading.current_thread()
@@ -138,7 +140,7 @@ def test_parallel_save_restores_tied_registrations_and_metadata(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "failure", ["worker", "interrupt", "mutation", "fsync"]
+    "failure", ["worker", "interrupt", "mutation", "storage_swap", "fsync"]
 )
 def test_parallel_writer_keeps_previous_file_and_joins_workers_on_late_failure(
     tmp_path, monkeypatch, failure
@@ -165,6 +167,9 @@ def test_parallel_writer_keeps_previous_file_and_joins_workers_on_late_failure(
                 raise KeyboardInterrupt("late encoder interrupt")
             if failure == "mutation":
                 state["first"].add_(1)
+            if failure == "storage_swap":
+                # .data reassignment changes storage without bumping _version.
+                state["first"].data = torch.zeros_like(state["first"])
 
     def fail_fsync(_descriptor):
         raise OSError("late synchronization failure")
@@ -176,6 +181,7 @@ def test_parallel_writer_keeps_previous_file_and_joins_workers_on_late_failure(
         "worker": (ArchiveError, "late encoder failure"),
         "interrupt": (KeyboardInterrupt, "late encoder interrupt"),
         "mutation": (IntegrityError, "first.*changed"),
+        "storage_swap": (IntegrityError, "first.*changed"),
         "fsync": (OSError, "synchronization failure"),
     }[failure]
     with pytest.raises(expected, match=message):

@@ -24,6 +24,7 @@ from ._archive_encode import _TensorEncoding
 from ._decode_prefetch import visit_decoded_payloads
 from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile
 from ._module import hydrate_module as _hydrate_module
+from ._module_select import _signature
 from ._module_select import load_into_module as _load_into_module
 from ._ordered_payloads import check_worker_count, visit_ordered_payloads
 from ._prefetch import (
@@ -217,9 +218,6 @@ def _parallel_cpu_tensor(pair):
         and not tensor.is_quantized
         and not tensor.is_nested
         and not tensor.is_inference()
-        and not tensor.is_conj()
-        and not tensor.is_neg()
-        and tensor.is_contiguous()
     )
 
 
@@ -389,14 +387,16 @@ class ArchiveWriter:
 
         def prepare(group):
             for name, tensor in group:
-                watched.setdefault(id(tensor), (name, tensor, tensor._version))
+                watched.setdefault(
+                    id(tensor), (name, tensor, _signature(tensor))
+                )
                 yield self._tensor_encoding(name, tensor), tensor.detach()
 
         def encode(item):
             encoding, tensor = item
             with (
                 contextlib.closing(
-                    _little_endian_chunks(tensor, DTYPES[encoding.dtype][1])
+                    _logical_cpu_chunks(tensor, encoding.dtype)
                 ) as plain,
                 contextlib.closing(
                     encoding.encode(map(bytes, plain))
@@ -423,8 +423,8 @@ class ArchiveWriter:
             else:
                 for name, tensor in tensors:
                     self.add(name, tensor)
-        for name, tensor, version in watched.values():
-            if tensor._version != version:
+        for name, tensor, signature in watched.values():
+            if _signature(tensor) != signature:
                 raise IntegrityError(
                     f"Tensor {name!r} changed while saving the archive"
                 )
@@ -1139,7 +1139,7 @@ def save_state_dict(
 ):
     """Serialize a flat PyTorch state dictionary using a local archive.
 
-    Up to four encoding workers can hash and compress independent contiguous
+    Up to four encoding workers can hash and compress independent dense
     CPU tensors. The writer adds payloads to the archive in state order.
     """
     if not isinstance(state_dict, Mapping):

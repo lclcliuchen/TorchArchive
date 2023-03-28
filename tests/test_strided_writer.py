@@ -8,8 +8,9 @@ from tensorizer.archive import CHUNK_BYTES
 
 
 @pytest.mark.parametrize("compression", ["raw", "zlib"])
+@pytest.mark.parametrize("workers", [1, 2])
 def test_writes_strided_cpu_tensors_without_whole_contiguous_conversion(
-    tmp_path, monkeypatch, compression
+    tmp_path, monkeypatch, compression, workers
 ):
     width = CHUNK_BYTES // 4 + 5
     state = OrderedDict(
@@ -35,7 +36,9 @@ def test_writes_strided_cpu_tensors_without_whole_contiguous_conversion(
         return original(tensor, *args, **kwargs)
 
     monkeypatch.setattr(torch.Tensor, "contiguous", watched)
-    save_state_dict(state, output, compression=compression)
+    save_state_dict(
+        state, output, compression=compression, encode_workers=workers
+    )
     assert requested and max(requested) == CHUNK_BYTES
     assert output.read_bytes() == reference.read_bytes()
     with ArchiveReader(output) as reader:

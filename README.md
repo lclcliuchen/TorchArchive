@@ -546,7 +546,9 @@ commands are available through `python -m tensorizer`.
 When writing PyTorch CPU tensors, Tensorizer reads strided views in logical
 row-major order and uses contiguous conversion blocks of up to 1 MiB. This
 covers transposed and channels-last tensors, repeated views, and conjugated
-values. The archive stores values in a packed layout.
+values. The archive stores values in a packed layout. Each active CPU encoder
+uses the same block bound. Keep tensors stable while saving. Parallel
+encoding checks tensor versions and storage identities before publication.
 
 ### Pack raw tensor files
 
