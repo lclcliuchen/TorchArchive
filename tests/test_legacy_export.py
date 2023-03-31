@@ -1,3 +1,4 @@
+import errno
 import os
 import struct
 from pathlib import Path
@@ -384,10 +385,12 @@ def test_failed_atomic_replace_removes_stage(archive, tmp_path, monkeypatch):
     def deny_replace(source, target):
         assert Path(target) == destination
         assert Path(source).parent == destination.parent
-        raise OSError("simulated output failure")
+        raise PermissionError(
+            errno.EACCES, "replace legacy destination", target
+        )
 
     monkeypatch.setattr(os, "replace", deny_replace)
-    with pytest.raises(OSError, match="simulated output failure"):
+    with pytest.raises(PermissionError, match="replace legacy destination"):
         export_legacy_archive(archive, destination)
     assert destination.read_bytes() == b"previous"
     assert list(tmp_path.glob(".tensorizer-*")) == []
@@ -400,10 +403,10 @@ def test_source_close_failure_precedes_publish(archive, tmp_path, monkeypatch):
 
     def fail_after_close(reader):
         close(reader)
-        raise OSError("simulated source transport failure")
+        raise OSError(errno.EIO, "close legacy export source")
 
     monkeypatch.setattr(ArchiveReader, "close", fail_after_close)
-    with pytest.raises(OSError, match="simulated source transport failure"):
+    with pytest.raises(OSError, match="close legacy export source"):
         export_legacy_archive(archive, destination)
     assert destination.read_bytes() == b"previous"
     assert not list(tmp_path.glob(".tensorizer-*"))

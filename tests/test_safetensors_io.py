@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import struct
@@ -528,10 +529,11 @@ def test_failed_publish_removes_stage_and_preserves_destination(
 
     def fail_rename(staged, target):
         assert staged.parent == target.parent == output.parent
-        raise OSError("simulated failure")
+        assert target == output
+        raise PermissionError(errno.EACCES, "publish converted archive", target)
 
     monkeypatch.setattr(os, "replace", fail_rename)
-    with pytest.raises(OSError, match="simulated failure"):
+    with pytest.raises(PermissionError, match="publish converted archive"):
         convert(source, output)
     assert output.read_bytes() == b"previous"
     assert not list(tmp_path.glob(".tensorizer-*"))

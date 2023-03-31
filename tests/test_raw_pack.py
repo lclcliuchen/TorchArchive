@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import json
 import struct
@@ -81,9 +82,9 @@ def test_reader_failure_during_raw_pack_aborts_publication(tmp_path):
 
     def failing_source():
         yield bytes(4)
-        raise OSError("simulated source failure")
+        raise OSError(errno.EIO, "read second raw payload chunk")
 
-    with pytest.raises(OSError, match="simulated source failure"):
+    with pytest.raises(OSError, match="read second raw payload chunk"):
         with ArchiveWriter(path) as writer:
             writer.add_bytes("data", "float32", (2,), failing_source())
     assert list(tmp_path.iterdir()) == []

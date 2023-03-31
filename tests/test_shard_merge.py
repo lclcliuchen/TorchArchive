@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import json
 import os
@@ -459,11 +460,13 @@ def test_failed_final_rename_keeps_previous_output(
 
     def fail_final_rename(source, target):
         if target == destination:
-            raise OSError("simulated final rename failure")
+            raise PermissionError(
+                errno.EACCES, "replace merged checkpoint", target
+            )
         return replace(source, target)
 
     monkeypatch.setattr(os, "replace", fail_final_rename)
-    with pytest.raises(OSError, match="simulated final rename failure"):
+    with pytest.raises(PermissionError, match="replace merged checkpoint"):
         merge_sharded_archive(manifest, destination)
     assert destination.read_bytes() == b"previous"
     assert not list(tmp_path.glob(".tensorizer-merge-*"))

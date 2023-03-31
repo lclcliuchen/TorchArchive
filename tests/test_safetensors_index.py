@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import shutil
@@ -412,12 +413,16 @@ def test_export_failed_final_rename_preserves_prior_generation(
 
     def reject_publication(source, destination, **kwargs):
         if Path(destination).name == final.name:
-            raise OSError("simulated index replacement error")
+            raise PermissionError(
+                errno.EACCES, "replace Safetensors shard index", destination
+            )
         return replace(source, destination, **kwargs)
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", reject_publication)
-        with pytest.raises(OSError, match="simulated index replacement"):
+        with pytest.raises(
+            PermissionError, match="replace Safetensors shard index"
+        ):
             export_safetensors_index(changed, final, max_shard_bytes=16)
     assert final.read_bytes() == before
     assert {(p): (tmp_path / p).read_bytes() for p in older} == older
