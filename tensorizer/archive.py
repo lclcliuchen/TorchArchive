@@ -209,8 +209,7 @@ def _byte_chunks(chunks):
                     yield part
 
 
-def _parallel_cpu_tensor(pair):
-    tensor = pair[1]
+def _trackable_cpu_tensor(tensor):
     return (
         type(tensor) in (torch.Tensor, torch.nn.Parameter)
         and tensor.device.type == "cpu"
@@ -313,12 +312,19 @@ class ArchiveWriter:
         """Append one logical tensor. Returns its immutable index entry."""
         self._check_entry(name)
         encoding = self._tensor_encoding(name, tensor)
+        snapshot = _signature(tensor) if _trackable_cpu_tensor(tensor) else None
         if tensor.device.type != "cpu":
             tensor = tensor.detach().to("cpu")
         with contextlib.closing(
             _logical_cpu_chunks(tensor, encoding.dtype)
         ) as chunks:
-            return self._write_encoding(encoding, encoding.encode(chunks))
+            entry = self._write_encoding(encoding, encoding.encode(chunks))
+        if snapshot is not None and _signature(tensor) != snapshot:
+            self.abort()
+            raise IntegrityError(
+                f"Tensor {name!r} changed while saving the archive"
+            )
+        return entry
 
     def add_bytes(self, name, dtype, shape, chunks, *, expected_sha256=None):
         """Append contiguous little-endian tensor bytes from an iterable of buffers."""
@@ -411,7 +417,9 @@ class ArchiveWriter:
             self._check_entry(encoding.name)
             self._write_encoding(encoding, chunks)
 
-        for parallel, tensors in groupby(pairs, _parallel_cpu_tensor):
+        for parallel, tensors in groupby(
+            pairs, key=lambda pair: _trackable_cpu_tensor(pair[1])
+        ):
             if parallel:
                 visit_ordered_payloads(
                     prepare(tensors),

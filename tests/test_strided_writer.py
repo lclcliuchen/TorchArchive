@@ -71,3 +71,31 @@ def test_failed_block_conversion_preserves_previous_archive(
         save_state_dict(state, destination)
     assert destination.read_bytes() == b"incumbent"
     assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_mutation_during_strided_copy_aborts_single_writer(
+    tmp_path, monkeypatch
+):
+    from tensorizer import IntegrityError
+
+    width = CHUNK_BYTES // 4 + 7
+    view = torch.arange(width * 2, dtype=torch.float32).reshape(width, 2).T
+    destination = tmp_path / "output"
+    destination.write_bytes(b"incumbent")
+    make_contiguous = torch.Tensor.contiguous
+    calls = 0
+
+    def change_source(block, *args, **kwargs):
+        nonlocal calls
+        dense = make_contiguous(block, *args, **kwargs)
+        calls += 1
+        if calls == 1:
+            view[-1, -1] += 1
+        return dense
+
+    monkeypatch.setattr(torch.Tensor, "contiguous", change_source)
+    with pytest.raises(IntegrityError, match="view.*changed"):
+        save_state_dict({"view": view}, destination)
+    assert calls > 1
+    assert destination.read_bytes() == b"incumbent"
+    assert list(tmp_path.iterdir()) == [destination]
