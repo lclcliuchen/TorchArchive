@@ -13,6 +13,11 @@ Use Python 3.10 or newer.
 python -m pip install .
 ```
 
+## Runnable examples
+
+Run the [standalone examples](examples/README.md) to check full workflows
+with generated CPU data, exact assertions, and measured file sizes.
+
 ## Save and restore a model
 
 The [verified restore guide](docs/verified-restore.md) covers tied weights,
