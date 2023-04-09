@@ -16,3 +16,16 @@ compares both forward passes exactly. It then changes a tensor byte in a copy,
 checks that the failed selective restore leaves the target intact, and retries
 with the verified archive. The printed sizes are file and payload bytes. The
 timings describe one CPU run.
+
+## Protect existing weights and rotate a key
+
+Install the package's `encryption` extra, then run this example.
+
+```sh
+python examples/encrypted_checkpoint.py
+```
+
+Two fresh ephemeral keys protect and rotate an archive. The wrong-key attempt
+must preserve the previous output. The script checks both protected copies
+against the original tensor digests and values and reports the actual framing
+overhead in bytes.
