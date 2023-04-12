@@ -29,3 +29,16 @@ Two fresh ephemeral keys protect and rotate an archive. The wrong-key attempt
 must preserve the previous output. The script checks both protected copies
 against the original tensor digests and values and reports the actual framing
 overhead in bytes.
+
+## Resume a training run
+
+```sh
+python examples/resume_training.py
+```
+
+This example trains a model with dropout, AdamW, and a step scheduler. It saves
+the model, optimizer, scheduler, progress, and PyTorch random number generator
+state after two batches. Fresh model, optimizer, and scheduler instances
+resume from that checkpoint and produce the same next losses, learning rates,
+model values, and optimizer state as the uninterrupted path. It also reads the model alone
+under a byte budget that rejects the full training state.
