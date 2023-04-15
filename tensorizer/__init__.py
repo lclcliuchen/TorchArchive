@@ -71,6 +71,7 @@ from .shards import (
     split_archive,
 )
 from .torch_checkpoint import (
+    TorchCheckpointPlan,
     TorchCheckpointReader,
     export_torch_checkpoint,
     import_torch_checkpoint,
@@ -106,6 +107,7 @@ __all__ = [
     "TensorInfo",
     "TensorRowReader",
     "TensorSelection",
+    "TorchCheckpointPlan",
     "TorchCheckpointReader",
     "__version__",
     "apply_delta",

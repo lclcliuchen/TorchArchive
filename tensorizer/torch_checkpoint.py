@@ -13,6 +13,7 @@ import threading
 import zipfile
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -40,6 +41,18 @@ _VERSION = 1
 _MAX_DEPTH = 64
 _MAX_NODES = 250_000
 _FLOAT = struct.Struct(">d")
+
+
+@dataclass(frozen=True, slots=True)
+class TorchCheckpointPlan:
+    """Storage and object counts from the validated checkpoint index."""
+
+    path_count: int
+    object_count: int
+    storage_count: int
+    storage_bytes: int
+    stored_payload_bytes: int
+    fits_storage_limit: bool
 
 
 def _integer(value, minimum=0):
@@ -489,9 +502,25 @@ class _Decoder:
                     pending.append(metadata)
         return roots, sorted(nodes), sorted(storages)
 
+    def _storage_bytes(self, selected):
+        return sum(self.infos[index][0].nbytes for index in selected)
+
+    def _summarize(self, roots, nodes, selected, limit):
+        storage_bytes = self._storage_bytes(selected)
+        return TorchCheckpointPlan(
+            path_count=len(roots),
+            object_count=len(nodes),
+            storage_count=len(selected),
+            storage_bytes=storage_bytes,
+            stored_payload_bytes=sum(
+                self.infos[index][0].stored_nbytes for index in selected
+            ),
+            fits_storage_limit=storage_bytes <= limit,
+        )
+
     def restore(self, archive, paths, limit):
         roots, nodes, selected = self._selection(paths)
-        if sum(self.infos[index][0].nbytes for index in selected) > limit:
+        if self._storage_bytes(selected) > limit:
             raise ArchiveError(
                 "Checkpoint selection exceeds the combined storage byte limit"
             )
@@ -637,6 +666,19 @@ class TorchCheckpointReader:
     def _check_revision(self):
         if self._file is not None:
             _unchanged(self._file, self._revision)
+
+    def plan(self, paths=((),)):
+        """Describe the combined selection using only the validated index."""
+        with self._lock:
+            if self._inputs is None:
+                raise ValueError("PyTorch checkpoint reader is closed")
+            self._check_revision()
+            roots, nodes, selected = self._decoder._selection(paths)
+            result = self._decoder._summarize(
+                roots, nodes, selected, self._limit
+            )
+            self._check_revision()
+            return result
 
     def read(self, path=()):
         """Load a subtree at a typed path. The empty path selects all state."""

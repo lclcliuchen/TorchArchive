@@ -116,6 +116,32 @@ tensor layout. Use `max_index_bytes` to bound the index independently of
 `max_storage_bytes`. A reader checks both limits before the corresponding
 index body or selected backing storages are read or allocated.
 
+## Plan storage before reading
+
+Use `TorchCheckpointReader.plan(paths)` after opening the checkpoint to count
+the unique objects and backing storages required by typed paths. Shared views
+charge their backing storage once. The plan reports logical storage bytes,
+encoded payload bytes, and whether the configured allocation budget is
+sufficient. It uses the validated index without fetching tensor payloads. Encoded
+payload bytes exclude the index and transport framing or encryption blocks.
+
+```python
+with TorchCheckpointReader(checkpoint, max_storage_bytes=1024) as reader:
+    paths = [("model",), ("optimizer", "weight_view")]
+    plan = reader.plan(paths)
+    if plan.fits_storage_limit:
+        model_state, weight_view = reader.read_many(paths)
+```
+
+```sh
+tensorizer plan-torch-checkpoint scratch/structured/training.tza \
+  --path '["model"]' --max-storage-bytes 1024
+```
+
+Omit the paths to plan the entire checkpoint. The CLI emits JSON and accepts
+the same source, encryption, timeout, and index limit options as structured
+checkpoint export.
+
 ## Export the result for PyTorch
 
 The export command writes an ordinary `torch.save` ZIP. One `--path` exports

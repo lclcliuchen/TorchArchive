@@ -1,3 +1,4 @@
+import json
 from collections import OrderedDict
 
 import pytest
@@ -7,6 +8,7 @@ from tensorizer import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
+    TorchCheckpointPlan,
     TorchCheckpointReader,
     export_torch_checkpoint,
     import_torch_checkpoint,
@@ -16,6 +18,9 @@ from tensorizer import (
 from tensorizer.cli import main
 from tensorizer.format import FOOTER
 from tensorizer.torch_checkpoint import _MARKER
+from test_http import endpoint as _http_endpoint
+
+endpoint = _http_endpoint
 
 
 def _state():
@@ -267,3 +272,71 @@ def test_encrypted_native_checkpoint_selection_preserves_export_plaintext_intent
         max_storage_bytes=448,
     )
     assert torch.load(output, weights_only=True)["weight"].shape == (7, 8)
+
+
+def test_checkpoint_plan_reports_aliases_and_cost_without_payload_reads(
+    tmp_path, endpoint, monkeypatch
+):
+    path = tmp_path / "training.tza"
+    state = _state()
+    save_torch_checkpoint(state, path, compression="zlib")
+    endpoint.archive = path.read_bytes()
+    with ArchiveReader(path) as archive:
+        encoded = archive.info("storage/0").stored_nbytes
+    limit = state["model"]["weight"].nbytes
+
+    def no_payload(*args, **kwargs):
+        pytest.fail(
+            "Checkpoint planning must never read or allocate tensor payloads"
+        )
+
+    monkeypatch.setattr(ArchiveReader, "read", no_payload)
+    monkeypatch.setattr(torch, "empty", no_payload)
+    with TorchCheckpointReader(
+        endpoint.url, http=True, max_storage_bytes=limit
+    ) as reader:
+        endpoint.requests.clear()
+        plan = reader.plan(
+            [("model", "transposed"), ("aliases", 0), ("aliases", 2)]
+        )
+        assert plan == TorchCheckpointPlan(3, 2, 1, limit, encoded, True)
+        whole = reader.plan()
+        assert whole.storage_count == 2
+        assert (
+            whole.storage_bytes == limit + state["optimizer"]["state"][0].nbytes
+        )
+        assert not whole.fits_storage_limit
+        assert 0 < whole.stored_payload_bytes < whole.storage_bytes
+        assert reader.plan([]) == TorchCheckpointPlan(0, 0, 0, 0, 0, True)
+        assert reader.plan([("metadata", True)]).storage_count == 0
+        with pytest.raises(KeyError, match="Checkpoint path"):
+            reader.plan([("metadata", 1)])
+        assert not endpoint.requests
+    with pytest.raises(ValueError, match="closed"):
+        reader.plan()
+
+
+def test_plan_torch_checkpoint_cli_reports_typed_selection(tmp_path, capsys):
+    path = tmp_path / "training.tza"
+    save_torch_checkpoint(_state(), path)
+    main(
+        [
+            "plan-torch-checkpoint",
+            str(path),
+            "--path",
+            '["optimizer","state",0]',
+            "--path",
+            '["optimizer","state","0",0]',
+            "--max-storage-bytes",
+            "20",
+        ]
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report == {
+        "path_count": 2,
+        "object_count": 2,
+        "storage_count": 1,
+        "storage_bytes": 16384 * 4,
+        "stored_payload_bytes": 16384 * 4,
+        "fits_storage_limit": False,
+    }

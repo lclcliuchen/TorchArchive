@@ -223,6 +223,28 @@ def _export_torch_checkpoint(args):
     )
 
 
+def _plan_torch_checkpoint(args):
+    from dataclasses import asdict
+
+    from .torch_checkpoint import TorchCheckpointReader
+
+    with TorchCheckpointReader(
+        args.source,
+        encryption_key=_key_file(args.key_file),
+        http=args.http,
+        s3=args.s3,
+        timeout=args.timeout,
+        max_index_bytes=args.max_index_bytes,
+        max_storage_bytes=args.max_storage_bytes,
+    ) as checkpoint:
+        paths = (
+            ((),)
+            if args.path is None
+            else tuple(json.loads(path) for path in args.path)
+        )
+        print(json.dumps(asdict(checkpoint.plan(paths)), sort_keys=True))
+
+
 def _build_row_index(args):
     options = (
         {"page_bytes": args.page_bytes} if args.page_bytes is not None else {}
@@ -1367,6 +1389,22 @@ def main(argv=None):
     )
     torch_export.add_argument("--plaintext-output", action="store_true")
     torch_export.set_defaults(run=_export_torch_checkpoint)
+
+    torch_plan = commands.add_parser(
+        "plan-torch-checkpoint",
+        help="measure a structured checkpoint selection from its index",
+    )
+    _archive_input(torch_plan, "source", supports_redis=False)
+    torch_plan.add_argument(
+        "--path", action="append", help="JSON array of typed path components"
+    )
+    torch_plan.add_argument(
+        "--max-index-bytes", type=int, default=MAX_INDEX_BYTES
+    )
+    torch_plan.add_argument(
+        "--max-storage-bytes", type=int, default=DEFAULT_MAX_TENSOR_BYTES
+    )
+    torch_plan.set_defaults(run=_plan_torch_checkpoint)
 
     repack = commands.add_parser(
         "repack",
