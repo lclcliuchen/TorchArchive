@@ -142,6 +142,21 @@ Omit the paths to plan the entire checkpoint. The CLI emits JSON and accepts
 the same source, encryption, timeout, and index limit options as structured
 checkpoint export.
 
+## Verify selected training state without allocating tensors
+
+`verify(path)` or `verify_many(paths)` streams and checks the selected backing
+storages against their indexed digests. Shared storage is checked once.
+Verification works even when a subsequent read would exceed the configured
+allocation budget. The returned plan reports that budget comparison.
+
+```sh
+tensorizer verify-torch-checkpoint scratch/structured/training.tza \
+  --path '["optimizer"]' --max-storage-bytes 1024
+```
+
+Omit the paths to check all backing storages. The verification command exits
+with a nonzero status if a selected payload fails verification.
+
 ## Export the result for PyTorch
 
 The export command writes an ordinary `torch.save` ZIP. One `--path` exports

@@ -340,3 +340,50 @@ def test_plan_torch_checkpoint_cli_reports_typed_selection(tmp_path, capsys):
         "stored_payload_bytes": 16384 * 4,
         "fits_storage_limit": False,
     }
+
+
+def test_verified_selection_reads_each_storage_once_without_materialization(
+    tmp_path, endpoint, monkeypatch
+):
+    path = tmp_path / "training.tza"
+    save_torch_checkpoint(_state(), path)
+    endpoint.archive = path.read_bytes()
+    with ArchiveReader(path) as archive:
+        model = archive.info("storage/0")
+
+    def no_allocation(*args, **kwargs):
+        pytest.fail("Checking storage must not allocate a PyTorch tensor")
+
+    monkeypatch.setattr(torch, "empty", no_allocation)
+    with TorchCheckpointReader(
+        endpoint.url, http=True, max_storage_bytes=1
+    ) as reader:
+        endpoint.requests.clear()
+        result = reader.verify_many([("model",), ("aliases", 0), ("model",)])
+        assert not result.fits_storage_limit
+        assert result.storage_count == 1
+        assert result.storage_bytes == model.nbytes
+        assert [(start, end) for start, end, *_ in endpoint.requests] == [
+            (model.offset, model.offset + model.stored_nbytes - 1)
+        ]
+        assert reader.verify(("metadata", None)).storage_bytes == 0
+        assert len(endpoint.requests) == 1
+
+
+def test_verified_checkpoint_cli_reports_failure_for_corrupt_selected_storage(
+    tmp_path, capsys
+):
+    path = tmp_path / "training.tza"
+    save_torch_checkpoint(_state(), path)
+    with ArchiveReader(path) as archive:
+        offset = archive.info("storage/1").offset
+    with path.open("r+b") as file:
+        file.seek(offset)
+        previous = file.read(1)
+        file.seek(offset)
+        file.write(bytes((previous[0] ^ 1,)))
+    main(["verify-torch-checkpoint", str(path), "--path", '["model"]'])
+    assert json.loads(capsys.readouterr().out)["storage_count"] == 1
+    with pytest.raises(IntegrityError, match="storage/1.*SHA-256"):
+        with TorchCheckpointReader(path) as reader:
+            reader.verify()

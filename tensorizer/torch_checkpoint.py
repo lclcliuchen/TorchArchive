@@ -667,18 +667,33 @@ class TorchCheckpointReader:
         if self._file is not None:
             _unchanged(self._file, self._revision)
 
-    def plan(self, paths=((),)):
-        """Describe the combined selection using only the validated index."""
+    @contextmanager
+    def _access(self):
         with self._lock:
             if self._inputs is None:
                 raise ValueError("PyTorch checkpoint reader is closed")
             self._check_revision()
-            roots, nodes, selected = self._decoder._selection(paths)
-            result = self._decoder._summarize(
-                roots, nodes, selected, self._limit
-            )
+            yield
             self._check_revision()
-            return result
+
+    def plan(self, paths=((),)):
+        """Describe the combined selection using only the validated index."""
+        with self._access():
+            roots, nodes, selected = self._decoder._selection(paths)
+            return self._decoder._summarize(roots, nodes, selected, self._limit)
+
+    def verify(self, path=()):
+        """Verify one subtree's backing storages without materializing them."""
+        return self.verify_many((path,))
+
+    def verify_many(self, paths):
+        """Verify the distinct backing storages of all selected paths."""
+        with self._access():
+            roots, nodes, selected = self._decoder._selection(paths)
+            self._archive.verify(
+                self._decoder.infos[index][0].name for index in selected
+            )
+            return self._decoder._summarize(roots, nodes, selected, self._limit)
 
     def read(self, path=()):
         """Load a subtree at a typed path. The empty path selects all state."""
@@ -686,13 +701,8 @@ class TorchCheckpointReader:
 
     def read_many(self, paths):
         """Load paths in order, preserving aliases across results of this call."""
-        with self._lock:
-            if self._inputs is None:
-                raise ValueError("PyTorch checkpoint reader is closed")
-            self._check_revision()
-            values = self._decoder.restore(self._archive, paths, self._limit)
-            self._check_revision()
-            return values
+        with self._access():
+            return self._decoder.restore(self._archive, paths, self._limit)
 
     def close(self):
         with self._lock:

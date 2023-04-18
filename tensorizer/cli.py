@@ -223,7 +223,7 @@ def _export_torch_checkpoint(args):
     )
 
 
-def _plan_torch_checkpoint(args):
+def _report_torch_checkpoint(args):
     from dataclasses import asdict
 
     from .torch_checkpoint import TorchCheckpointReader
@@ -242,7 +242,12 @@ def _plan_torch_checkpoint(args):
             if args.path is None
             else tuple(json.loads(path) for path in args.path)
         )
-        print(json.dumps(asdict(checkpoint.plan(paths)), sort_keys=True))
+        report = (
+            checkpoint.verify_many(paths)
+            if args.verify_storages
+            else checkpoint.plan(paths)
+        )
+        print(json.dumps(asdict(report), sort_keys=True))
 
 
 def _build_row_index(args):
@@ -1394,17 +1399,26 @@ def main(argv=None):
         "plan-torch-checkpoint",
         help="measure a structured checkpoint selection from its index",
     )
-    _archive_input(torch_plan, "source", supports_redis=False)
-    torch_plan.add_argument(
-        "--path", action="append", help="JSON array of typed path components"
+    torch_verify = commands.add_parser(
+        "verify-torch-checkpoint",
+        help="stream and verify selected structured checkpoint storages",
     )
-    torch_plan.add_argument(
-        "--max-index-bytes", type=int, default=MAX_INDEX_BYTES
-    )
-    torch_plan.add_argument(
-        "--max-storage-bytes", type=int, default=DEFAULT_MAX_TENSOR_BYTES
-    )
-    torch_plan.set_defaults(run=_plan_torch_checkpoint)
+    for operation in (torch_plan, torch_verify):
+        _archive_input(operation, "source", supports_redis=False)
+        operation.add_argument(
+            "--path",
+            action="append",
+            help="JSON array of typed path components",
+        )
+        operation.add_argument(
+            "--max-index-bytes", type=int, default=MAX_INDEX_BYTES
+        )
+        operation.add_argument(
+            "--max-storage-bytes", type=int, default=DEFAULT_MAX_TENSOR_BYTES
+        )
+        operation.set_defaults(run=_report_torch_checkpoint)
+    torch_plan.set_defaults(verify_storages=False)
+    torch_verify.set_defaults(verify_storages=True)
 
     repack = commands.add_parser(
         "repack",
