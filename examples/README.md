@@ -42,3 +42,17 @@ state after two batches. Fresh model, optimizer, and scheduler instances
 resume from that checkpoint and produce the same next losses, learning rates,
 model values, and optimizer state as the uninterrupted path. It also reads the model alone
 under a byte budget that rejects the full training state.
+
+## Measure lazy training-state loading
+
+```sh
+python examples/measure_lazy_checkpoint.py
+```
+
+The script serves a generated checkpoint through a loopback HTTP range server.
+It compares index traffic, a plan that fetches zero additional bytes, a model
+selection whose related view shares its backing storage, and complete
+streaming verification. The model runs under a byte budget that excludes the
+larger optimizer buffer. The script counts response bodies, including any
+opened index ranges, and compares an actual forward pass after the selected
+load.
