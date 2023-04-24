@@ -56,3 +56,37 @@ streaming verification. The model runs under a byte budget that excludes the
 larger optimizer buffer. The script counts response bodies, including any
 opened index ranges, and compares an actual forward pass after the selected
 load.
+
+## Exchange a model with Safetensors
+
+Install `safetensors` and run the example.
+
+```sh
+python examples/safetensors_model_exchange.py
+```
+
+The script writes a local model configuration, exports directly from native
+shards to a Hugging Face-style Safetensors index, and reads the result with
+the official Safetensors library. It also imports the index back to a native
+archive, compares both forward passes, and checks that an invalid index leaves
+the existing destination intact.
+
+## Comparison with the pinned upstream examples
+
+The [upstream examples at the reference revision](https://github.com/coreweave/tensorizer/tree/27ecd6d44e7cad112070ce8ab2660a48213a63f0/examples) cover cloud-hosted models, encryption, interoperability, and benchmarking. The examples here use generated CPU data for direct execution.
+
+| Upstream entry | Purpose | Local example |
+| --- | --- | --- |
+| `serialize.py` | Send a transformers model to an object store | `model_round_trip.py` creates the native archive and checks it against the original model |
+| `deserialize-simple.py` | Restore a configured model and run inference | `model_round_trip.py` checks forward outputs from initialized and meta targets |
+| `deserialize.py` | Configure loading, integrity checks, and inference timing | `model_round_trip.py` checks rollback and reports CPU save and restore time, and `measure_lazy_checkpoint.py` measures selected HTTP reads |
+| `encryption.py` | Round-trip protected model weights | `encrypted_checkpoint.py` checks the protected weights against the original |
+| `encrypt_existing.py` | Change encryption of existing checkpoints | `encrypted_checkpoint.py` rotates the key and checks wrong-key recovery |
+| `hf_serialization.py` | Move model, configuration, and tokenizer components between formats | `safetensors_model_exchange.py` exchanges local configuration and sharded tensor weights |
+| `benchmark` | Compare serialization and deserialization of model formats in Kubernetes | `safetensors_model_exchange.py` records matched-model file sizes and `model_round_trip.py` measures a small CPU run |
+| `benchmark_buffer_size` | Measure transport behavior under different buffer sizes | `measure_lazy_checkpoint.py` reports actual HTTP response bytes, request counts, and the largest bounded response |
+
+`resume_training.py` covers training recovery with optimizer, scheduler, and
+random state. Timing results describe the local fixture. Cloud transport, large
+model throughput, and accelerator performance need measurements in their
+deployment environments.
