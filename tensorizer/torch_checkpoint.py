@@ -12,7 +12,7 @@ import struct
 import threading
 import zipfile
 from collections import OrderedDict
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -502,6 +502,52 @@ class _Decoder:
                     pending.append(metadata)
         return roots, sorted(nodes), sorted(storages)
 
+    def _project(self, graph, paths):
+        roots, nodes, selected = self._selection(paths)
+        translated_nodes = {source: index for index, source in enumerate(nodes)}
+        translated_storages = {
+            source: index for index, source in enumerate(selected)
+        }
+        projected = []
+        for source in nodes:
+            tag, *args = graph["nodes"][source]
+            if tag == "tensor":
+                node = [tag, translated_storages[args[0]], *args[1:]]
+            elif tag in ("list", "tuple"):
+                node = [tag, [translated_nodes[ref] for ref in args[0]]]
+            elif tag in ("dict", "ordered"):
+                node = [
+                    tag,
+                    [[key, translated_nodes[ref]] for key, ref in args[0]],
+                ]
+                if tag == "ordered":
+                    metadata = args[1]
+                    node.append(
+                        None if metadata is None else translated_nodes[metadata]
+                    )
+            else:
+                node = [tag, *args]
+            projected.append(node)
+
+        if len(roots) != 1:
+            if len(projected) == _MAX_NODES or any(
+                self.depths[root] >= _MAX_DEPTH for root in roots
+            ):
+                raise ArchiveError(
+                    "Projected checkpoint tuple exceeds the object or nesting limit"
+                )
+            projected.append(
+                ["tuple", [translated_nodes[root] for root in roots]]
+            )
+        metadata = {
+            _MARKER: {
+                "version": _VERSION,
+                "nodes": projected,
+                "root": len(projected) - 1,
+            }
+        }
+        return metadata, tuple(self.infos[index][0] for index in selected)
+
     def _storage_bytes(self, selected):
         return sum(self.infos[index][0].nbytes for index in selected)
 
@@ -732,6 +778,74 @@ def load_torch_checkpoint(
         max_index_bytes=max_index_bytes,
     ) as reader:
         return reader.read()
+
+
+def extract_torch_checkpoint(
+    source,
+    destination,
+    *,
+    paths=None,
+    compression="raw",
+    source_encryption_key=None,
+    destination_encryption_key=None,
+    plaintext_output=False,
+    http=False,
+    s3=False,
+    s3_client=None,
+    timeout=DEFAULT_HTTP_TIMEOUT,
+    max_index_bytes=MAX_INDEX_BYTES,
+):
+    """Publish a native structured selection without materializing its tensors."""
+    if plaintext_output:
+        if destination_encryption_key is not None:
+            raise ValueError(
+                "Plaintext output cannot also have an encryption key"
+            )
+    elif destination_encryption_key is None:
+        destination_encryption_key = source_encryption_key
+
+    destination = Path(destination)
+    if not http and not s3:
+        _separate_paths(Path(source), destination)
+    with ExitStack() as publication:
+        with (
+            TorchCheckpointReader(
+                source,
+                encryption_key=source_encryption_key,
+                http=http,
+                s3=s3,
+                s3_client=s3_client,
+                timeout=timeout,
+                max_index_bytes=max_index_bytes,
+            ) as reader,
+            reader._access(),
+        ):
+            archive = reader._archive
+            metadata, selected = reader._decoder._project(
+                archive._metadata[_MARKER], ((),) if paths is None else paths
+            )
+            writer = publication.enter_context(
+                ArchiveWriter(
+                    destination,
+                    compression=compression,
+                    encryption_key=destination_encryption_key,
+                    state_metadata=metadata,
+                )
+            )
+            for index, info in enumerate(selected):
+                with closing(
+                    archive.iter_bytes(info.name, verify=False)
+                ) as chunks:
+                    writer.add_bytes(
+                        _storage_name(index),
+                        info.dtype,
+                        info.shape,
+                        chunks,
+                        expected_sha256=info.sha256,
+                    )
+            if not http and not s3:
+                _separate_paths(Path(source), destination)
+    return destination
 
 
 def _validate_zip(file, size, limit):

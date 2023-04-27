@@ -11,6 +11,7 @@ from tensorizer import (
     TorchCheckpointPlan,
     TorchCheckpointReader,
     export_torch_checkpoint,
+    extract_torch_checkpoint,
     import_torch_checkpoint,
     save_state_dict,
     save_torch_checkpoint,
@@ -387,3 +388,125 @@ def test_verified_checkpoint_cli_reports_failure_for_corrupt_selected_storage(
     with pytest.raises(IntegrityError, match="storage/1.*SHA-256"):
         with TorchCheckpointReader(path) as reader:
             reader.verify()
+
+
+def test_native_projection_preserves_graph_aliases_and_metadata_without_allocation(
+    tmp_path, monkeypatch
+):
+    source, output = tmp_path / "source.tza", tmp_path / "selected.tza"
+    state = _state()
+    save_torch_checkpoint(state, source)
+
+    def no_allocation(*args, **kwargs):
+        pytest.fail("Native checkpoint extraction must not materialize tensors")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty", no_allocation)
+        result = extract_torch_checkpoint(
+            source,
+            output,
+            paths=[
+                ("optimizer", "state", "0"),
+                ("model",),
+                ("aliases", 0),
+                ("model",),
+            ],
+            compression="zlib",
+        )
+    assert result == output
+    with TorchCheckpointReader(output) as reader:
+        assert reader.plan().storage_count == 1
+        literal, model, view, repeated = reader.read()
+        assert literal == [2.0]
+        assert model is repeated and model["transposed"] is view
+        assert model._metadata == state["model"]._metadata
+        assert (
+            view.untyped_storage().data_ptr()
+            == model["weight"].untyped_storage().data_ptr()
+        )
+        assert view.stride() == (1, 8) and view.storage_offset() == 17
+        torch.testing.assert_close(
+            model["weight"], state["model"]["weight"], rtol=0, atol=0
+        )
+
+
+def test_remote_projection_fetches_only_selected_storage_and_remaps_indices(
+    tmp_path, endpoint
+):
+    source, output = tmp_path / "source.tza", tmp_path / "selected.tza"
+    state = _state()
+    save_torch_checkpoint(state, source)
+    endpoint.archive = source.read_bytes()
+    with ArchiveReader(source) as reader:
+        unused = reader.info("storage/0")
+    main(
+        [
+            "extract-torch-checkpoint",
+            endpoint.url,
+            str(output),
+            "--http",
+            "--path",
+            '["optimizer","state",0]',
+        ]
+    )
+    assert all(
+        end < unused.offset or start >= unused.offset + unused.stored_nbytes
+        for start, end, *_ in endpoint.requests
+    )
+    with ArchiveReader(output) as reader:
+        assert list(reader) == ["storage/0"]
+    with TorchCheckpointReader(output) as reader:
+        torch.testing.assert_close(
+            reader.read(), state["optimizer"]["state"][0], rtol=0, atol=0
+        )
+
+
+def test_native_projection_keeps_incumbent_on_selected_corruption_or_invalid_path(
+    tmp_path,
+):
+    source, output = tmp_path / "source.tza", tmp_path / "selected.tza"
+    save_torch_checkpoint(_state(), source)
+    with ArchiveReader(source) as reader:
+        offset = reader.info("storage/1").offset
+    with source.open("r+b") as file:
+        file.seek(offset)
+        previous = file.read(1)
+        file.seek(offset)
+        file.write(bytes((previous[0] ^ 1,)))
+    extract_torch_checkpoint(source, output, paths=[("model",)])
+    incumbent = output.read_bytes()
+    with pytest.raises(KeyError, match="Checkpoint path"):
+        extract_torch_checkpoint(source, output, paths=[("unknown",)])
+    assert output.read_bytes() == incumbent
+    with pytest.raises(IntegrityError, match="SHA-256"):
+        extract_torch_checkpoint(
+            source, output, paths=[("model",), ("optimizer",)]
+        )
+    assert output.read_bytes() == incumbent
+    assert set(tmp_path.iterdir()) == {source, output}
+
+
+def test_native_projection_retains_encryption_and_empty_tuple_selection(
+    tmp_path,
+):
+    pytest.importorskip("cryptography")
+    key = b"k" * 32
+    source, retained, empty = (
+        tmp_path / name for name in ("source", "retained", "empty")
+    )
+    save_torch_checkpoint(_state(), source, encryption_key=key)
+    extract_torch_checkpoint(
+        source, retained, source_encryption_key=key, paths=[("metadata", True)]
+    )
+    with TorchCheckpointReader(retained, encryption_key=key) as reader:
+        assert reader.read() == "bool-key"
+        assert reader.plan().storage_count == 0
+    extract_torch_checkpoint(
+        source,
+        empty,
+        source_encryption_key=key,
+        plaintext_output=True,
+        paths=[],
+    )
+    with TorchCheckpointReader(empty) as reader:
+        assert reader.read() == ()

@@ -157,6 +157,27 @@ tensorizer verify-torch-checkpoint scratch/structured/training.tza \
 Omit the paths to check all backing storages. The verification command exits
 with a nonzero status if a selected payload fails verification.
 
+## Extract a smaller native checkpoint
+
+Use `extract_torch_checkpoint` or the corresponding CLI to copy only
+selected storages into a new native structured archive. The output root
+is the one selected subtree, or a tuple in selection order when selecting
+several subtrees. It retains aliases, strides, offsets, and the metadata
+of selected state dictionaries.
+
+```sh
+tensorizer extract-torch-checkpoint scratch/structured/training.tza \
+  scratch/structured/native-model.tza --path '["model"]'
+```
+
+The source can be a local file, HTTPS endpoint, or S3 URI. Each selected
+backing storage streams once and must match its indexed checksum before
+the output can replace an existing file. A selected tensor view still
+carries its complete backing storage, including bytes outside that view.
+For encrypted input, `--key-file` supplies the source key. The destination
+reuses that key unless you pass an `--output-key-file` or
+`--plaintext-output`.
+
 ## Export the result for PyTorch
 
 The export command writes an ordinary `torch.save` ZIP. One `--path` exports

@@ -223,6 +223,30 @@ def _export_torch_checkpoint(args):
     )
 
 
+def _extract_torch_checkpoint(args):
+    from .torch_checkpoint import extract_torch_checkpoint
+
+    extract_torch_checkpoint(
+        args.source,
+        args.destination,
+        paths=(
+            None
+            if args.path is None
+            else tuple(json.loads(path) for path in args.path)
+        ),
+        compression=args.compression,
+        source_encryption_key=_key_file(args.key_file, output=args.destination),
+        destination_encryption_key=_key_file(
+            args.output_key_file, output=args.destination
+        ),
+        plaintext_output=args.plaintext_output,
+        http=args.http,
+        s3=args.s3,
+        timeout=args.timeout,
+        max_index_bytes=args.max_index_bytes,
+    )
+
+
 def _report_torch_checkpoint(args):
     from dataclasses import asdict
 
@@ -1394,6 +1418,24 @@ def main(argv=None):
     )
     torch_export.add_argument("--plaintext-output", action="store_true")
     torch_export.set_defaults(run=_export_torch_checkpoint)
+
+    torch_extract = commands.add_parser(
+        "extract-torch-checkpoint",
+        help="stream selected checkpoint storages into a native structured archive",
+    )
+    _archive_input(torch_extract, "source", supports_redis=False)
+    torch_extract.add_argument("destination", type=Path)
+    torch_extract.add_argument(
+        "--path", action="append", help="JSON array of typed path components"
+    )
+    torch_extract.add_argument("--compression", choices=CODECS, default="raw")
+    torch_extract.add_argument(
+        "--max-index-bytes", type=int, default=MAX_INDEX_BYTES
+    )
+    extract_key = torch_extract.add_mutually_exclusive_group()
+    extract_key.add_argument("--output-key-file", type=Path)
+    extract_key.add_argument("--plaintext-output", action="store_true")
+    torch_extract.set_defaults(run=_extract_torch_checkpoint)
 
     torch_plan = commands.add_parser(
         "plan-torch-checkpoint",
