@@ -510,3 +510,27 @@ def test_native_projection_retains_encryption_and_empty_tuple_selection(
     )
     with TorchCheckpointReader(empty) as reader:
         assert reader.read() == ()
+
+
+def test_remote_projection_coalesces_adjacent_selected_storage(
+    tmp_path, endpoint
+):
+    source, output = tmp_path / "source.tza", tmp_path / "selected.tza"
+    save_torch_checkpoint(_state(), source)
+    endpoint.archive = source.read_bytes()
+    with ArchiveReader(source) as reader:
+        first, second = reader.info("storage/0"), reader.info("storage/1")
+
+    extract_torch_checkpoint(
+        endpoint.url, output, http=True, paths=[("model",), ("optimizer",)]
+    )
+    payload_reads = [
+        (start, end)
+        for start, end, *_ in endpoint.requests
+        if start >= first.offset and end < second.offset + second.stored_nbytes
+    ]
+    assert payload_reads == [
+        (first.offset, second.offset + second.stored_nbytes - 1)
+    ]
+    with TorchCheckpointReader(output) as reader:
+        assert reader.verify().storage_count == 2

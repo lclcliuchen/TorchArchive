@@ -832,10 +832,13 @@ def extract_torch_checkpoint(
                     state_metadata=metadata,
                 )
             )
-            for index, info in enumerate(selected):
-                with closing(
-                    archive.iter_bytes(info.name, verify=False)
-                ) as chunks:
+            copies = {
+                info.name: (index, info) for index, info in enumerate(selected)
+            }
+
+            def copy_storage(name):
+                index, info = copies[name]
+                with closing(archive.iter_bytes(name, verify=False)) as chunks:
                     writer.add_bytes(
                         _storage_name(index),
                         info.dtype,
@@ -843,6 +846,8 @@ def extract_torch_checkpoint(
                         chunks,
                         expected_sha256=info.sha256,
                     )
+
+            archive._visit_payloads(copies, copy_storage)
             if not http and not s3:
                 _separate_paths(Path(source), destination)
     return destination
