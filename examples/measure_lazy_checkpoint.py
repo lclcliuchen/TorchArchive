@@ -12,7 +12,11 @@ from tempfile import TemporaryDirectory
 
 import torch
 
-from tensorizer import TorchCheckpointReader, save_torch_checkpoint
+from tensorizer import (
+    TorchCheckpointReader,
+    extract_torch_checkpoint,
+    save_torch_checkpoint,
+)
 
 MAX_RANGE_BYTES = 1 << 20
 
@@ -138,10 +142,30 @@ def main():
                 assert (
                     selected_traffic["body_bytes"] < full_traffic["body_bytes"]
                 )
-                assert max(body_sizes) <= MAX_RANGE_BYTES
+            projection = path.with_name("inference.tza")
+            start = len(body_sizes)
+            extract_torch_checkpoint(url, projection, http=True, paths=selected)
+            projection_traffic = _traffic(body_sizes, start)
+            assert projection_traffic == {
+                "requests": open_traffic["requests"]
+                + selected_traffic["requests"],
+                "body_bytes": open_traffic["body_bytes"]
+                + plan.stored_payload_bytes,
+            }
+            assert max(body_sizes) <= MAX_RANGE_BYTES
+
+        with TorchCheckpointReader(
+            projection, max_storage_bytes=budget
+        ) as reader:
+            projected_state, projected_view = reader.read()
+            assert (
+                projected_view.untyped_storage().data_ptr()
+                == projected_state["weight"].untyped_storage().data_ptr()
+            )
+            torch.testing.assert_close(projected_view, view, rtol=0, atol=0)
 
         decoded = torch.nn.Linear(32, 16)
-        decoded.load_state_dict(selected_state)
+        decoded.load_state_dict(projected_state)
         probe = torch.arange(32, dtype=torch.float32).reshape(1, 32) / 31
         with torch.inference_mode():
             torch.testing.assert_close(
@@ -157,6 +181,8 @@ def main():
                     "plan_traffic": planned_traffic,
                     "selection_read": selected_traffic,
                     "full_verification": full_traffic,
+                    "native_projection": projection_traffic,
+                    "native_projected_archive_bytes": projection.stat().st_size,
                     "largest_response_body_bytes": max(body_sizes),
                     "math_threads": torch.get_num_threads(),
                     "shared_view_and_model_output_match": True,

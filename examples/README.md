@@ -53,9 +53,10 @@ The script serves a generated checkpoint through a loopback HTTP range server.
 It compares index traffic, a plan that fetches zero additional bytes, a model
 selection whose related view shares its backing storage, and complete
 streaming verification. The model runs under a byte budget that excludes the
-larger optimizer buffer. The script counts response bodies, including any
-opened index ranges, and compares an actual forward pass after the selected
-load.
+larger optimizer buffer. The script also publishes an inference-only native
+archive from the same remote source, verifies the selected view's alias, and
+compares the model's forward pass. It counts response bodies, including the
+index ranges needed to open the source.
 
 ## Exchange a model with Safetensors
 
