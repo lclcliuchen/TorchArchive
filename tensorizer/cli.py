@@ -247,12 +247,10 @@ def _extract_torch_checkpoint(args):
     )
 
 
-def _report_torch_checkpoint(args):
-    from dataclasses import asdict
-
+def _open_torch_checkpoint(args):
     from .torch_checkpoint import TorchCheckpointReader
 
-    with TorchCheckpointReader(
+    return TorchCheckpointReader(
         args.source,
         encryption_key=_key_file(args.key_file),
         http=args.http,
@@ -260,7 +258,21 @@ def _report_torch_checkpoint(args):
         timeout=args.timeout,
         max_index_bytes=args.max_index_bytes,
         max_storage_bytes=args.max_storage_bytes,
-    ) as checkpoint:
+    )
+
+
+def _inspect_torch_checkpoint(args):
+    from dataclasses import asdict
+
+    path = () if args.path is None else json.loads(args.path)
+    with _open_torch_checkpoint(args) as checkpoint:
+        print(json.dumps(asdict(checkpoint.describe(path)), sort_keys=True))
+
+
+def _report_torch_checkpoint(args):
+    from dataclasses import asdict
+
+    with _open_torch_checkpoint(args) as checkpoint:
         paths = (
             ((),)
             if args.path is None
@@ -1436,6 +1448,22 @@ def main(argv=None):
     extract_key.add_argument("--output-key-file", type=Path)
     extract_key.add_argument("--plaintext-output", action="store_true")
     torch_extract.set_defaults(run=_extract_torch_checkpoint)
+
+    torch_inspect = commands.add_parser(
+        "inspect-torch-checkpoint",
+        help="describe checkpoint keys and tensor layout from the index",
+    )
+    _archive_input(torch_inspect, "source", supports_redis=False)
+    torch_inspect.add_argument(
+        "--path", help="JSON array of typed path components"
+    )
+    torch_inspect.add_argument(
+        "--max-index-bytes", type=int, default=MAX_INDEX_BYTES
+    )
+    torch_inspect.set_defaults(
+        run=_inspect_torch_checkpoint,
+        max_storage_bytes=DEFAULT_MAX_TENSOR_BYTES,
+    )
 
     torch_plan = commands.add_parser(
         "plan-torch-checkpoint",

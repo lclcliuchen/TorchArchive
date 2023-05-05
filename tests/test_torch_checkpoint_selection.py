@@ -8,8 +8,10 @@ from tensorizer import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
+    TorchCheckpointNode,
     TorchCheckpointPlan,
     TorchCheckpointReader,
+    TorchCheckpointTensorInfo,
     export_torch_checkpoint,
     extract_torch_checkpoint,
     import_torch_checkpoint,
@@ -534,3 +536,65 @@ def test_remote_projection_coalesces_adjacent_selected_storage(
     ]
     with TorchCheckpointReader(output) as reader:
         assert reader.verify().storage_count == 2
+
+
+def test_checkpoint_describes_typed_paths_and_views_without_payload_requests(
+    tmp_path, endpoint
+):
+    path = tmp_path / "training.tza"
+    save_torch_checkpoint(_state(), path)
+    endpoint.archive = path.read_bytes()
+    with TorchCheckpointReader(
+        endpoint.url, http=True, max_storage_bytes=1
+    ) as reader:
+        endpoint.requests.clear()
+        assert reader.describe() == TorchCheckpointNode(
+            "dict", keys=("model", "optimizer", "metadata", "aliases")
+        )
+        optimizer = reader.describe(("optimizer", "state"))
+        assert optimizer.keys == (0, "0")
+        assert [type(key) for key in optimizer.keys] == [int, str]
+        assert reader.describe(("aliases",)) == TorchCheckpointNode(
+            "list", length=3
+        )
+        assert reader.describe(("metadata", True)) == TorchCheckpointNode(
+            "literal", value_type="str"
+        )
+        view = reader.describe(("aliases", 0))
+        assert (
+            view
+            == reader.describe(("model", "transposed"))
+            == TorchCheckpointNode(
+                "tensor",
+                tensor=TorchCheckpointTensorInfo(
+                    dtype="float64",
+                    shape=(3, 3),
+                    stride=(1, 8),
+                    storage_offset=17,
+                    storage_name="storage/0",
+                    storage_bytes=448,
+                    requires_grad=False,
+                    parameter=False,
+                ),
+            )
+        )
+        with pytest.raises(KeyError, match="Checkpoint path"):
+            reader.describe(("metadata", 1))
+        assert not endpoint.requests
+
+
+def test_inspect_torch_checkpoint_cli_exposes_container_paths(tmp_path, capsys):
+    path = tmp_path / "training.tza"
+    save_torch_checkpoint(_state(), path)
+    main(
+        [
+            "inspect-torch-checkpoint",
+            str(path),
+            "--path",
+            '["optimizer","state"]',
+        ]
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert result["kind"] == "dict"
+    assert result["keys"] == [0, "0"]
+    assert result["tensor"] is None

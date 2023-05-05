@@ -55,6 +55,31 @@ class TorchCheckpointPlan:
     fits_storage_limit: bool
 
 
+@dataclass(frozen=True, slots=True)
+class TorchCheckpointTensorInfo:
+    """The shape, layout and backing storage of a checkpoint tensor."""
+
+    dtype: str
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+    storage_offset: int
+    storage_name: str
+    storage_bytes: int
+    requires_grad: bool
+    parameter: bool
+
+
+@dataclass(frozen=True, slots=True)
+class TorchCheckpointNode:
+    """Index-only description of a checkpoint object at a typed path."""
+
+    kind: str
+    keys: tuple[str | int | bool | None, ...] | None = None
+    length: int | None = None
+    tensor: TorchCheckpointTensorInfo | None = None
+    value_type: str | None = None
+
+
 def _integer(value, minimum=0):
     return type(value) is int and minimum <= value <= MAX_OFFSET
 
@@ -479,6 +504,31 @@ class _Decoder:
                 )
         return node
 
+    def _describe(self, path):
+        tag, data = self.plan[self._path_node(path)]
+        if tag == "tensor":
+            storage, shape, stride, offset, requires_grad, parameter = data
+            info, _ = self.infos[storage]
+            return TorchCheckpointNode(
+                tag,
+                tensor=TorchCheckpointTensorInfo(
+                    dtype=info.dtype,
+                    shape=tuple(shape),
+                    stride=tuple(stride),
+                    storage_offset=offset,
+                    storage_name=info.name,
+                    storage_bytes=info.nbytes,
+                    requires_grad=requires_grad,
+                    parameter=parameter,
+                ),
+            )
+        if tag in ("dict", "ordered"):
+            pairs = data[0] if tag == "ordered" else data
+            return TorchCheckpointNode(tag, keys=tuple(key for key, _ in pairs))
+        if tag in ("list", "tuple"):
+            return TorchCheckpointNode(tag, length=len(data))
+        return TorchCheckpointNode(tag, value_type=type(data).__name__)
+
     def _selection(self, paths):
         roots = tuple(self._path_node(path) for path in paths)
         nodes, storages = set(), set()
@@ -721,6 +771,11 @@ class TorchCheckpointReader:
             self._check_revision()
             yield
             self._check_revision()
+
+    def describe(self, path=()):
+        """Inspect container keys, sequence length, or tensor geometry from the index."""
+        with self._access():
+            return self._decoder._describe(path)
 
     def plan(self, paths=((),)):
         """Describe the combined selection using only the validated index."""

@@ -116,6 +116,28 @@ tensor layout. Use `max_index_bytes` to bound the index independently of
 `max_storage_bytes`. A reader checks both limits before the corresponding
 index body or selected backing storages are read or allocated.
 
+## Discover paths from the index
+
+`describe(path)` lists a mapping's typed keys or a sequence's length. For a
+tensor it reports dtype, shape, strides, storage offset, and backing storage
+size. These descriptors help discover optimizer parameter IDs or inspect
+shared views before selecting tensors. Looking up a descriptor uses only the
+validated index.
+
+```python
+with TorchCheckpointReader(checkpoint) as reader:
+    optimizer_keys = reader.describe(("optimizer", "state")).keys
+    weight = reader.describe(("model", "weight")).tensor
+```
+
+```sh
+tensorizer inspect-torch-checkpoint scratch/structured/training.tza \
+  --path '["optimizer","state"]'
+```
+
+For mappings, check the value and type of each key when constructing paths.
+Omitting the path describes the root object.
+
 ## Plan storage before reading
 
 Use `TorchCheckpointReader.plan(paths)` after opening the checkpoint to count
