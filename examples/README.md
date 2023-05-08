@@ -40,8 +40,9 @@ This example trains a model with dropout, AdamW, and a step scheduler. It saves
 the model, optimizer, scheduler, progress, and PyTorch random number generator
 state after two batches. Fresh model, optimizer, and scheduler instances
 resume from that checkpoint and produce the same next losses, learning rates,
-model values, and optimizer state as the uninterrupted path. It also reads the model alone
-under a byte budget that rejects the full training state.
+model values, and optimizer state as the uninterrupted path. It discovers the
+optimizer parameter IDs from the index and reads just the model under a byte
+budget that rejects the full training state.
 
 ## Measure lazy training-state loading
 

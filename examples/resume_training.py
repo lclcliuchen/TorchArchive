@@ -92,6 +92,14 @@ def main():
         with TorchCheckpointReader(
             checkpoint, max_storage_bytes=model_bytes
         ) as reader:
+            optimizer_slots = reader.describe(("optimizer", "state")).keys
+            assert optimizer_slots == tuple(optimizer.state_dict()["state"])
+            model_plan = reader.plan([("model",)])
+            assert (
+                model_plan.fits_storage_limit
+                and model_plan.storage_bytes == model_bytes
+            )
+            assert not reader.plan().fits_storage_limit
             inference_state = reader.read(("model",))
             _assert_equal(inference_state, model_state)
             try:
@@ -135,6 +143,7 @@ def main():
                 {
                     "archive_bytes": checkpoint.stat().st_size,
                     "model_tensor_bytes": model_bytes,
+                    "optimizer_state_parameter_ids": optimizer_slots,
                     "save_ms": round(checkpoint_ms, 3),
                     "restore_ms": round(restore_ms, 3),
                     "math_threads": torch.get_num_threads(),
