@@ -120,3 +120,58 @@ def test_encrypted_read_into_protects_both_temporary_journals(
         reader.read_into("weight", output)
     assert torch.equal(output, value)
     assert headers == [ENCRYPTED_MAGIC, ENCRYPTED_MAGIC]
+
+
+@pytest.mark.parametrize("compression", ["raw", "zlib"])
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_nontransactional_read_into_verifies_without_scratch_files(
+    tmp_path, monkeypatch, compression, encrypted
+):
+    if encrypted:
+        pytest.importorskip("cryptography")
+    key = b"x" * 32 if encrypted else None
+    path = tmp_path / "weights.tza"
+    data = torch.arange(CHUNK_BYTES + 5, dtype=torch.uint8)
+    save_state_dict(
+        {"weight": data, "empty": torch.empty(0)},
+        path,
+        compression=compression,
+        encryption_key=key,
+    )
+    backing = torch.full((data.numel() + 7,), 9, dtype=data.dtype)
+    destination = backing[3:-4]
+    pointer = destination.data_ptr()
+    empty = torch.empty(0)
+
+    def no_journal(*args, **kwargs):
+        pytest.fail("Direct reads must not create a temporary journal")
+
+    monkeypatch.setattr(_tensor_out.tempfile, "TemporaryFile", no_journal)
+    with ArchiveReader(path, max_tensor_bytes=1, encryption_key=key) as reader:
+        assert (
+            reader.read_into("weight", destination, transactional=False)
+            is destination
+        )
+        assert reader.read_into("empty", empty, transactional=False) is empty
+    assert destination.data_ptr() == pointer
+    assert torch.equal(destination, data)
+    assert torch.all(backing[:3] == 9) and torch.all(backing[-4:] == 9)
+
+
+def test_nontransactional_read_into_detects_late_corruption_with_modified_buffer(
+    tmp_path,
+):
+    path = tmp_path / "damaged.tza"
+    data = torch.ones(CHUNK_BYTES + 17, dtype=torch.uint8)
+    save_state_dict({"weight": data}, path)
+    with ArchiveReader(path) as reader:
+        offset = reader.info("weight").offset
+    with path.open("r+b") as file:
+        file.seek(offset + data.numel() - 1)
+        file.write(b"\x02")
+    destination = torch.zeros_like(data)
+    with ArchiveReader(path) as reader:
+        with pytest.raises(IntegrityError, match="SHA-256"):
+            reader.read_into("weight", destination, transactional=False)
+    assert torch.equal(destination[:-1], data[:-1])
+    assert destination[-1].item() == 2

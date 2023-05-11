@@ -704,12 +704,14 @@ class ArchiveReader(Mapping):
         """Materialize a named tensor on CPU."""
         return self._read_tensor(name, self.iter_bytes(name, verify=verify))
 
-    def read_into(self, name, destination):
+    def read_into(self, name, destination, *, transactional=True):
         """Verify and copy a tensor into an existing contiguous CPU destination."""
         with self._lock:
             if self._file.closed:
                 raise ValueError("Archive reader is closed")
-            return _read_into(self, name, destination)
+            return _read_into(
+                self, name, destination, transactional=transactional
+            )
 
     def _read_tensor(self, name, chunks):
         info = self.info(name)

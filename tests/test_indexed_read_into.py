@@ -22,7 +22,10 @@ official_checkpoint = _official_checkpoint
 storage_server = _storage_server
 
 
-def test_local_shards_can_load_separate_views_of_the_same_cpu_buffer(tmp_path):
+@pytest.mark.parametrize("transactional", [True, False])
+def test_local_shards_can_load_separate_views_of_the_same_cpu_buffer(
+    tmp_path, transactional
+):
     values = {
         "first": torch.arange(7, dtype=torch.int16),
         "second": torch.arange(7, dtype=torch.int16) + 9,
@@ -33,9 +36,9 @@ def test_local_shards_can_load_separate_views_of_the_same_cpu_buffer(tmp_path):
     backing = torch.full((16,), -1, dtype=torch.int16)
     with ShardedArchiveReader(manifest, max_tensor_bytes=1) as source:
         assert len(source.shard_files) == 2
-        source.read_into("second", backing[8:15])
+        source.read_into("second", backing[8:15], transactional=transactional)
         assert backing[:8].tolist() == [-1] * 8
-        source.read_into("first", backing[:7])
+        source.read_into("first", backing[:7], transactional=transactional)
     assert torch.equal(backing[:7], values["first"])
     assert torch.equal(backing[8:15], values["second"])
     assert backing[7].item() == backing[-1].item() == -1
@@ -60,7 +63,10 @@ def test_late_shard_revision_failure_precedes_destination_publication(
     assert output.tolist() == [-1] * len(expected)
 
 
-def test_remote_shards_read_into_uses_only_selected_verified_ranges(tmp_path):
+@pytest.mark.parametrize("transactional", [True, False])
+def test_remote_shards_read_into_uses_only_selected_verified_ranges(
+    tmp_path, transactional
+):
     manifest, files, anchor, expected = _checkpoint(tmp_path)
     output = torch.zeros_like(expected)
     with _endpoint(manifest, files) as (origin, paths, _, _, requests):
@@ -71,7 +77,12 @@ def test_remote_shards_read_into_uses_only_selected_verified_ranges(tmp_path):
             expected_manifest_sha256=anchor,
             max_tensor_bytes=1,
         ) as source:
-            assert source.read_into("selected", output) is output
+            assert (
+                source.read_into(
+                    "selected", output, transactional=transactional
+                )
+                is output
+            )
         assert torch.equal(output, expected)
         assert 0 < sum(row[4] for row in requests if row[1] == paths[1]) < 1024
 
@@ -93,6 +104,9 @@ def test_safetensors_read_into_checks_pinned_digest_before_mutating_buffer(
         max_selection_bytes=1,
     ) as source:
         assert source.read_into("weight", result) is result
+        assert torch.equal(result, weight)
+        result.zero_()
+        assert source.read_into("weight", result, transactional=False) is result
         assert torch.equal(result, weight)
         assert not _parts(storage_server, THIRD)
         physical = bytearray(storage_server.objects[FIRST].data)

@@ -42,29 +42,41 @@ def _check_destination(destination, info):
         )
 
 
-def read_into(reader, name, destination):
+def _destination_chunks(reader, name, destination):
+    with closing(reader.iter_bytes(name)) as payload:
+        yield from _value_chunks(reader, name, destination.dtype, payload)
+
+
+def read_into(reader, name, destination, *, transactional=True):
+    if type(transactional) is not bool:
+        raise TypeError("transactional must be a boolean")
     info = reader.info(name)
     _check_destination(destination, info)
+    with torch.inference_mode(False), torch.no_grad():
+        if transactional:
+            _write_with_rollback(reader, name, destination, info.nbytes)
+        else:
+            with closing(
+                _destination_chunks(reader, name, destination)
+            ) as chunks:
+                _copy_into(destination, chunks)
+    return destination
+
+
+def _write_with_rollback(reader, name, destination, nbytes):
     signature = _signature(destination)
     key = os.urandom(32) if reader._encrypted else None
     with (
         tempfile.TemporaryFile() as prepared_file,
         tempfile.TemporaryFile() as undo_file,
-        torch.inference_mode(False),
-        torch.no_grad(),
     ):
         prepared, undo = _Journal(prepared_file, key), _Journal(undo_file, key)
-        with (
-            closing(reader.iter_bytes(name)) as payload,
-            closing(
-                _value_chunks(reader, name, destination.dtype, payload)
-            ) as chunks,
-        ):
-            candidate = prepared.put(chunks, info.nbytes)
+        with closing(_destination_chunks(reader, name, destination)) as chunks:
+            candidate = prepared.put(chunks, nbytes)
         prepared.seal()
         if _signature(destination) != signature:
             raise ArchiveError("Tensor destination changed during archive read")
-        original = undo.put(_original_chunks(destination), info.nbytes)
+        original = undo.put(_original_chunks(destination), nbytes)
         undo.seal()
         if _signature(destination) != signature:
             raise ArchiveError("Tensor destination changed during archive read")
@@ -78,4 +90,3 @@ def read_into(reader, name, destination):
                     "Tensor read failed and the destination could not be rolled back"
                 ) from error
             raise
-    return destination

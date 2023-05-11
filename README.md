@@ -86,6 +86,12 @@ with remote range mode to fetch the selected native tensor directly. With
 publication receipt to check the payload against an independent digest. The
 Safetensors reader always checks its pinned transport representation.
 
+For a destination you can discard or refill after failure, pass
+`transactional=False`. This streams directly into the CPU tensor without
+temporary journals. Archive digests and available independent Safetensors
+digests are still checked before a successful return. If the read raises, the
+destination can contain partial or unverified bytes.
+
 ### Restore directly into a CPU model
 
 An initialized CPU model can receive the archive directly. This uses at most

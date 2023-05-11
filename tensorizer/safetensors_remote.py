@@ -507,10 +507,12 @@ class RemoteSafetensorsIndexReader(Mapping):
         """Materialize one tensor without fetching other tensor payloads."""
         return self.load_state_dict((name,))[name]
 
-    def read_into(self, name, destination):
+    def read_into(self, name, destination, *, transactional=True):
         """Read a selected Safetensors tensor into an existing CPU destination."""
         with self._lock:
-            return _read_into(self, name, destination)
+            return _read_into(
+                self, name, destination, transactional=transactional
+            )
 
     def iter_bytes(self, name, *, chunk_bytes=CHUNK_BYTES):
         """Yield bounded wire bytes. Exhaust the iterator to verify its digest."""
