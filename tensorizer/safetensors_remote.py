@@ -507,11 +507,24 @@ class RemoteSafetensorsIndexReader(Mapping):
         """Materialize one tensor without fetching other tensor payloads."""
         return self.load_state_dict((name,))[name]
 
-    def read_into(self, name, destination, *, transactional=True):
+    def read_into(
+        self,
+        name,
+        destination,
+        *,
+        transactional=True,
+        journal_dir=None,
+        max_journal_bytes=None,
+    ):
         """Read a selected Safetensors tensor into an existing CPU destination."""
         with self._lock:
             return _read_into(
-                self, name, destination, transactional=transactional
+                self,
+                name,
+                destination,
+                transactional=transactional,
+                journal_dir=journal_dir,
+                max_journal_bytes=max_journal_bytes,
             )
 
     def iter_bytes(self, name, *, chunk_bytes=CHUNK_BYTES):

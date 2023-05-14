@@ -78,7 +78,10 @@ can be rolled back. Temporary journals are encrypted when the archive is
 encrypted. Scratch memory stays bounded as tensor size grows. Plan for up to
 two tensor-sized temporary files and coordinate any concurrent access to the
 destination. The materialization limit on `read` does not restrict a caller's
-existing allocation.
+existing allocation. Use `journal_dir` to choose a scratch directory and
+`max_journal_bytes` to cap both journals together. The reader checks the
+size before opening journals or reading payloads, and counts encrypted framing
+when it applies.
 
 Local and remote shard readers expose the same method. Use a trusted manifest
 with remote range mode to fetch the selected native tensor directly. With

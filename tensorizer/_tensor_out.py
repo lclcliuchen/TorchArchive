@@ -1,5 +1,6 @@
 """Verify an indexed tensor before publishing into caller-owned storage."""
 
+import operator
 import os
 import tempfile
 from contextlib import closing
@@ -47,14 +48,52 @@ def _destination_chunks(reader, name, destination):
         yield from _value_chunks(reader, name, destination.dtype, payload)
 
 
-def read_into(reader, name, destination, *, transactional=True):
+def _check_journal_budget(limit, nbytes, encrypted):
+    if limit is None:
+        return
+    if isinstance(limit, bool):
+        raise ValueError(
+            "Tensor journal byte limit must be a nonnegative integer"
+        )
+    limit = operator.index(limit)
+    if limit < 0:
+        raise ValueError(
+            "Tensor journal byte limit must be a nonnegative integer"
+        )
+    if encrypted:
+        from ._aead import _physical_size
+
+        nbytes = _physical_size(nbytes)
+    required = 2 * nbytes
+    if required > limit:
+        raise ArchiveError(
+            f"Tensor read requires {required} journal bytes, exceeding the limit of {limit}"
+        )
+
+
+def read_into(
+    reader,
+    name,
+    destination,
+    *,
+    transactional=True,
+    journal_dir=None,
+    max_journal_bytes=None,
+):
     if type(transactional) is not bool:
         raise TypeError("transactional must be a boolean")
     info = reader.info(name)
     _check_destination(destination, info)
+    _check_journal_budget(
+        max_journal_bytes,
+        info.nbytes if transactional else 0,
+        transactional and reader._encrypted,
+    )
     with torch.inference_mode(False), torch.no_grad():
         if transactional:
-            _write_with_rollback(reader, name, destination, info.nbytes)
+            _write_with_rollback(
+                reader, name, destination, info.nbytes, journal_dir
+            )
         else:
             with closing(
                 _destination_chunks(reader, name, destination)
@@ -63,12 +102,12 @@ def read_into(reader, name, destination, *, transactional=True):
     return destination
 
 
-def _write_with_rollback(reader, name, destination, nbytes):
+def _write_with_rollback(reader, name, destination, nbytes, journal_dir):
     signature = _signature(destination)
     key = os.urandom(32) if reader._encrypted else None
     with (
-        tempfile.TemporaryFile() as prepared_file,
-        tempfile.TemporaryFile() as undo_file,
+        tempfile.TemporaryFile(dir=journal_dir) as prepared_file,
+        tempfile.TemporaryFile(dir=journal_dir) as undo_file,
     ):
         prepared, undo = _Journal(prepared_file, key), _Journal(undo_file, key)
         with closing(_destination_chunks(reader, name, destination)) as chunks:

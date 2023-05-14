@@ -556,13 +556,26 @@ class ShardedArchiveReader(Mapping):
         with self._open(self.info(name).shard) as archive:
             return archive.read(name)
 
-    def read_into(self, name, destination, *, transactional=True):
+    def read_into(
+        self,
+        name,
+        destination,
+        *,
+        transactional=True,
+        journal_dir=None,
+        max_journal_bytes=None,
+    ):
         """Verify a selected sharded tensor before filling an existing CPU tensor."""
         with self._lock:
             if self._closed:
                 raise ValueError("Sharded archive reader is closed")
             return _read_into(
-                self, name, destination, transactional=transactional
+                self,
+                name,
+                destination,
+                transactional=transactional,
+                journal_dir=journal_dir,
+                max_journal_bytes=max_journal_bytes,
             )
 
     def iter_bytes(self, name, *, chunk_bytes=CHUNK_BYTES):

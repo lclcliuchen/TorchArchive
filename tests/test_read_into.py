@@ -175,3 +175,57 @@ def test_nontransactional_read_into_detects_late_corruption_with_modified_buffer
             reader.read_into("weight", destination, transactional=False)
     assert torch.equal(destination[:-1], data[:-1])
     assert destination[-1].item() == 2
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_journal_budget_preflight_and_custom_scratch_directory(
+    tmp_path, monkeypatch, encrypted
+):
+    import os
+
+    if encrypted:
+        pytest.importorskip("cryptography")
+        from tensorizer._aead import _physical_size
+    key = b"y" * 32 if encrypted else None
+    source, scratch = tmp_path / "source", tmp_path / "scratch"
+    scratch.mkdir()
+    data = torch.arange(CHUNK_BYTES + 17, dtype=torch.uint8)
+    save_state_dict({"weight": data}, source, encryption_key=key)
+    old = torch.full_like(data, 5)
+    destination = old.clone()
+    file_size = _physical_size(data.nbytes) if encrypted else data.nbytes
+    created, sealed = [], []
+    temporary_file = _tensor_out.tempfile.TemporaryFile
+    seal = _tensor_out._Journal.seal
+
+    def track_file(*args, **kwargs):
+        created.append(kwargs["dir"])
+        return temporary_file(*args, **kwargs)
+
+    def track_bytes(journal):
+        seal(journal)
+        sealed.append(os.fstat(journal.file.fileno()).st_size)
+
+    monkeypatch.setattr(_tensor_out.tempfile, "TemporaryFile", track_file)
+    monkeypatch.setattr(_tensor_out._Journal, "seal", track_bytes)
+    with ArchiveReader(source, encryption_key=key) as reader:
+        with pytest.raises(
+            ArchiveError, match=f"requires {2 * file_size} journal bytes"
+        ):
+            reader.read_into(
+                "weight",
+                destination,
+                journal_dir=scratch,
+                max_journal_bytes=2 * file_size - 1,
+            )
+        assert not created and torch.equal(destination, old)
+        reader.read_into(
+            "weight",
+            destination,
+            journal_dir=scratch,
+            max_journal_bytes=2 * file_size,
+        )
+    assert created == [scratch, scratch]
+    assert sealed == [file_size, file_size]
+    assert list(scratch.iterdir()) == []
+    assert torch.equal(destination, data)
