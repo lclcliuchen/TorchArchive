@@ -197,8 +197,36 @@ def _fill_cpu_bytes(raw, chunks, lane):
         for chunk in chunks:
             target[offset : offset + len(chunk)] = chunk
             offset += len(chunk)
+    _native_byte_order(raw, lane)
+
+
+def _native_byte_order(raw, lane):
     if sys.byteorder != "little" and lane > 1:
         raw.view(f"u{lane}").byteswap(inplace=True)
+
+
+def _read_raw_output(file, info, target, *, verify):
+    digest = hashlib.sha256() if verify else None
+    file.seek(info.offset)
+    with memoryview(target) as view:
+        for offset in range(0, len(view), CHUNK_BYTES):
+            stop = min(offset + CHUNK_BYTES, len(view))
+            with view[offset:stop] as block:
+                received = 0
+                while received < len(block):
+                    with block[received:] as destination:
+                        size = file.readinto(destination)
+                    if size is None or not 0 < size <= len(block) - received:
+                        raise ArchiveError(
+                            "Unexpected end of archive tensor payload"
+                        )
+                    received += size
+                if digest is not None:
+                    digest.update(block)
+    if digest is not None and digest.hexdigest() != info.sha256:
+        raise IntegrityError(
+            f"Tensor {info.name!r} SHA-256 verification failed"
+        )
 
 
 def _byte_chunks(chunks):
@@ -702,7 +730,27 @@ class ArchiveReader(Mapping):
 
     def read(self, name, *, verify=True):
         """Materialize a named tensor on CPU."""
-        return self._read_tensor(name, self.iter_bytes(name, verify=verify))
+        info = self.info(name)
+        with self._lock:
+            if self._file.closed:
+                raise ValueError("Archive reader is closed")
+            if (
+                self._active_prefetch is None
+                and info.codec == "raw"
+                and isinstance(
+                    self._file,
+                    (io.FileIO, io.BufferedReader, io.BufferedRandom),
+                )
+            ):
+                return self._read_tensor(
+                    name,
+                    None,
+                    read_raw=partial(
+                        _read_raw_output, self._file, info, verify=verify
+                    ),
+                )
+        with contextlib.closing(self.iter_bytes(name, verify=verify)) as chunks:
+            return self._read_tensor(name, chunks)
 
     def read_into(
         self,
@@ -726,7 +774,7 @@ class ArchiveReader(Mapping):
                 max_journal_bytes=max_journal_bytes,
             )
 
-    def _read_tensor(self, name, chunks):
+    def _read_tensor(self, name, chunks, *, read_raw=None):
         info = self.info(name)
         self._check_materialization_limit(info)
         dtype = getattr(torch, info.dtype, None)
@@ -741,7 +789,12 @@ class ArchiveReader(Mapping):
                 f"Cannot allocate tensor {name!r} with shape {info.shape}: {error}"
             ) from error
         raw = tensor.reshape(-1).view(torch.uint8).numpy()
-        _fill_cpu_bytes(raw, chunks, DTYPES[info.dtype][1])
+        lane = DTYPES[info.dtype][1]
+        if read_raw is None:
+            _fill_cpu_bytes(raw, chunks, lane)
+        else:
+            read_raw(raw)
+            _native_byte_order(raw, lane)
         return tensor
 
     def _read_ndarray(self, name, chunks, *, allow_opaque):

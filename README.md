@@ -45,14 +45,15 @@ dense tensors. It preserves standard PyTorch module version metadata. Payloads
 store tensor values, shape, and dtype. Storage aliasing, strides, tensor
 subclasses, and device placement are outside the format. Loaded tensors are
 contiguous CPU tensors. A model that requires a specific device should move
-there after loading.
+there after loading. Reading an uncompressed, unencrypted local tensor with
+`read` fills its final CPU storage in bounded blocks and checks the tensor
+digest before returning it.
 
 For state dictionaries with several large CPU tensors, pass
 `compression="zlib", encode_workers=2` to hash and compress independent
 tensors concurrently. `encode_workers` accepts `1` through `4` and defaults to
-`1`. Each worker queues at most one 1 MiB encoded chunk. Contiguous CPU tensors
-with a version counter use the worker pool. Other tensors use the usual
-serial normalization. Keep the state dictionary and its tensors stable while
+`1`. Each worker queues at most one 1 MiB encoded chunk. Dense CPU tensors
+with a version counter use the worker pool, including strided views. Keep the state dictionary and its tensors stable while
 saving. Entries stay in state-dictionary order, and the writer finishes any
 authenticated framing before replacing the destination.
 
