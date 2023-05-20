@@ -95,3 +95,73 @@ def test_raw_read_during_prefetch_consumes_the_active_range_plan(
     with closing(ArchiveReader(path, prefetch_workers=2)) as reader:
         result = reader.load_state_dict()
     assert all(result[name].equal(tensor) for name, tensor in state.items())
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "preadv"), reason="positional vector reads unavailable"
+)
+def test_sequential_streams_use_positional_reads_into_independent_cpu_outputs(
+    tmp_path, monkeypatch
+):
+    import numpy as np
+
+    path = tmp_path / "source.tza"
+    data = torch.arange(CHUNK_BYTES + 31, dtype=torch.uint8)
+    state = {"first": data, "second": torch.arange(23, dtype=torch.int64)}
+    save_state_dict(state, path)
+    calls, preadv = [], os.preadv
+
+    def trace(descriptor, buffers, offset):
+        calls.append((offset, len(buffers[0])))
+        return preadv(descriptor, buffers, offset)
+
+    def no_bytes_copy(*args, **kwargs):
+        pytest.fail("Sequential raw streams should use preadv on this platform")
+
+    monkeypatch.setattr(os, "preadv", trace)
+    monkeypatch.setattr(os, "pread", no_bytes_copy)
+    with (
+        ArchiveReader(path) as reader,
+        closing(reader.iter_tensors()) as tensors,
+        closing(reader.iter_numpy_arrays(["second", "first"])) as arrays,
+    ):
+        assert next(tensors)[1].equal(state["first"])
+        assert np.array_equal(next(arrays)[1], state["second"].numpy())
+        assert next(tensors)[1].equal(state["second"])
+        assert np.array_equal(next(arrays)[1], state["first"].numpy())
+        assert reader["second"].equal(state["second"])
+        assert not list(tensors) and not list(arrays)
+        first, second = reader.info("first"), reader.info("second")
+        assert calls == [
+            (first.offset, CHUNK_BYTES),
+            (first.offset + CHUNK_BYTES, 31),
+            (second.offset, second.nbytes),
+            (second.offset, second.nbytes),
+            (first.offset, CHUNK_BYTES),
+            (first.offset + CHUNK_BYTES, 31),
+        ]
+        assert not reader._tensor_streams
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "pread"), reason="local positional reads unavailable"
+)
+def test_sequential_raw_stream_rejects_revision_changes_and_supports_pread_fallback(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "source.tza"
+    state = {"first": torch.arange(13), "second": torch.ones(25)}
+    save_state_dict(state, path)
+    monkeypatch.delattr(os, "preadv", raising=False)
+    with (
+        ArchiveReader(path) as reader,
+        closing(reader.iter_tensors()) as stream,
+    ):
+        assert next(stream)[1].equal(state["first"])
+        offset = reader.info("second").offset
+        with path.open("r+b") as file:
+            file.seek(offset)
+            file.write(b"\x01")
+        with pytest.raises(IntegrityError, match="changed since"):
+            next(stream)
+        assert not reader._tensor_streams

@@ -31,6 +31,7 @@ from ._prefetch import (
     MAX_PREFETCH_WORKERS,
     LocalSnapshot,
     RangePrefetch,
+    _LocalCursor,
     coalesce_ranges,
     sequential_ranges,
 )
@@ -797,7 +798,7 @@ class ArchiveReader(Mapping):
             _native_byte_order(raw, lane)
         return tensor
 
-    def _read_ndarray(self, name, chunks, *, allow_opaque):
+    def _read_ndarray(self, name, chunks, *, allow_opaque, read_raw=None):
         import numpy as np
 
         info = self.info(name)
@@ -824,7 +825,12 @@ class ArchiveReader(Mapping):
             raise ArchiveError(
                 f"Cannot allocate array {name!r} with shape {info.shape}: {error}"
             ) from error
-        _fill_cpu_bytes(array.reshape(-1).view(np.uint8), chunks, lane)
+        raw = array.reshape(-1).view(np.uint8)
+        if read_raw is None:
+            _fill_cpu_bytes(raw, chunks, lane)
+        else:
+            read_raw(raw)
+            _native_byte_order(raw, lane)
         return array
 
     def verify(self, names=None):
@@ -1033,6 +1039,7 @@ class ArchiveReader(Mapping):
                     for info in selected.values()
                     for span in self._stored_ranges(info, CHUNK_BYTES)
                 )
+                raw_cursor = None
                 if workers > 1:
                     if fork is None:
                         raise ArchiveError(
@@ -1054,6 +1061,16 @@ class ArchiveReader(Mapping):
                         )
                     else:
                         read_at = partial(self._read_from, file)
+                        if isinstance(
+                            file,
+                            (
+                                _LocalCursor,
+                                io.FileIO,
+                                io.BufferedReader,
+                                io.BufferedRandom,
+                            ),
+                        ):
+                            raw_cursor = file
                 self._tensor_streams.add(resources)
 
             try:
@@ -1061,10 +1078,25 @@ class ArchiveReader(Mapping):
                     with self._lock:
                         if self._file.closed:
                             raise ValueError("Archive reader is closed")
-                        with contextlib.closing(
-                            self._iter_payload(name, CHUNK_BYTES, True, read_at)
-                        ) as chunks:
-                            value = materialize(name, chunks)
+                        info = selected[name]
+                        if raw_cursor is not None and info.codec == "raw":
+                            value = materialize(
+                                name,
+                                None,
+                                read_raw=partial(
+                                    _read_raw_output,
+                                    raw_cursor,
+                                    info,
+                                    verify=True,
+                                ),
+                            )
+                        else:
+                            with contextlib.closing(
+                                self._iter_payload(
+                                    name, CHUNK_BYTES, True, read_at
+                                )
+                            ) as chunks:
+                                value = materialize(name, chunks)
                     yield name, value
                     del value
             finally:

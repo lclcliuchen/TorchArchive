@@ -33,6 +33,19 @@ class LocalSnapshot:
     def fork(self):
         return _LocalCursor(self)
 
+    def readinto(self, start, buffer):
+        if _file_revision(os.fstat(self._descriptor)) != self._revision:
+            raise IntegrityError("Local archive changed since it was opened")
+        if hasattr(os, "preadv"):
+            size = os.preadv(self._descriptor, [buffer], start)
+        else:
+            data = os.pread(self._descriptor, len(buffer), start)
+            size = len(data)
+            buffer[:size] = data
+        if _file_revision(os.fstat(self._descriptor)) != self._revision:
+            raise IntegrityError("Local archive changed since it was opened")
+        return size
+
     def range(self, start, end):
         if _file_revision(os.fstat(self._descriptor)) != self._revision:
             raise IntegrityError("Local archive changed since it was opened")
@@ -52,6 +65,17 @@ class _LocalCursor(RangeFile):
 
     def _read_range(self, start, end):
         return self._snapshot.range(start, end)
+
+    def readinto(self, buffer):
+        self._check_open()
+        with memoryview(buffer).cast("B") as view:
+            width = min(len(view), self._size - self._position)
+            if width <= 0:
+                return 0
+            with view[:width] as block:
+                size = self._snapshot.readinto(self._position, block)
+        self._position += size
+        return size
 
 
 def coalesce_ranges(ranges):
