@@ -94,7 +94,9 @@ For a destination you can discard or refill after failure, pass
 `transactional=False`. This streams directly into the CPU tensor without
 temporary journals. Archive digests and available independent Safetensors
 digests are still checked before a successful return. If the read raises, the
-destination can contain partial or unverified bytes.
+destination can contain partial or unverified bytes. For raw unencrypted local
+payloads, the file reads straight into the destination storage and updates
+the shared PyTorch mutation counter.
 
 ### Restore directly into a CPU model
 

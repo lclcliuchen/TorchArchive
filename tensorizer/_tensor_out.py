@@ -11,6 +11,7 @@ from ._module_select import (
     _copy_into,
     _Journal,
     _original_chunks,
+    _raw_view,
     _signature,
     _value_chunks,
 )
@@ -79,6 +80,7 @@ def read_into(
     transactional=True,
     journal_dir=None,
     max_journal_bytes=None,
+    read_raw=None,
 ):
     if type(transactional) is not bool:
         raise TypeError("transactional must be a boolean")
@@ -94,12 +96,28 @@ def read_into(
             _write_with_rollback(
                 reader, name, destination, info.nbytes, journal_dir
             )
+        elif read_raw is not None:
+            target = _raw_view(destination)
+            try:
+                read_raw(target.numpy())
+            finally:
+                if target.numel():
+                    _increment_version(destination, target)
         else:
             with closing(
                 _destination_chunks(reader, name, destination)
             ) as chunks:
                 _copy_into(destination, chunks)
     return destination
+
+
+def _increment_version(destination, raw):
+    # The file wrote through a NumPy buffer outside PyTorch dispatch.
+    increment = getattr(torch.autograd.graph, "increment_version", None)
+    if increment is None:
+        raw[:1].add_(0)
+    else:
+        increment(destination)
 
 
 def _write_with_rollback(reader, name, destination, nbytes, journal_dir):

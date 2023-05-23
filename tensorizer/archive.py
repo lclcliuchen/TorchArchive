@@ -206,7 +206,7 @@ def _native_byte_order(raw, lane):
         raw.view(f"u{lane}").byteswap(inplace=True)
 
 
-def _read_raw_output(file, info, target, *, verify):
+def _read_raw_output(file, info, target, *, verify, native_order=False):
     digest = hashlib.sha256() if verify else None
     file.seek(info.offset)
     with memoryview(target) as view:
@@ -228,6 +228,9 @@ def _read_raw_output(file, info, target, *, verify):
         raise IntegrityError(
             f"Tensor {info.name!r} SHA-256 verification failed"
         )
+
+    if native_order:
+        _native_byte_order(target, DTYPES[info.dtype][1])
 
 
 def _byte_chunks(chunks):
@@ -729,27 +732,32 @@ class ArchiveReader(Mapping):
                 f"Tensor {info.name!r} exceeds the materialization limit of {self._max_tensor_bytes} bytes"
             )
 
+    def _local_raw_reader(self, info, *, verify=True, native_order=False):
+        if (
+            self._active_prefetch is None
+            and info.codec == "raw"
+            and isinstance(
+                self._file, (io.FileIO, io.BufferedReader, io.BufferedRandom)
+            )
+        ):
+            return partial(
+                _read_raw_output,
+                self._file,
+                info,
+                verify=verify,
+                native_order=native_order,
+            )
+        return None
+
     def read(self, name, *, verify=True):
         """Materialize a named tensor on CPU."""
         info = self.info(name)
         with self._lock:
             if self._file.closed:
                 raise ValueError("Archive reader is closed")
-            if (
-                self._active_prefetch is None
-                and info.codec == "raw"
-                and isinstance(
-                    self._file,
-                    (io.FileIO, io.BufferedReader, io.BufferedRandom),
-                )
-            ):
-                return self._read_tensor(
-                    name,
-                    None,
-                    read_raw=partial(
-                        _read_raw_output, self._file, info, verify=verify
-                    ),
-                )
+            read_raw = self._local_raw_reader(info, verify=verify)
+            if read_raw is not None:
+                return self._read_tensor(name, None, read_raw=read_raw)
         with contextlib.closing(self.iter_bytes(name, verify=verify)) as chunks:
             return self._read_tensor(name, chunks)
 
@@ -773,6 +781,11 @@ class ArchiveReader(Mapping):
                 transactional=transactional,
                 journal_dir=journal_dir,
                 max_journal_bytes=max_journal_bytes,
+                read_raw=(
+                    self._local_raw_reader(self.info(name), native_order=True)
+                    if transactional is False
+                    else None
+                ),
             )
 
     def _read_tensor(self, name, chunks, *, read_raw=None):

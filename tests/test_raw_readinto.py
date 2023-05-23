@@ -165,3 +165,35 @@ def test_sequential_raw_stream_rejects_revision_changes_and_supports_pread_fallb
         with pytest.raises(IntegrityError, match="changed since"):
             next(stream)
         assert not reader._tensor_streams
+
+
+@pytest.mark.parametrize("has_public_increment", [True, False])
+def test_direct_local_cpu_destination_updates_aliases_and_autograd_version(
+    tmp_path, monkeypatch, has_public_increment
+):
+    path = tmp_path / "source.tza"
+    expected = torch.arange(13, dtype=torch.float32)
+    save_state_dict({"weight": expected}, path)
+    if not has_public_increment:
+        monkeypatch.delattr(
+            torch.autograd.graph, "increment_version", raising=False
+        )
+    backing = torch.full((17,), -1.0, requires_grad=True)
+    target = backing[2:15]
+    loss = (target * target).sum()
+    version = backing._version
+
+    def reject_allocated_payload(*args, **kwargs):
+        pytest.fail(
+            "A local raw destination should use the file's readinto path"
+        )
+
+    with ArchiveReader._from_stream(_TrackedFile(path), None) as reader:
+        monkeypatch.setattr(reader, "iter_bytes", reject_allocated_payload)
+        assert reader.read_into("weight", target, transactional=False) is target
+        assert reader._file.readinto_sizes
+    assert torch.equal(target, expected)
+    assert backing[:2].tolist() == backing[-2:].tolist() == [-1.0, -1.0]
+    assert backing._version > version
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        loss.backward()
