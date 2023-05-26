@@ -84,8 +84,9 @@ existing allocation. Use `journal_dir` to choose a scratch directory and
 size before opening journals or reading payloads, and counts encrypted framing
 when it applies.
 
-Local and remote shard readers expose the same method. Use a trusted manifest
-with remote range mode to fetch the selected native tensor directly. With
+Local and remote shard readers and delta overlays expose the same method.
+Use a trusted manifest with remote range mode to fetch the selected native
+tensor directly. With
 `RemoteSafetensorsIndexReader`, supply `tensor_sha256` or open from an S3
 publication receipt to check the payload against an independent digest. The
 Safetensors reader always checks its pinned transport representation.

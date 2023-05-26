@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from ._http import DEFAULT_HTTP_TIMEOUT
 from ._module_select import load_into_module as _load_into_module
+from ._tensor_out import read_into as _read_into
 from .archive import (
     CHUNK_BYTES,
     DEFAULT_MAX_TENSOR_BYTES,
@@ -257,6 +258,29 @@ class DeltaArchiveReader(Mapping):
     def read(self, name):
         with self._access():
             return self._sources[name].read(name)
+
+    def read_into(
+        self,
+        name,
+        destination,
+        *,
+        transactional=True,
+        journal_dir=None,
+        max_journal_bytes=None,
+    ):
+        """Fill caller-owned CPU storage from a verified overlay tensor."""
+        with self._lock:
+            if self._closed:
+                raise ValueError("Delta overlay reader is closed")
+            self._verify_revisions()
+            return _read_into(
+                self,
+                name,
+                destination,
+                transactional=transactional,
+                journal_dir=journal_dir,
+                max_journal_bytes=max_journal_bytes,
+            )
 
     def iter_bytes(self, name, *, chunk_bytes=CHUNK_BYTES, verify=True):
         """Yield a tensor's logical bytes; exhaust the iterator to verify its digest."""

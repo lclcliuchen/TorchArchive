@@ -597,3 +597,45 @@ def test_remote_delta_numpy_stream_fetches_only_selected_payload_ranges(
             assert sum(item[4] for item in requests) == sum(
                 overlay.info(name).nbytes for name in names
             )
+
+
+def test_delta_read_into_reuses_shared_arena_and_checks_journal_budget(
+    tmp_path,
+):
+    base, delta, _, target = _checkpoint(tmp_path / "inputs")
+    old = torch.full((9,), -1, dtype=target["same"].dtype)
+    output = old[2:7]
+    with DeltaArchiveReader(base, delta, max_tensor_bytes=1) as reader:
+        with pytest.raises(ArchiveError, match="journal bytes"):
+            reader.read_into("same", output, max_journal_bytes=1)
+        assert old.tolist() == [-1] * 9
+        assert (
+            reader.read_into(
+                "same", output, transactional=False, max_journal_bytes=0
+            )
+            is output
+        )
+        assert torch.equal(output, target["same"])
+        changed = torch.full_like(target["change"], -1)
+        reader.read_into(
+            "change", changed, max_journal_bytes=2 * changed.nbytes
+        )
+        assert changed.equal(target["change"])
+    assert old[:2].tolist() == old[7:].tolist() == [-1, -1]
+    with pytest.raises(ValueError, match="closed"):
+        reader.read_into("same", output)
+
+
+def test_delta_read_into_checks_selected_digest_before_transactional_publish(
+    tmp_path,
+):
+    base, delta, _, target = _checkpoint(tmp_path / "inputs")
+    _damage(delta, "change")
+    result = torch.full_like(target["change"], -27)
+    with DeltaArchiveReader(base, delta) as reader:
+        with pytest.raises(IntegrityError, match="change.*SHA-256"):
+            reader.read_into("change", result)
+        assert result.tolist() == [-27, -27]
+        still_valid = torch.zeros_like(target["same"])
+        reader.read_into("same", still_valid, transactional=False)
+        assert still_valid.equal(target["same"])
