@@ -8,6 +8,7 @@ import stat
 import struct
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
+from itertools import groupby, islice
 from pathlib import Path
 
 from ._http import HTTPRangeFile
@@ -271,12 +272,16 @@ def _check_source_size(stream, catalog):
         )
 
 
-def _verified_source_block(stream, offset, width, digest):
-    data = _read_exact(stream, width)
+def _check_source_block(data, offset, digest):
     if hashlib.sha256(data).digest() != digest:
         raise IntegrityError(
             f"Replica source block at byte {offset} failed SHA-256 verification"
         )
+
+
+def _verified_source_block(stream, offset, width, digest):
+    data = _read_exact(stream, width)
+    _check_source_block(data, offset, digest)
     return data
 
 
@@ -288,34 +293,50 @@ def _verified_source_blocks(stream, catalog, start, cancel):
         yield _verified_source_block(stream, offset, width, digest)
 
 
-def _repair_stage(stage, catalog, source, cancel):
+def _repair_stage(stage, catalog, source, cancel, *, remote):
     existing_size = os.fstat(stage.fileno()).st_size
     reused = since_sync = 0
     stream = None
+    batch_limit = MAX_RANGE_BYTES // catalog.chunk_bytes if remote else 1
+
+    def is_reusable(block):
+        _cancel_if_requested(cancel)
+        offset, width, expected = block
+        if offset + width > existing_size:
+            return False
+        stage.seek(offset)
+        candidate = stage.read(width)
+        return (
+            len(candidate) == width
+            and hashlib.sha256(candidate).digest() == expected
+        )
+
     with ExitStack() as resources:
-        for offset, width, digest in catalog.blocks():
-            _cancel_if_requested(cancel)
-            if offset + width <= existing_size:
-                stage.seek(offset)
-                candidate = stage.read(width)
-                if (
-                    len(candidate) == width
-                    and hashlib.sha256(candidate).digest() == digest
-                ):
-                    reused += width
-                    continue
+        for reusable, run in groupby(catalog.blocks(), key=is_reusable):
+            if reusable:
+                reused += sum(width for _, width, _ in run)
+                continue
             if stream is None:
                 stream = resources.enter_context(source)
                 _check_source_size(stream, catalog)
-            if stream.tell() != offset:
-                stream.seek(offset)
-            data = _verified_source_block(stream, offset, width, digest)
-            stage.seek(offset)
-            _write(stage, data)
-            since_sync += width
-            if since_sync >= _SYNC_BYTES:
-                os.fsync(stage.fileno())
-                since_sync = 0
+            while group := tuple(islice(run, batch_limit)):
+                _cancel_if_requested(cancel)
+                first = group[0][0]
+                length = sum(width for _, width, _ in group)
+                if stream.tell() != first:
+                    stream.seek(first)
+                with memoryview(_read_exact(stream, length)) as data:
+                    for offset, width, digest in group:
+                        _cancel_if_requested(cancel)
+                        position = offset - first
+                        with data[position : position + width] as block:
+                            _check_source_block(block, offset, digest)
+                            stage.seek(offset)
+                            _write(stage, block)
+                        since_sync += width
+                        if since_sync >= _SYNC_BYTES:
+                            os.fsync(stage.fileno())
+                            since_sync = 0
         if existing_size > catalog.size:
             stage.truncate(catalog.size)
     return reused
@@ -387,6 +408,7 @@ def replicate_archive(
                 catalog,
                 _open_source(source, http, s3, s3_client, timeout),
                 cancel,
+                remote=http or s3,
             )
             initial = _verify_stage(stage, catalog, cancel)
             _cancel_if_requested(cancel)

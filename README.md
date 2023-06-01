@@ -290,8 +290,10 @@ The source can be a local file, HTTP(S) endpoint, or S3 object. Replica
 publication requires POSIX file locking. Each destination has one adjacent
 private `.tensorizer-replica-*.part` file. Run the same command after an
 interruption to revalidate retained blocks and fetch missing or damaged ones.
-Valid blocks after a damaged block are reused as well. The command reports
-the number of reused and transferred bytes.
+Valid blocks after a damaged block are reused as well. Adjacent missing
+HTTP or S3 blocks share a range of up to 1 MiB. Each block must match its
+catalog digest before it is written, so an error on a later block keeps
+earlier verified progress. The command reports reused and transferred bytes.
 The staging file becomes the destination once a complete readback matches
 the trusted SHA-256. Earlier failures keep the previous destination in place.
 

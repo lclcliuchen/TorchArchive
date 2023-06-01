@@ -427,3 +427,89 @@ def test_replica_manifest_validation_and_public_cli(tmp_path, capsys):
     report = json.loads(capsys.readouterr().out)
     assert report["transferred_bytes"] == source.stat().st_size
     assert output.read_bytes() == source.read_bytes()
+
+
+def test_remote_repair_coalesces_only_adjacent_missing_digest_blocks(tmp_path):
+    source, manifest, output = (
+        tmp_path / name for name in ("source.tza", "manifest", "output.tza")
+    )
+    save_state_dict(
+        {"weight": torch.arange(2 << 20, dtype=torch.uint8)}, source
+    )
+    fingerprint = build_replica_manifest(source, manifest, chunk_bytes=_CHUNK)
+    original = source.read_bytes()
+    partial = bytearray(original)
+    gaps = ((5, 86), (100, 429))
+    for start, stop in gaps:
+        for block in range(start, stop):
+            partial[block * _CHUNK] ^= 1
+    _write_stage(_stage(output), partial)
+    with _endpoint(source, ()) as (origin, paths, _, _, requests):
+        result = replicate_archive(
+            origin + paths[0],
+            output,
+            manifest,
+            http=True,
+            expected_manifest_sha256=fingerprint,
+        )
+        reads = [
+            (span, count) for _, _, span, _, count, _ in requests if count > 1
+        ]
+
+    expected = [
+        (f"bytes={start * _CHUNK}-{stop * _CHUNK - 1}", (stop - start) * _CHUNK)
+        for start, stop in ((5, 86), (100, 356), (356, 429))
+    ]
+    assert reads == expected
+    assert result.transferred_bytes == sum(count for _, count in expected)
+    assert result.transferred_bytes + result.reused_bytes == len(original)
+    assert output.read_bytes() == original
+
+
+def test_corrupt_later_block_of_one_http_batch_keeps_verified_earlier_blocks(
+    tmp_path,
+):
+    source, manifest, output, fingerprint, _ = _fixture(tmp_path)
+    original = source.read_bytes()
+    incumbent = output.read_bytes()
+    partial = bytearray(original)
+    for block in (1, 2, 3, 4):
+        partial[block * _CHUNK] ^= 1
+    stage = _stage(output)
+    _write_stage(stage, partial)
+
+    with _endpoint(source, ()) as (origin, paths, objects, _, requests):
+        remote = origin + paths[0]
+        fault = 3 * _CHUNK
+        changed = bytearray(original)
+        changed[fault] ^= 1
+        objects[paths[0]] = bytes(changed)
+        with pytest.raises(IntegrityError, match=f"block at byte {fault}"):
+            replicate_archive(
+                remote,
+                output,
+                manifest,
+                http=True,
+                expected_manifest_sha256=fingerprint,
+            )
+        assert output.read_bytes() == incumbent
+        assert stage.read_bytes()[: 3 * _CHUNK] == original[: 3 * _CHUNK]
+        assert stage.read_bytes()[3 * _CHUNK :] == partial[3 * _CHUNK :]
+        assert [row[2] for row in requests if row[4] > 1] == [
+            f"bytes={_CHUNK}-{5 * _CHUNK - 1}"
+        ]
+
+        requests.clear()
+        objects[paths[0]] = original
+        result = replicate_archive(
+            remote,
+            output,
+            manifest,
+            http=True,
+            expected_manifest_sha256=fingerprint,
+        )
+        assert [row[2] for row in requests if row[4] > 1] == [
+            f"bytes={3 * _CHUNK}-{5 * _CHUNK - 1}"
+        ]
+        assert result.transferred_bytes == 2 * _CHUNK
+    assert output.read_bytes() == original and not stage.exists()
