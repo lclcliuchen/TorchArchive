@@ -513,3 +513,101 @@ def test_corrupt_later_block_of_one_http_batch_keeps_verified_earlier_blocks(
         ]
         assert result.transferred_bytes == 2 * _CHUNK
     assert output.read_bytes() == original and not stage.exists()
+
+
+def test_remote_revision_reuses_exact_blocks_from_existing_destination(
+    tmp_path, capsys
+):
+    source, destination, manifest = (
+        tmp_path / name
+        for name in ("revision.tza", "model.tza", "revision.replica")
+    )
+    weight = torch.arange(19 * _CHUNK, dtype=torch.uint8)
+    save_state_dict({"weight": weight}, destination)
+    older = destination.read_bytes()
+    weight[5 * _CHUNK + 123] ^= 1
+    save_state_dict({"weight": weight}, source)
+    current = source.read_bytes()
+    pin = build_replica_manifest(source, manifest, chunk_bytes=_CHUNK)
+    missing = [
+        (offset, min(len(current), offset + _CHUNK) - 1)
+        for offset in range(0, len(current), _CHUNK)
+        if current[offset : offset + _CHUNK] != older[offset : offset + _CHUNK]
+    ]
+    assert len(missing) == 2
+    with _endpoint(source, ()) as (origin, paths, _, _, requests):
+        main(
+            [
+                "replicate-archive",
+                origin + paths[0],
+                str(destination),
+                str(manifest),
+                "--http",
+                "--manifest-sha256",
+                pin,
+                "--reuse-destination",
+            ]
+        )
+        fetched = [row[2] for row in requests if row[4] > 1]
+    assert fetched == [f"bytes={start}-{end}" for start, end in missing]
+    report = json.loads(capsys.readouterr().out)
+    assert report["transferred_bytes"] == sum(
+        end - start + 1 for start, end in missing
+    )
+    assert report["reused_bytes"] + report["transferred_bytes"] == len(current)
+    assert destination.read_bytes() == current
+    assert not _stage(destination).exists()
+
+
+def test_reuse_of_byte_identical_destination_does_not_open_remote(tmp_path):
+    source, catalog, destination, pin, _ = _fixture(tmp_path)
+    destination.write_bytes(source.read_bytes())
+    with _endpoint(source, ()) as (origin, paths, _, _, requests):
+        result = replicate_archive(
+            origin + paths[0],
+            destination,
+            catalog,
+            http=True,
+            expected_manifest_sha256=pin,
+            reuse_destination=True,
+        )
+        assert not requests
+    assert result.transferred_bytes == 0
+    assert result.reused_bytes == source.stat().st_size
+
+
+def test_destination_reuse_detects_competing_publication(tmp_path, monkeypatch):
+    source, catalog, destination, pin, _ = _fixture(tmp_path)
+    save_state_dict({"third_party": torch.arange(4)}, tmp_path / "other.tza")
+    replacement = tmp_path / "other.tza"
+    incumbent = replacement.read_bytes()
+    verify = replication._verify_stage
+
+    def publish_another_revision(*args):
+        initial = verify(*args)
+        os.replace(replacement, destination)
+        return initial
+
+    with monkeypatch.context() as patch:
+        patch.setattr(replication, "_verify_stage", publish_another_revision)
+        with pytest.raises(
+            IntegrityError, match="destination changed during reuse"
+        ):
+            replicate_archive(
+                source,
+                destination,
+                catalog,
+                expected_manifest_sha256=pin,
+                reuse_destination=True,
+            )
+    assert destination.read_bytes() == incumbent
+    assert _stage(destination).read_bytes() == source.read_bytes()
+    result = replicate_archive(
+        source,
+        destination,
+        catalog,
+        expected_manifest_sha256=pin,
+        reuse_destination=True,
+    )
+    assert result.transferred_bytes == 0
+    assert destination.read_bytes() == source.read_bytes()

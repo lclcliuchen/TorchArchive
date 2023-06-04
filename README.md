@@ -297,6 +297,12 @@ earlier verified progress. The command reports reused and transferred bytes.
 The staging file becomes the destination once a complete readback matches
 the trusted SHA-256. Earlier failures keep the previous destination in place.
 
+When updating a published replica, pass `--reuse-destination` to copy blocks
+from the existing destination if their bytes match the new catalog. The
+remaining blocks come from the source. Tensorizer verifies the staged archive
+and checks that the original destination has stayed unchanged before replacing
+it.
+
 The catalog uses 1 MiB blocks by default. `--chunk-bytes` accepts 4096 through
 1048576 bytes. `.tze` replicas preserve the exact authenticated ciphertext and
 can be copied without the encryption key. Use the key with `ArchiveReader`

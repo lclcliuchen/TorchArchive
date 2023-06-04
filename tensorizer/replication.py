@@ -293,33 +293,100 @@ def _verified_source_blocks(stream, catalog, start, cancel):
         yield _verified_source_block(stream, offset, width, digest)
 
 
-def _repair_stage(stage, catalog, source, cancel, *, remote):
+@contextmanager
+def _open_incumbent(directory, name, enabled):
+    if not enabled:
+        yield None, None
+        return
+    try:
+        initial = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        yield None, None
+        return
+    if not stat.S_ISREG(initial.st_mode):
+        raise ArchiveError("Replica reuse requires a regular destination file")
+    try:
+        descriptor = os.open(
+            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+        )
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ELOOP):
+            raise IntegrityError(
+                "Replica destination changed while opening for reuse"
+            ) from error
+        raise
+    try:
+        if _revision(os.fstat(descriptor)) != _revision(initial):
+            raise IntegrityError(
+                "Replica destination changed while opening for reuse"
+            )
+        file = os.fdopen(descriptor, "rb", buffering=0)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with file:
+        yield file, initial
+
+
+def _check_incumbent(directory, name, initial):
+    try:
+        current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        current = None
+    if (initial is None) != (current is None) or (
+        initial is not None and _revision(initial) != _revision(current)
+    ):
+        raise IntegrityError("Replica destination changed during reuse")
+
+
+def _reusable_block(file, size, offset, width, expected):
+    if file is None or offset + width > size:
+        return None
+    file.seek(offset)
+    data = file.read(width)
+    if len(data) == width and hashlib.sha256(data).digest() == expected:
+        return data
+    return None
+
+
+def _repair_stage(stage, catalog, source, cancel, *, remote, incumbent):
     existing_size = os.fstat(stage.fileno()).st_size
+    previous, previous_stat = incumbent
+    previous_size = 0 if previous_stat is None else previous_stat.st_size
     reused = since_sync = 0
     stream = None
     batch_limit = MAX_RANGE_BYTES // catalog.chunk_bytes if remote else 1
 
-    def is_reusable(block):
-        _cancel_if_requested(cancel)
-        offset, width, expected = block
-        if offset + width > existing_size:
-            return False
+    def classify():
+        for block in catalog.blocks():
+            _cancel_if_requested(cancel)
+            if _reusable_block(stage, existing_size, *block) is not None:
+                yield True, block, None
+            else:
+                prior = _reusable_block(previous, previous_size, *block)
+                yield prior is not None, block, prior
+
+    def write_block(offset, block):
+        nonlocal since_sync
         stage.seek(offset)
-        candidate = stage.read(width)
-        return (
-            len(candidate) == width
-            and hashlib.sha256(candidate).digest() == expected
-        )
+        _write(stage, block)
+        since_sync += len(block)
+        if since_sync >= _SYNC_BYTES:
+            os.fsync(stage.fileno())
+            since_sync = 0
 
     with ExitStack() as resources:
-        for reusable, run in groupby(catalog.blocks(), key=is_reusable):
+        for reusable, run in groupby(classify(), key=lambda item: item[0]):
             if reusable:
-                reused += sum(width for _, width, _ in run)
+                for _, (offset, width, _), prior in run:
+                    if prior is not None:
+                        write_block(offset, prior)
+                    reused += width
                 continue
             if stream is None:
                 stream = resources.enter_context(source)
                 _check_source_size(stream, catalog)
-            while group := tuple(islice(run, batch_limit)):
+            while group := tuple(item[1] for item in islice(run, batch_limit)):
                 _cancel_if_requested(cancel)
                 first = group[0][0]
                 length = sum(width for _, width, _ in group)
@@ -331,12 +398,7 @@ def _repair_stage(stage, catalog, source, cancel, *, remote):
                         position = offset - first
                         with data[position : position + width] as block:
                             _check_source_block(block, offset, digest)
-                            stage.seek(offset)
-                            _write(stage, block)
-                        since_sync += width
-                        if since_sync >= _SYNC_BYTES:
-                            os.fsync(stage.fileno())
-                            since_sync = 0
+                            write_block(offset, block)
         if existing_size > catalog.size:
             stage.truncate(catalog.size)
     return reused
@@ -387,9 +449,12 @@ def replicate_archive(
     s3_client=None,
     timeout=DEFAULT_RANGE_TIMEOUT,
     cancel=None,
+    reuse_destination=False,
 ):
     """Verify, resume, and atomically publish an exact native archive replica."""
     _validate_cancel(cancel)
+    if type(reuse_destination) is not bool:
+        raise TypeError("reuse_destination must be a boolean")
     source = _source_location(source, http, s3, s3_client)
     destination, manifest = Path(destination), Path(manifest)
     name = _stage_name(destination)
@@ -403,13 +468,19 @@ def replicate_archive(
     catalog = _read_catalog(manifest, expected_manifest_sha256)
     with _open_stage(destination, name) as (stage, directory):
         try:
-            reused = _repair_stage(
-                stage,
-                catalog,
-                _open_source(source, http, s3, s3_client, timeout),
-                cancel,
-                remote=http or s3,
-            )
+            with _open_incumbent(
+                directory, destination.name, reuse_destination
+            ) as incumbent:
+                reused = _repair_stage(
+                    stage,
+                    catalog,
+                    _open_source(source, http, s3, s3_client, timeout),
+                    cancel,
+                    remote=http or s3,
+                    incumbent=incumbent,
+                )
+            if reuse_destination:
+                previous_stat = incumbent[1]
             initial = _verify_stage(stage, catalog, cancel)
             _cancel_if_requested(cancel)
             stage_stat = os.stat(name, dir_fd=directory, follow_symlinks=False)
@@ -423,6 +494,8 @@ def replicate_archive(
                 raise IntegrityError(
                     "Replica destination directory changed before publication"
                 )
+            if reuse_destination:
+                _check_incumbent(directory, destination.name, previous_stat)
             os.replace(
                 name,
                 destination.name,

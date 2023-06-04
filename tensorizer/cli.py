@@ -138,6 +138,7 @@ def _replicate_archive(args):
         http=args.http,
         s3=args.s3,
         timeout=args.timeout,
+        reuse_destination=args.reuse_destination,
     )
     print(json.dumps(asdict(result)))
 
@@ -997,6 +998,11 @@ def main(argv=None):
     transport.add_argument("--http", action="store_true")
     transport.add_argument("--s3", action="store_true")
     _timeout_option(replica)
+    replica.add_argument(
+        "--reuse-destination",
+        action="store_true",
+        help="copy matching blocks from the current destination before fetching",
+    )
     replica.set_defaults(run=_replicate_archive)
 
     s3_replica = commands.add_parser(
