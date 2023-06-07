@@ -105,3 +105,15 @@ destination. It also attempts a direct read of a damaged copy, catches the
 checksum error, refills the same storage from the healthy archive, and checks
 the neighboring values. Its journal budgets and timings are for the generated
 local fixture.
+
+## Resume a replica and refresh a matched archive
+
+```sh
+python examples/resume_replica.py
+```
+
+This example requires POSIX file locking. It interrupts an actual local
+replication after writing a verified prefix, checks that the existing
+destination remains available, and resumes by reusing the prefix. It then
+changes one tensor value, builds the new catalog, and refreshes the same
+destination by reusing matching blocks from the previous archive.
