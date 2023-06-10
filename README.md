@@ -463,7 +463,11 @@ only the shards selected by the request. It checks each opened shard against
 the manifest and verifies selected tensors as it reads them. Use
 `checkpoint.shard_files` to open any member separately with `ArchiveReader`.
 Keep the manifest and its sibling generation directory together when moving a
-checkpoint.
+checkpoint. For repeated selections from the same local shard, set
+`cache_verified_shards=True` on `ShardedArchiveReader`. It retains up to
+32 verified file revisions and repeats the complete shard hash when a file's
+identity or timestamps change. The index and selected tensor digests are
+checked on every read.
 
 Publication checks the staged shard indexes, reads back each tensor to verify
 its logical checksum, and checks the staged manifest against its planned

@@ -400,17 +400,46 @@ def _tensor_signature(info):
     return info.dtype, info.shape, info.nbytes, info.sha256
 
 
+class _VerifiedShardRevisions:
+    """Reuse physical verification only for the same opened file revision."""
+
+    def __init__(self, limit=32):
+        self.limit = limit
+        self.revisions = OrderedDict()
+        self.lock = threading.Lock()
+
+    def contains(self, name, revision):
+        with self.lock:
+            if self.revisions.get(name) != revision:
+                return False
+            self.revisions.move_to_end(name)
+            return True
+
+    def remember(self, name, revision):
+        with self.lock:
+            self.revisions[name] = revision
+            self.revisions.move_to_end(name)
+            if len(self.revisions) > self.limit:
+                self.revisions.popitem(last=False)
+
+
 @contextmanager
-def _admitted_shard(directory, shard, cancel=None):
+def _admitted_shard(directory, shard, cancel=None, *, verified_revisions=None):
+    _cancel_if_requested(cancel)
     file, metadata = directory.open(shard.file)
     with file:
-        if (
-            metadata.st_size != shard.size
-            or _file_digest(file, metadata, cancel) != shard.sha256
-        ):
-            raise IntegrityError(
-                f"Shard file {shard.file!r} failed size or SHA-256 verification"
-            )
+        error = f"Shard file {shard.file!r} failed size or SHA-256 verification"
+        if metadata.st_size != shard.size:
+            raise IntegrityError(error)
+        revision = _revision(metadata)
+        cached = verified_revisions is not None and verified_revisions.contains(
+            shard.file, revision
+        )
+        if not cached:
+            if _file_digest(file, metadata, cancel) != shard.sha256:
+                raise IntegrityError(error)
+            if verified_revisions is not None:
+                verified_revisions.remember(shard.file, revision)
         yield file, metadata
 
 
@@ -451,8 +480,13 @@ def _read_shard(file, metadata, shard, key, max_tensor_bytes):
 
 
 @contextmanager
-def _verified_shard(directory, shard, key, max_tensor_bytes, cancel=None):
-    with _admitted_shard(directory, shard, cancel) as (file, metadata):
+def _verified_shard(
+    directory, shard, key, max_tensor_bytes, cancel=None, **admission
+):
+    with _admitted_shard(directory, shard, cancel, **admission) as (
+        file,
+        metadata,
+    ):
         with _read_shard(
             file, metadata, shard, key, max_tensor_bytes
         ) as reader:
@@ -470,7 +504,15 @@ class ShardedArchiveReader(Mapping):
         max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
         prefetch_workers=1,
         expected_manifest_sha256=None,
+        cache_verified_shards=False,
     ):
+        if type(cache_verified_shards) is not bool:
+            raise TypeError("cache_verified_shards must be a boolean")
+        self._admission_options = (
+            {"verified_revisions": _VerifiedShardRevisions()}
+            if cache_verified_shards
+            else {}
+        )
         self._max_tensor_bytes = _positive_integer(
             max_tensor_bytes, "Tensor byte limit"
         )
@@ -542,6 +584,7 @@ class ShardedArchiveReader(Mapping):
                         self._key,
                         self._max_tensor_bytes,
                         cancel,
+                        **self._admission_options,
                     )
                 )
                 self._open_archives[id(archive)] = archive
@@ -660,7 +703,10 @@ class ShardedArchiveReader(Mapping):
 
             def admit(filename, *, cancel):
                 return _admitted_shard(
-                    self._directory, self._shards[filename], cancel
+                    self._directory,
+                    self._shards[filename],
+                    cancel,
+                    **self._admission_options,
                 )
 
             def consume(filename, source, group):

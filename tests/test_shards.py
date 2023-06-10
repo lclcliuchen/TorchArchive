@@ -550,3 +550,60 @@ def test_split_reads_manifest_back_against_its_expected_bytes(
             source, manifest, max_shard_bytes=20, destination_encryption_key=key
         )
     assert list(tmp_path.iterdir()) == [source]
+
+
+def test_opt_in_shard_revision_cache_reuses_verified_file_and_rechecks_changes(
+    tmp_path, monkeypatch
+):
+    from tensorizer import shards
+
+    source, manifest = tmp_path / "source.tza", tmp_path / "model.tzm"
+    value = torch.arange(17)
+    save_state_dict(
+        {"selected": value, "unused": torch.zeros(1 << 20, dtype=torch.uint8)},
+        source,
+    )
+    split_archive(source, manifest, max_shard_bytes=2 << 20)
+    digest = shards._file_digest
+    scans = []
+
+    def measured(file, metadata, cancel=None):
+        scans.append(metadata.st_size)
+        return digest(file, metadata, cancel)
+
+    monkeypatch.setattr(shards, "_file_digest", measured)
+    with ShardedArchiveReader(manifest, cache_verified_shards=True) as reader:
+        path = reader.shard_files[0]
+        original_bytes = path.read_bytes()
+        original = path.stat()
+        for _ in range(3):
+            assert reader["selected"].equal(value)
+        assert scans == [original.st_size]
+        with ArchiveReader(path) as archive:
+            offset = archive.info("unused").offset
+        with path.open("r+b") as file:
+            file.seek(offset)
+            file.write(b"\x01")
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        with pytest.raises(IntegrityError, match="SHA-256"):
+            reader.read("selected")
+        assert scans == [original.st_size] * 2
+        replacement = path.with_name("replacement")
+        replacement.write_bytes(original_bytes)
+        os.replace(replacement, path)
+        assert reader["selected"].equal(value)
+        assert scans == [original.st_size] * 3
+
+
+def test_shard_revision_cache_evicts_old_entries():
+    from tensorizer.shards import _VerifiedShardRevisions
+
+    cache = _VerifiedShardRevisions(limit=2)
+    cache.remember("first", (1, 2, 3))
+    cache.remember("second", (4, 5, 6))
+    assert cache.contains("first", (1, 2, 3))
+    cache.remember("third", (7, 8, 9))
+    assert not cache.contains("second", (4, 5, 6))
+    assert cache.contains("first", (1, 2, 3))
+    assert not cache.contains("third", (7, 8, 0))
+    assert cache.contains("third", (7, 8, 9))
