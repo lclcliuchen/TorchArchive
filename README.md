@@ -303,6 +303,17 @@ remaining blocks come from the source. Tensorizer verifies the staged archive
 and checks that the original destination has stayed unchanged before replacing
 it.
 
+Before resuming a transfer, inspect the saved progress with
+`plan-archive-replica`. It verifies the local blocks and reports what remains
+without opening a network connection or creating staging files. The payload
+request count reflects the HTTP or S3 batching limit. Pass the same
+`--reuse-destination` setting when planning and resuming.
+
+```sh
+tensorizer plan-archive-replica model-copy.tza model.replica \
+  --manifest-sha256 "$REPLICA_MANIFEST_SHA256" --reuse-destination
+```
+
 The catalog uses 1 MiB blocks by default. `--chunk-bytes` accepts 4096 through
 1048576 bytes. `.tze` replicas preserve the exact authenticated ciphertext and
 can be copied without the encryption key. Use the key with `ArchiveReader`

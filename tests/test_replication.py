@@ -12,6 +12,7 @@ from tensorizer import (
     ArchiveReplicationCancelled,
     IntegrityError,
     build_replica_manifest,
+    plan_archive_replica,
     replicate_archive,
     replication,
     save_state_dict,
@@ -444,6 +445,12 @@ def test_remote_repair_coalesces_only_adjacent_missing_digest_blocks(tmp_path):
         for block in range(start, stop):
             partial[block * _CHUNK] ^= 1
     _write_stage(_stage(output), partial)
+    plan = plan_archive_replica(
+        output, manifest, expected_manifest_sha256=fingerprint
+    )
+    assert plan.remote_payload_requests == 3
+    assert _stage(output).read_bytes() == partial
+    assert not output.exists()
     with _endpoint(source, ()) as (origin, paths, _, _, requests):
         result = replicate_archive(
             origin + paths[0],
@@ -463,6 +470,8 @@ def test_remote_repair_coalesces_only_adjacent_missing_digest_blocks(tmp_path):
     assert reads == expected
     assert result.transferred_bytes == sum(count for _, count in expected)
     assert result.transferred_bytes + result.reused_bytes == len(original)
+    assert result.transferred_bytes == plan.remaining_bytes
+    assert result.reused_bytes == plan.staged_bytes
     assert output.read_bytes() == original
 
 
@@ -611,3 +620,65 @@ def test_destination_reuse_detects_competing_publication(tmp_path, monkeypatch):
     )
     assert result.transferred_bytes == 0
     assert destination.read_bytes() == source.read_bytes()
+
+
+def test_replica_plan_reports_staged_and_destination_bytes_without_writes(
+    tmp_path, capsys
+):
+    source, catalog, output, pin, _ = _fixture(tmp_path)
+    expected = source.read_bytes()
+    previous = bytearray(expected)
+    previous[3 * _CHUNK + 17] ^= 1
+    output.write_bytes(previous)
+    stage = _stage(output)
+    first = plan_archive_replica(output, catalog, expected_manifest_sha256=pin)
+    assert (
+        first.remaining_bytes == len(expected)
+        and first.remote_payload_requests == 1
+    )
+    assert not stage.exists()
+
+    _write_stage(stage, expected[: 2 * _CHUNK])
+    main(
+        [
+            "plan-archive-replica",
+            str(output),
+            str(catalog),
+            "--manifest-sha256",
+            pin,
+            "--reuse-destination",
+        ]
+    )
+    planned = json.loads(capsys.readouterr().out)
+    assert planned == {
+        "sha256": hashlib.sha256(expected).hexdigest(),
+        "size": len(expected),
+        "staged_bytes": 2 * _CHUNK,
+        "destination_bytes": len(expected) - 3 * _CHUNK,
+        "remaining_bytes": _CHUNK,
+        "remote_payload_requests": 1,
+    }
+    assert stage.read_bytes() == expected[: 2 * _CHUNK]
+    assert output.read_bytes() == previous
+
+
+def test_replica_plan_does_not_report_progress_from_a_changing_file(
+    tmp_path, monkeypatch
+):
+    source, catalog, output, pin, _ = _fixture(tmp_path)
+    stage = _stage(output)
+    _write_stage(stage, source.read_bytes()[:_CHUNK])
+    classify = replication._classify_blocks
+
+    def disturb(*args):
+        yield from classify(*args)
+        with stage.open("ab") as file:
+            file.write(b"more")
+
+    monkeypatch.setattr(replication, "_classify_blocks", disturb)
+    previous = output.read_bytes()
+    with pytest.raises(
+        IntegrityError, match="staging file changed during planning"
+    ):
+        plan_archive_replica(output, catalog, expected_manifest_sha256=pin)
+    assert output.read_bytes() == previous

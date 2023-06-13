@@ -127,6 +127,18 @@ def _build_replica_manifest(args):
     )
 
 
+def _plan_archive_replica(args):
+    from .replication import plan_archive_replica
+
+    result = plan_archive_replica(
+        args.destination,
+        args.manifest,
+        expected_manifest_sha256=args.manifest_sha256,
+        reuse_destination=args.reuse_destination,
+    )
+    print(json.dumps(asdict(result)))
+
+
 def _replicate_archive(args):
     from .replication import replicate_archive
 
@@ -985,6 +997,16 @@ def main(argv=None):
     catalog.add_argument("manifest", type=Path)
     catalog.add_argument("--chunk-bytes", type=int, default=1 << 20)
     catalog.set_defaults(run=_build_replica_manifest)
+
+    replica_plan = commands.add_parser(
+        "plan-archive-replica",
+        help="check retained replica bytes and report what remains",
+    )
+    replica_plan.add_argument("destination", type=Path)
+    replica_plan.add_argument("manifest", type=Path)
+    replica_plan.add_argument("--manifest-sha256", required=True)
+    replica_plan.add_argument("--reuse-destination", action="store_true")
+    replica_plan.set_defaults(run=_plan_archive_replica)
 
     replica = commands.add_parser(
         "replicate-archive",

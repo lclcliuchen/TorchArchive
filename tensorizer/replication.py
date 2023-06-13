@@ -51,6 +51,18 @@ class ArchiveReplica:
 
 
 @dataclass(frozen=True, slots=True)
+class ArchiveReplicaPlan:
+    """Verified local progress and the remaining sizes of a replica."""
+
+    sha256: str
+    size: int
+    staged_bytes: int
+    destination_bytes: int
+    remaining_bytes: int
+    remote_payload_requests: int
+
+
+@dataclass(frozen=True, slots=True)
 class _Catalog:
     size: int
     chunk_bytes: int
@@ -294,7 +306,7 @@ def _verified_source_blocks(stream, catalog, start, cancel):
 
 
 @contextmanager
-def _open_incumbent(directory, name, enabled):
+def _open_incumbent(directory, name, enabled, *, label="destination"):
     if not enabled:
         yield None, None
         return
@@ -304,7 +316,7 @@ def _open_incumbent(directory, name, enabled):
         yield None, None
         return
     if not stat.S_ISREG(initial.st_mode):
-        raise ArchiveError("Replica reuse requires a regular destination file")
+        raise ArchiveError(f"Replica {label} requires a regular file")
     try:
         descriptor = os.open(
             name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
@@ -312,13 +324,13 @@ def _open_incumbent(directory, name, enabled):
     except OSError as error:
         if error.errno in (errno.ENOENT, errno.ELOOP):
             raise IntegrityError(
-                "Replica destination changed while opening for reuse"
+                f"Replica {label} changed while opening for reuse"
             ) from error
         raise
     try:
         if _revision(os.fstat(descriptor)) != _revision(initial):
             raise IntegrityError(
-                "Replica destination changed while opening for reuse"
+                f"Replica {label} changed while opening for reuse"
             )
         file = os.fdopen(descriptor, "rb", buffering=0)
     except BaseException:
@@ -328,7 +340,9 @@ def _open_incumbent(directory, name, enabled):
         yield file, initial
 
 
-def _check_incumbent(directory, name, initial):
+def _check_incumbent(
+    directory, name, initial, *, label="destination", phase="reuse"
+):
     try:
         current = os.stat(name, dir_fd=directory, follow_symlinks=False)
     except FileNotFoundError:
@@ -336,7 +350,7 @@ def _check_incumbent(directory, name, initial):
     if (initial is None) != (current is None) or (
         initial is not None and _revision(initial) != _revision(current)
     ):
-        raise IntegrityError("Replica destination changed during reuse")
+        raise IntegrityError(f"Replica {label} changed during {phase}")
 
 
 def _reusable_block(file, size, offset, width, expected):
@@ -349,22 +363,27 @@ def _reusable_block(file, size, offset, width, expected):
     return None
 
 
-def _repair_stage(stage, catalog, source, cancel, *, remote, incumbent):
-    existing_size = os.fstat(stage.fileno()).st_size
+def _classify_blocks(catalog, stage, staging_size, incumbent, cancel):
     previous, previous_stat = incumbent
     previous_size = 0 if previous_stat is None else previous_stat.st_size
+    for block in catalog.blocks():
+        _cancel_if_requested(cancel)
+        if _reusable_block(stage, staging_size, *block) is not None:
+            yield "stage", block, None
+        else:
+            prior = _reusable_block(previous, previous_size, *block)
+            yield "missing" if prior is None else "destination", block, prior
+
+
+def _remote_batch_limit(catalog):
+    return MAX_RANGE_BYTES // catalog.chunk_bytes
+
+
+def _repair_stage(stage, catalog, source, cancel, *, remote, incumbent):
+    existing_size = os.fstat(stage.fileno()).st_size
     reused = since_sync = 0
     stream = None
-    batch_limit = MAX_RANGE_BYTES // catalog.chunk_bytes if remote else 1
-
-    def classify():
-        for block in catalog.blocks():
-            _cancel_if_requested(cancel)
-            if _reusable_block(stage, existing_size, *block) is not None:
-                yield True, block, None
-            else:
-                prior = _reusable_block(previous, previous_size, *block)
-                yield prior is not None, block, prior
+    batch_limit = _remote_batch_limit(catalog) if remote else 1
 
     def write_block(offset, block):
         nonlocal since_sync
@@ -376,8 +395,11 @@ def _repair_stage(stage, catalog, source, cancel, *, remote, incumbent):
             since_sync = 0
 
     with ExitStack() as resources:
-        for reusable, run in groupby(classify(), key=lambda item: item[0]):
-            if reusable:
+        progress = _classify_blocks(
+            catalog, stage, existing_size, incumbent, cancel
+        )
+        for kind, run in groupby(progress, key=lambda item: item[0]):
+            if kind != "missing":
                 for _, (offset, width, _), prior in run:
                     if prior is not None:
                         write_block(offset, prior)
@@ -436,6 +458,86 @@ def _source_location(source, http, s3, s3_client):
     if s3_client is not None and not s3:
         raise ValueError("An S3 client requires S3 replica source transport")
     return source if http or s3 else Path(source)
+
+
+def plan_archive_replica(
+    destination,
+    manifest,
+    *,
+    expected_manifest_sha256,
+    reuse_destination=False,
+    cancel=None,
+):
+    """Inspect verified local progress without creating or publishing files."""
+    _validate_cancel(cancel)
+    if type(reuse_destination) is not bool:
+        raise TypeError("reuse_destination must be a boolean")
+    if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+        raise ArchiveError("Replica planning requires safe POSIX file opens")
+
+    destination, manifest = Path(destination), Path(manifest)
+    stage_name = _stage_name(destination)
+    stage_path = destination.with_name(stage_name)
+    _separate_paths(manifest, destination)
+    _separate_paths(manifest, stage_path)
+    _separate_paths(destination, stage_path)
+    catalog = _read_catalog(manifest, expected_manifest_sha256)
+
+    with ExitStack() as handles:
+        directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+        handles.callback(os.close, directory)
+        stage, stage_stat = handles.enter_context(
+            _open_incumbent(directory, stage_name, True, label="staging file")
+        )
+        if stage_stat is not None:
+            _check_stage(stage_stat)
+        incumbent = handles.enter_context(
+            _open_incumbent(directory, destination.name, reuse_destination)
+        )
+        sizes = {"stage": 0, "destination": 0, "missing": 0}
+        ranges = 0
+        batch_limit = _remote_batch_limit(catalog)
+        progress = _classify_blocks(
+            catalog,
+            stage,
+            0 if stage_stat is None else stage_stat.st_size,
+            incumbent,
+            cancel,
+        )
+        for kind, run in groupby(progress, key=lambda item: item[0]):
+            count = 0
+            for _, (_, width, _), _ in run:
+                sizes[kind] += width
+                count += 1
+            if kind == "missing":
+                ranges += (count + batch_limit - 1) // batch_limit
+        _cancel_if_requested(cancel)
+        _check_incumbent(
+            directory,
+            stage_name,
+            stage_stat,
+            label="staging file",
+            phase="planning",
+        )
+        if reuse_destination:
+            _check_incumbent(
+                directory, destination.name, incumbent[1], phase="planning"
+            )
+        if _identity(destination.parent.stat()) != _identity(
+            os.fstat(directory)
+        ):
+            raise IntegrityError(
+                "Replica destination directory changed during planning"
+            )
+
+    return ArchiveReplicaPlan(
+        sha256=catalog.sha256.hex(),
+        size=catalog.size,
+        staged_bytes=sizes["stage"],
+        destination_bytes=sizes["destination"],
+        remaining_bytes=sizes["missing"],
+        remote_payload_requests=ranges,
+    )
 
 
 def replicate_archive(

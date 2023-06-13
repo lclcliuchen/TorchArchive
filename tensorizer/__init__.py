@@ -34,8 +34,10 @@ from .raw import pack_raw_archive
 from .remote_shards import RemoteShardedArchiveReader
 from .replication import (
     ArchiveReplica,
+    ArchiveReplicaPlan,
     ArchiveReplicationCancelled,
     build_replica_manifest,
+    plan_archive_replica,
     replicate_archive,
 )
 from .rows import TensorRowReader, build_row_index
@@ -86,6 +88,7 @@ __all__ = [
     "ArchiveError",
     "ArchiveReader",
     "ArchiveReplica",
+    "ArchiveReplicaPlan",
     "ArchiveReplicationCancelled",
     "ArchiveWriter",
     "DeltaArchiveReader",
@@ -136,6 +139,7 @@ __all__ = [
     "merge_sharded_archive",
     "migrate_legacy_archive",
     "pack_raw_archive",
+    "plan_archive_replica",
     "publish_redis_archive",
     "publish_s3_archive",
     "publish_s3_safetensors",
