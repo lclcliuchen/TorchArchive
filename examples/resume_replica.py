@@ -11,6 +11,7 @@ from tensorizer import (
     ArchiveReader,
     ArchiveReplicationCancelled,
     build_replica_manifest,
+    plan_archive_replica,
     replicate_archive,
     save_state_dict,
 )
@@ -58,16 +59,26 @@ def main():
         else:
             raise AssertionError("the prefix stop must interrupt the transfer")
 
+        resume_plan = plan_archive_replica(
+            destination, manifest, expected_manifest_sha256=pin
+        )
         resumed = replicate_archive(
             source, destination, manifest, expected_manifest_sha256=pin
         )
-        assert resumed.reused_bytes == prefix_bytes
+        assert resumed.reused_bytes == prefix_bytes == resume_plan.staged_bytes
+        assert resumed.transferred_bytes == resume_plan.remaining_bytes
         assert resumed.transferred_bytes + resumed.reused_bytes == resumed.size
         assert destination.read_bytes() == source.read_bytes()
 
         values[4 * CHUNK_BYTES + 23] ^= 1
         save_state_dict({"weights": values}, source)
         pin = build_replica_manifest(source, manifest, chunk_bytes=CHUNK_BYTES)
+        update_plan = plan_archive_replica(
+            destination,
+            manifest,
+            expected_manifest_sha256=pin,
+            reuse_destination=True,
+        )
         updated = replicate_archive(
             source,
             destination,
@@ -75,7 +86,8 @@ def main():
             expected_manifest_sha256=pin,
             reuse_destination=True,
         )
-        assert updated.reused_bytes > 0
+        assert updated.reused_bytes == update_plan.destination_bytes > 0
+        assert updated.transferred_bytes == update_plan.remaining_bytes
         assert 0 < updated.transferred_bytes < updated.size
         assert destination.read_bytes() == source.read_bytes()
         assert not list(scratch.glob(".tensorizer-replica-*.part"))
@@ -87,7 +99,9 @@ def main():
         print(
             json.dumps(
                 {
+                    "before_resume": asdict(resume_plan),
                     "after_interruption": asdict(resumed),
+                    "before_refresh": asdict(update_plan),
                     "after_revision_change": asdict(updated),
                     "previous_output_preserved_on_cancel": True,
                     "replica_bytes_and_weights_match": True,

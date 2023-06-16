@@ -116,4 +116,6 @@ This example requires POSIX file locking. It interrupts an actual local
 replication after writing a verified prefix, checks that the existing
 destination remains available, and resumes by reusing the prefix. It then
 changes one tensor value, builds the new catalog, and refreshes the same
-destination by reusing matching blocks from the previous archive.
+destination by reusing matching blocks from the previous archive. A read-only
+plan reports the reusable and missing bytes before each transfer. The example
+checks both predictions against the final results.
