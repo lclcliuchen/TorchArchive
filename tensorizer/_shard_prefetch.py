@@ -3,11 +3,20 @@
 import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, closing, suppress
 
 
 def visit_prefetched_shards(groups, open_shard, consume, workers):
     """Open and verify shards ahead of the ordered payload consumer."""
+    with closing(
+        iter_prefetched_shards(groups, open_shard, workers)
+    ) as admitted:
+        for filename, source, names in admitted:
+            consume(filename, source, names)
+
+
+def iter_prefetched_shards(groups, open_shard, workers):
+    """Yield admitted shards in order while retaining a bounded window."""
     groups = iter(groups)
     pending = deque()
     stacks = set()
@@ -39,7 +48,7 @@ def visit_prefetched_shards(groups, open_shard, consume, workers):
             filename, names, stack, ready = pending[0]
             source = ready.result()
             with stack:
-                consume(filename, source, names)
+                yield filename, source, names
             pending.popleft()
             stacks.remove(stack)
             fill()

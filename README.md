@@ -848,19 +848,21 @@ streams batch adjacent selected payloads in one range of up to 1 MiB.
 Gaps in the selection start a new request. With one worker, a local raw
 unencrypted stream fills each NumPy array or PyTorch tensor directly using
 bounded file reads. Separate positional cursors keep interleaved streams
-independent where positional reads are available. The reader checks all names before reading
-payloads. A corrupt tensor raises before it is yielded, and earlier yielded
+independent where positional reads are available. The reader checks all names
+before reading payloads. A corrupt tensor raises before it is yielded, and earlier yielded
 tensors can still be used. Separate iterators can be interleaved on the same
 archive. Close an iterator when stopping early to cancel reads that have not
 started and release its connections. Closing the archive also closes active
 iterators. Redis uses one worker.
 
 Local and remote shard readers also offer `iter_tensors`. A run of consecutive
-selections in the same shard shares one open reader. The next shard opens
-when its first tensor is needed. A selection can revisit a shard in any
-order, and skipped shards stay unopened. Use one worker for shards spooled
-entirely in memory. Remote range mode can prefetch directly from the pinned
-object.
+selections in the same shard shares one open reader. A selection can revisit a
+shard in any order, and skipped shards stay unopened. Set
+`shard_prefetch_workers=2` on a local shard iterator to verify the next selected
+shard concurrently. The iterator opens one shard by default and always yields
+in the requested order. Use `prefetch_workers` for byte ranges within a shard,
+or use one worker for shards spooled entirely in memory. Remote range mode
+prefetches within the pinned shard object.
 
 #### Stream directly into NumPy
 

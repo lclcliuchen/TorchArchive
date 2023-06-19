@@ -20,7 +20,7 @@ from pathlib import Path
 
 from ._module_select import load_into_module as _load_into_module
 from ._prefetch import MAX_PREFETCH_WORKERS
-from ._shard_prefetch import visit_prefetched_shards
+from ._shard_prefetch import iter_prefetched_shards, visit_prefetched_shards
 from ._tensor_out import read_into as _read_into
 from .archive import (
     CHUNK_BYTES,
@@ -540,6 +540,7 @@ class ShardedArchiveReader(Mapping):
         self._lock = threading.RLock()
         self._closed = False
         self._open_archives = {}
+        self._prefetched_streams = set()
 
     def __iter__(self):
         return iter(self._entries)
@@ -626,14 +627,24 @@ class ShardedArchiveReader(Mapping):
         with self._open(self.info(name).shard) as archive:
             yield from archive.iter_bytes(name, chunk_bytes=chunk_bytes)
 
-    def iter_tensors(self, names=None, *, prefetch_workers=1):
+    def iter_tensors(
+        self, names=None, *, prefetch_workers=1, shard_prefetch_workers=1
+    ):
         """Yield verified CPU tensors in the requested order across selected shards."""
         return self._iter_selected(
-            names, prefetch_workers, ArchiveReader.iter_tensors
+            names,
+            prefetch_workers,
+            shard_prefetch_workers,
+            ArchiveReader.iter_tensors,
         )
 
     def iter_numpy_arrays(
-        self, names=None, *, prefetch_workers=1, allow_opaque=False
+        self,
+        names=None,
+        *,
+        prefetch_workers=1,
+        shard_prefetch_workers=1,
+        allow_opaque=False,
     ):
         """Yield verified NumPy arrays directly from selected shards."""
         if not isinstance(allow_opaque, bool):
@@ -641,22 +652,85 @@ class ShardedArchiveReader(Mapping):
         return self._iter_selected(
             names,
             prefetch_workers,
+            shard_prefetch_workers,
             partial(ArchiveReader.iter_numpy_arrays, allow_opaque=allow_opaque),
         )
 
-    def _iter_selected(self, names, prefetch_workers, read):
+    def _iter_selected(
+        self, names, prefetch_workers, shard_prefetch_workers, read
+    ):
         workers, _ = _archive_read_limits(prefetch_workers, MAX_INDEX_BYTES)
+        shard_workers, _ = _archive_read_limits(
+            shard_prefetch_workers, MAX_INDEX_BYTES
+        )
         with self._lock:
             if self._closed:
                 raise ValueError("Sharded archive reader is closed")
-            selected = _merge_names(self, names, None)
-        for filename, group in groupby(selected, key=lambda info: info.shard):
-            with self._open(filename) as archive:
-                yield from read(
-                    archive,
-                    (info.name for info in group),
-                    prefetch_workers=workers,
+            if shard_workers > 1 and self._manifest_path is None:
+                raise ValueError(
+                    "Shard stream admission prefetch requires local shards"
                 )
+            selected = _merge_names(self, names, None)
+        groups = self._groups(info.name for info in selected)
+        if shard_workers > 1 and selected:
+            yield from self._iter_prefetched(
+                groups, workers, shard_workers, read
+            )
+            return
+        for filename, group in groups:
+            with self._open(filename) as archive:
+                yield from read(archive, group, prefetch_workers=workers)
+
+    def _admit(self, filename, *, cancel):
+        return _admitted_shard(
+            self._directory,
+            self._shards[filename],
+            cancel,
+            **self._admission_options,
+        )
+
+    def _iter_prefetched(self, groups, workers, shard_workers, read):
+        with ExitStack() as resources:
+            with self._lock:
+                if self._closed:
+                    raise ValueError("Sharded archive reader is closed")
+                admitted = resources.enter_context(
+                    closing(
+                        iter_prefetched_shards(
+                            groups, self._admit, shard_workers
+                        )
+                    )
+                )
+                active = resources.enter_context(ExitStack())
+                self._prefetched_streams.add(resources)
+            try:
+                while True:
+                    with active:
+                        with self._lock:
+                            if self._closed:
+                                raise ValueError(
+                                    "Sharded archive reader is closed"
+                                )
+                            ready = next(admitted, None)
+                            if ready is None:
+                                return
+                            filename, (file, metadata), names = ready
+                            archive = active.enter_context(
+                                _read_shard(
+                                    file,
+                                    metadata,
+                                    self._shards[filename],
+                                    self._key,
+                                    self._max_tensor_bytes,
+                                )
+                            )
+                        yield from read(
+                            archive, names, prefetch_workers=workers
+                        )
+            finally:
+                with self._lock:
+                    self._prefetched_streams.discard(resources)
+                    resources.close()
 
     def _groups(self, names):
         if isinstance(names, str):
@@ -701,14 +775,6 @@ class ShardedArchiveReader(Mapping):
         groups = self._groups(names)
         if self._prefetch_workers > 1 and names:
 
-            def admit(filename, *, cancel):
-                return _admitted_shard(
-                    self._directory,
-                    self._shards[filename],
-                    cancel,
-                    **self._admission_options,
-                )
-
             def consume(filename, source, group):
                 file, metadata = source
                 shard = self._shards[filename]
@@ -720,7 +786,7 @@ class ShardedArchiveReader(Mapping):
                     )
 
             visit_prefetched_shards(
-                groups, admit, consume, self._prefetch_workers
+                groups, self._admit, consume, self._prefetch_workers
             )
             return
         for filename, group in groups:
@@ -765,6 +831,9 @@ class ShardedArchiveReader(Mapping):
             for archive in self._open_archives.values():
                 resources.callback(archive.close)
             self._open_archives.clear()
+            for stream in self._prefetched_streams:
+                resources.callback(stream.close)
+            self._prefetched_streams.clear()
 
     def __enter__(self):
         return self
