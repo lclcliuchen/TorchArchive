@@ -310,3 +310,28 @@ def test_encrypted_source_uses_authenticated_journals_with_a_fresh_key(
     torch.testing.assert_close(
         target.encoder.weight, original["encoder.weight"]
     )
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_selective_meta_replacements_need_no_temporary_journal(
+    tmp_path, monkeypatch, encrypted
+):
+    if encrypted:
+        pytest.importorskip("cryptography")
+    key = b"j" * 32 if encrypted else None
+    path = tmp_path / "model.tza"
+    source = _model().state_dict()
+    save_state_dict(source, path, encryption_key=key)
+    target = _model(mixed=True)
+    original_encoder = target.encoder.weight
+
+    def no_temp(*args, **kwargs):
+        pytest.fail("Fresh replacements must not need a temporary file")
+
+    monkeypatch.setattr(_module_select.tempfile, "TemporaryFile", no_temp)
+    with ArchiveReader(path, encryption_key=key) as archive:
+        archive.load_into_module(target, names=["head.weight"])
+    assert target.encoder.weight is original_encoder
+    assert target.head.weight is target.embedding.weight
+    assert torch.equal(target.head.weight, source["head.weight"])
+    assert not target.head.weight.requires_grad

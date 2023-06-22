@@ -5,6 +5,7 @@ import sys
 import tempfile
 from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import ExitStack
 
 import torch
 
@@ -571,7 +572,8 @@ def _prepare(
         visit_payloads(names, visit)
     else:
         visit_payloads(names, visit, decode_workers=decode_workers)
-    journal.seal()
+    if journal is not None:
+        journal.seal()
     return pending, replacements
 
 
@@ -651,14 +653,16 @@ def load_into_module(
             )
         _check_registered_storage(slots, groups)
 
-    key = os.urandom(32) if reader._encrypted else None
-    with (
-        tempfile.TemporaryFile() as candidate_file,
-        tempfile.TemporaryFile() as undo_file,
-        torch.inference_mode(False),
-        torch.no_grad(),
-    ):
-        prepared, undo = _Journal(candidate_file, key), _Journal(undo_file, key)
+    with ExitStack() as resources, torch.inference_mode(False), torch.no_grad():
+        prepared = undo = None
+        if any(_in_place(group) for group in groups.values()):
+            key = os.urandom(32) if reader._encrypted else None
+            prepared = _Journal(
+                resources.enter_context(tempfile.TemporaryFile()), key
+            )
+            undo = _Journal(
+                resources.enter_context(tempfile.TemporaryFile()), key
+            )
         with staging:
             pending, replacements = _prepare(
                 payload_names,
@@ -677,7 +681,8 @@ def load_into_module(
             )
             for identifier, (_, size) in pending.items()
         }
-        undo.seal()
+        if undo is not None:
+            undo.seal()
         check_unchanged()
         _publish(groups, pending, replacements, prepared, undo, originals)
     return module
