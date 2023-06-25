@@ -1,5 +1,6 @@
 """Selective module loading with verified preparation and in-place rollback."""
 
+import operator
 import os
 import sys
 import tempfile
@@ -456,6 +457,25 @@ def _original_chunks(tensor):
         yield raw[offset : offset + MAX_RANGE_BYTES].cpu().numpy().tobytes()
 
 
+def _check_journal_budget(limit, nbytes, encrypted, *, operation):
+    if limit is None:
+        return
+    if isinstance(limit, bool):
+        raise ValueError("Journal byte limit must be a nonnegative integer")
+    limit = operator.index(limit)
+    if limit < 0:
+        raise ValueError("Journal byte limit must be a nonnegative integer")
+    if encrypted:
+        from ._aead import _physical_size
+
+        nbytes = _physical_size(nbytes)
+    required = 2 * nbytes
+    if required > limit:
+        raise ArchiveError(
+            f"{operation} requires {required} journal bytes, exceeding the limit of {limit}"
+        )
+
+
 class _Journal:
     """Temporary bounded tensor storage, encrypted when the archive is encrypted."""
 
@@ -621,6 +641,8 @@ def load_into_module(
     allow_missing_tied=False,
     max_selection_bytes=None,
     configure_payloads=None,
+    journal_dir=None,
+    max_journal_bytes=None,
 ):
     decode_workers = check_decode_workers(decode_workers)
     staging = _CudaStaging(cuda_staging_buffers)
@@ -635,6 +657,16 @@ def load_into_module(
         allow_missing_tied=allow_missing_tied,
         max_selection_bytes=max_selection_bytes,
         configure_payloads=configure_payloads,
+    )
+    in_place = [group.original for group in groups.values() if _in_place(group)]
+    journal_bytes = sum(
+        tensor.numel() * tensor.element_size() for tensor in in_place
+    )
+    _check_journal_budget(
+        max_journal_bytes,
+        journal_bytes,
+        bool(in_place) and reader._encrypted,
+        operation="Module load",
     )
     if visit_payloads is None:
         visit_payloads = reader._visit_module_payloads
@@ -655,13 +687,19 @@ def load_into_module(
 
     with ExitStack() as resources, torch.inference_mode(False), torch.no_grad():
         prepared = undo = None
-        if any(_in_place(group) for group in groups.values()):
+        if in_place:
             key = os.urandom(32) if reader._encrypted else None
             prepared = _Journal(
-                resources.enter_context(tempfile.TemporaryFile()), key
+                resources.enter_context(
+                    tempfile.TemporaryFile(dir=journal_dir)
+                ),
+                key,
             )
             undo = _Journal(
-                resources.enter_context(tempfile.TemporaryFile()), key
+                resources.enter_context(
+                    tempfile.TemporaryFile(dir=journal_dir)
+                ),
+                key,
             )
         with staging:
             pending, replacements = _prepare(

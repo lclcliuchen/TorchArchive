@@ -256,7 +256,10 @@ disk files hold prepared and previous values for in-place updates. Their sizes
 scale with the selected in-place state and they are authenticated and encrypted
 when the source archive is encrypted. A load containing only replacement
 tensors, such as meta tensors becoming CPU allocations, opens no temporary
-journals. Values and registrations are restored if
+journals. In-place updates accept `journal_dir` and `max_journal_bytes`.
+The limit is checked before reading weights. It counts each distinct target
+tensor once per journal, including changes in dtype width and any
+authenticated framing. Values and registrations are restored if
 publication fails and rollback succeeds. Keep the model stable throughout and
 finish loading before starting a forward or backward pass. Rollback can still
 advance PyTorch's tensor version counters.

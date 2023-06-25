@@ -330,8 +330,80 @@ def test_selective_meta_replacements_need_no_temporary_journal(
 
     monkeypatch.setattr(_module_select.tempfile, "TemporaryFile", no_temp)
     with ArchiveReader(path, encryption_key=key) as archive:
-        archive.load_into_module(target, names=["head.weight"])
+        archive.load_into_module(
+            target,
+            names=["head.weight"],
+            max_journal_bytes=0,
+            journal_dir=tmp_path / "unused",
+        )
     assert target.encoder.weight is original_encoder
     assert target.head.weight is target.embedding.weight
     assert torch.equal(target.head.weight, source["head.weight"])
     assert not target.head.weight.requires_grad
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_module_journal_budget_charges_target_dtype_and_tied_values_once(
+    tmp_path, monkeypatch, encrypted
+):
+    import os
+
+    crypto = pytest.importorskip("tensorizer._aead") if encrypted else None
+    key = b"q" * 32 if encrypted else None
+    path, scratch = tmp_path / "model", tmp_path / "tmp"
+    scratch.mkdir()
+    source = _model().state_dict()
+    save_state_dict(source, path, encryption_key=key)
+    target = _model().double()
+    target.head.weight = target.embedding.weight
+    expected = source["head.weight"].double()
+    before = target.head.weight.detach().clone()
+    file_bytes = (
+        expected.nbytes
+        if crypto is None
+        else crypto._physical_size(expected.nbytes)
+    )
+    required = 2 * file_bytes
+    directories, lengths = [], []
+    alloc = _module_select.tempfile.TemporaryFile
+    seal = _module_select._Journal.seal
+
+    def track_allocation(*args, **kwargs):
+        directories.append(kwargs["dir"])
+        return alloc(*args, **kwargs)
+
+    def track_seal(journal):
+        seal(journal)
+        lengths.append(os.fstat(journal.file.fileno()).st_size)
+
+    monkeypatch.setattr(
+        _module_select.tempfile, "TemporaryFile", track_allocation
+    )
+    monkeypatch.setattr(_module_select._Journal, "seal", track_seal)
+    with ArchiveReader(path, encryption_key=key) as archive:
+        options = {
+            "names": ["head.weight", "embedding.weight"],
+            "journal_dir": scratch,
+            "dtype_policy": "floating",
+        }
+        with monkeypatch.context() as patch:
+
+            def no_payload(*args, **kwargs):
+                pytest.fail(
+                    "An over-budget module plan started reading payloads"
+                )
+
+            patch.setattr(archive, "_visit_module_payloads", no_payload)
+            with pytest.raises(
+                ArchiveError, match=f"requires {required} journal bytes"
+            ):
+                archive.load_into_module(
+                    target, max_journal_bytes=required - 1, **options
+                )
+        assert directories == [] and torch.equal(target.head.weight, before)
+        archive.load_into_module(target, max_journal_bytes=required, **options)
+    assert directories == [scratch, scratch]
+    assert lengths == [file_bytes, file_bytes]
+    assert list(scratch.iterdir()) == []
+    assert target.embedding.weight is target.head.weight
+    torch.testing.assert_close(target.head.weight, expected, rtol=0, atol=0)

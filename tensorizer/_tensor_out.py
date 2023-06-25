@@ -1,6 +1,5 @@
 """Verify an indexed tensor before publishing into caller-owned storage."""
 
-import operator
 import os
 import tempfile
 from contextlib import closing
@@ -8,6 +7,7 @@ from contextlib import closing
 import torch
 
 from ._module_select import (
+    _check_journal_budget,
     _copy_into,
     _Journal,
     _original_chunks,
@@ -49,29 +49,6 @@ def _destination_chunks(reader, name, destination):
         yield from _value_chunks(reader, name, destination.dtype, payload)
 
 
-def _check_journal_budget(limit, nbytes, encrypted):
-    if limit is None:
-        return
-    if isinstance(limit, bool):
-        raise ValueError(
-            "Tensor journal byte limit must be a nonnegative integer"
-        )
-    limit = operator.index(limit)
-    if limit < 0:
-        raise ValueError(
-            "Tensor journal byte limit must be a nonnegative integer"
-        )
-    if encrypted:
-        from ._aead import _physical_size
-
-        nbytes = _physical_size(nbytes)
-    required = 2 * nbytes
-    if required > limit:
-        raise ArchiveError(
-            f"Tensor read requires {required} journal bytes, exceeding the limit of {limit}"
-        )
-
-
 def read_into(
     reader,
     name,
@@ -90,6 +67,7 @@ def read_into(
         max_journal_bytes,
         info.nbytes if transactional else 0,
         transactional and reader._encrypted,
+        operation="Tensor read",
     )
     with torch.inference_mode(False), torch.no_grad():
         if transactional:

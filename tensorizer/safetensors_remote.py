@@ -682,6 +682,8 @@ class RemoteSafetensorsIndexReader(Mapping):
         device_map=None,
         allow_missing_tied=True,
         cuda_staging_buffers=0,
+        journal_dir=None,
+        max_journal_bytes=None,
     ):
         """Stream selected pinned tensors into registered state and publish atomically."""
         if type(allow_missing_tied) is not bool:
@@ -716,6 +718,8 @@ class RemoteSafetensorsIndexReader(Mapping):
                 device=device,
                 device_map=device_map,
                 cuda_staging_buffers=cuda_staging_buffers,
+                journal_dir=journal_dir,
+                max_journal_bytes=max_journal_bytes,
                 allow_missing_tied=allow_missing_tied,
                 max_selection_bytes=self._selection_limit,
                 configure_payloads=configure_payloads,
