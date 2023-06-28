@@ -105,6 +105,13 @@ An initialized CPU model can receive the archive directly. This uses at most
 one materialized tensor at a time, subject to the reader's `max_tensor_bytes`
 limit, and keeps existing parameters, buffers, and tied weights in place.
 
+For large preallocated models, pass `streaming=True` to restore values in
+bounded blocks. The reader verifies the entire archive before updating the
+module. Writes keep existing parameter identities and contiguous or
+channels-last layout. The materialization limit applies to newly allocated
+whole tensors, so it does not restrict this mode. If a read or copy fails
+after updates begin, discard the target state or retry with a verified source.
+
 ```python
 with ArchiveReader("model.tza") as archive:
     archive.restore_module(restored)

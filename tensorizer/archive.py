@@ -24,7 +24,7 @@ from ._archive_encode import _TensorEncoding
 from ._decode_prefetch import visit_decoded_payloads
 from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile
 from ._module import hydrate_module as _hydrate_module
-from ._module_select import _signature
+from ._module_select import _copy_into, _signature, _value_chunks
 from ._module_select import load_into_module as _load_into_module
 from ._ordered_payloads import check_worker_count, visit_ordered_payloads
 from ._prefetch import (
@@ -178,6 +178,41 @@ def _tensor_blocks(tensor, max_elements):
         step = max_elements // elements_per_row
         for row in range(0, tensor.shape[0], step):
             yield tensor.narrow(0, row, min(step, tensor.shape[0] - row))
+
+
+def _copy_cpu_blocks(target, chunks):
+    if any(name is not None for name in getattr(target, "names", ())):
+        target = target.rename(None)
+    if target.is_contiguous():
+        _copy_into(target, chunks)
+        return
+
+    elements = CHUNK_BYTES // target.element_size()
+    scratch = torch.empty(
+        min(elements, target.numel()), dtype=target.dtype, device="cpu"
+    )
+    remaining = memoryview(b"")
+    for block in _tensor_blocks(target, elements):
+        candidate = scratch[: block.numel()].reshape(block.shape)
+        raw = candidate.reshape(-1).view(torch.uint8).numpy()
+        with memoryview(raw) as destination:
+            offset = 0
+            while offset < len(destination):
+                if not remaining:
+                    data = next(chunks, None)
+                    if data is None:
+                        raise ArchiveError(
+                            "Tensor bytes ended before the target was filled"
+                        )
+                    remaining = memoryview(data)
+                width = min(len(remaining), len(destination) - offset)
+                with remaining[:width] as part:
+                    destination[offset : offset + width] = part
+                remaining = remaining[width:]
+                offset += width
+        block.copy_(candidate)
+    if remaining or next(chunks, None) is not None:
+        raise ArchiveError("Tensor bytes exceed the target size")
 
 
 def _logical_cpu_chunks(tensor, dtype, *, block_bytes=CHUNK_BYTES):
@@ -1117,7 +1152,7 @@ class ArchiveReader(Mapping):
                     self._tensor_streams.discard(resources)
                     resources.close()
 
-    def _restore_targets(self, module):
+    def _restore_targets(self, module, *, streaming):
         if not isinstance(module, torch.nn.Module):
             raise TypeError("Expected an initialized torch.nn.Module")
         targets = module.state_dict(keep_vars=True)
@@ -1170,17 +1205,30 @@ class ArchiveReader(Mapping):
                     f"Module tensor {name!r} has shape {tuple(target.shape)} and dtype {dtype}, "
                     f"expected shape {info.shape} and dtype {info.dtype}"
                 )
-            self._check_materialization_limit(info)
+            if not streaming:
+                self._check_materialization_limit(info)
         _check_restore_storage(targets, self._entries)
         return targets
 
-    def restore_module(self, module):
-        """Verify and copy all archived state into an existing CPU module in place."""
-        targets = self._restore_targets(module)
+    def restore_module(self, module, *, streaming=False):
+        """Verify and restore existing CPU state, optionally in bounded blocks."""
+        if type(streaming) is not bool:
+            raise TypeError("streaming must be a boolean")
+        targets = self._restore_targets(module, streaming=streaming)
         self.verify()
         with torch.no_grad():
             for name in self:
-                targets[name].copy_(self.read(name))
+                target = targets[name]
+                if streaming:
+                    with (
+                        contextlib.closing(self.iter_bytes(name)) as payload,
+                        contextlib.closing(
+                            _value_chunks(self, name, target.dtype, payload)
+                        ) as chunks,
+                    ):
+                        _copy_cpu_blocks(target, chunks)
+                else:
+                    target.copy_(self.read(name))
 
     def hydrate_module(
         self,

@@ -447,3 +447,68 @@ def test_invalid_flags_and_empty_archives(tmp_path):
         output.write(struct.pack("<I", 1))
     with pytest.raises(ArchiveError, match="supported flags"):
         ArchiveReader(path)
+
+
+@pytest.mark.parametrize("compression", ["raw", "zlib"])
+def test_streaming_restore_reuses_channels_last_storage_in_bounded_blocks(
+    tmp_path, monkeypatch, compression
+):
+    from tensorizer.archive import CHUNK_BYTES
+
+    path = tmp_path / "large-cpu.tza"
+    shape = (3, 64, 64, 32)
+    large = torch.arange(3 * 64 * 64 * 32, dtype=torch.float32).reshape(shape)
+    expected = {"scalar": torch.tensor(44), "large": large, "tied": large}
+    save_state_dict(expected, path, compression=compression)
+    module = torch.nn.Module()
+    module.register_buffer("scalar", torch.zeros((), dtype=torch.int64))
+    target = torch.empty(shape, memory_format=torch.channels_last)
+    module.register_buffer("large", target)
+    module.register_buffer("tied", target)
+    pointer, stride = target.data_ptr(), target.stride()
+    sizes = []
+    empty = torch.empty
+
+    def capture(*args, **kwargs):
+        tensor = empty(*args, **kwargs)
+        sizes.append(tensor.numel() * tensor.element_size())
+        return tensor
+
+    def no_full_read(*args, **kwargs):
+        pytest.fail("Streaming restore tried to read a whole tensor")
+
+    monkeypatch.setattr(torch, "empty", capture)
+    monkeypatch.setattr(ArchiveReader, "read", no_full_read)
+    # Allow the scalar but reject the large tensor in materializing mode.
+    with ArchiveReader(path, max_tensor_bytes=8) as reader:
+        with pytest.raises(ArchiveError, match="materialization limit"):
+            reader.restore_module(module)
+        assert module.scalar.item() == 0
+        reader.restore_module(module, streaming=True)
+    assert sizes and max(sizes) <= CHUNK_BYTES < large.nbytes
+    assert module.scalar.item() == 44
+    assert module.large is module.tied is target
+    assert target.data_ptr() == pointer and target.stride() == stride
+    torch.testing.assert_close(target, large, rtol=0, atol=0)
+
+
+def test_streaming_restore_verifies_every_tensor_before_first_write(tmp_path):
+    path = tmp_path / "damaged.tza"
+    expected = {"first": torch.ones(31), "later": torch.ones(64)}
+    save_state_dict(expected, path)
+    with ArchiveReader(path) as reader:
+        offset = reader.info("later").offset
+    with path.open("r+b") as file:
+        file.seek(offset)
+        file.write(b"\x01")
+    module = torch.nn.Module()
+    module.register_buffer("first", torch.zeros(31))
+    module.register_buffer("later", torch.zeros(64))
+    with ArchiveReader(path, max_tensor_bytes=1) as reader:
+        with pytest.raises(IntegrityError, match="later.*SHA-256"):
+            reader.restore_module(module, streaming=True)
+    assert (
+        torch.count_nonzero(module.first)
+        == torch.count_nonzero(module.later)
+        == 0
+    )
