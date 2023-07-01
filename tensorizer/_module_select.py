@@ -1,5 +1,6 @@
 """Selective module loading with verified preparation and in-place rollback."""
 
+import math
 import operator
 import os
 import sys
@@ -132,6 +133,18 @@ def _device_for_group(group, names, rules, default_device):
     )
 
 
+def _channel_last_format(tensor):
+    if tensor.ndim == 4 and tensor.is_contiguous(
+        memory_format=torch.channels_last
+    ):
+        return torch.channels_last
+    if tensor.ndim == 5 and tensor.is_contiguous(
+        memory_format=torch.channels_last_3d
+    ):
+        return torch.channels_last_3d
+    return None
+
+
 def _validate_tensor(reader, slot, name, dtype_policy):
     tensor = slot.tensor
     if (
@@ -142,7 +155,10 @@ def _validate_tensor(reader, slot, name, dtype_policy):
         or tensor.is_nested
         or tensor.is_conj()
         or tensor.is_neg()
-        or not tensor.is_contiguous()
+        or (
+            not tensor.is_contiguous()
+            and (not tensor.is_meta or _channel_last_format(tensor) is None)
+        )
         or (tensor.is_inference() and not tensor.is_meta)
     ):
         raise ArchiveError(
@@ -377,6 +393,10 @@ def _plan(
         group.device = _device_for_group(
             group, module_names[identifier], place, default_device
         )
+        if not group.original.is_contiguous() and group.device.type != "cpu":
+            raise ArchiveError(
+                "Channels-last meta tensors require a CPU destination"
+            )
     shared_meta = _check_registered_storage(slots, groups)
     backing_sizes = [storage.nbytes() for storage in set(shared_meta.values())]
     if any(size > reader._max_tensor_bytes for size in backing_sizes):
@@ -449,6 +469,55 @@ def _copy_into(tensor, chunks):
         raise ArchiveError(
             "Temporary tensor bytes do not match the target size"
         )
+
+
+def _tensor_blocks(tensor, max_elements):
+    if tensor.numel() <= max_elements:
+        yield tensor
+        return
+    elements_per_row = math.prod(tensor.shape[1:])
+    if elements_per_row > max_elements:
+        for row in range(tensor.shape[0]):
+            yield from _tensor_blocks(tensor[row], max_elements)
+    else:
+        step = max_elements // elements_per_row
+        for row in range(0, tensor.shape[0], step):
+            yield tensor.narrow(0, row, min(step, tensor.shape[0] - row))
+
+
+def _copy_cpu_blocks(target, chunks):
+    if any(name is not None for name in getattr(target, "names", ())):
+        target = target.rename(None)
+    if target.is_contiguous():
+        _copy_into(target, chunks)
+        return
+
+    elements = MAX_RANGE_BYTES // target.element_size()
+    scratch = torch.empty(
+        min(elements, target.numel()), dtype=target.dtype, device="cpu"
+    )
+    remaining = memoryview(b"")
+    for block in _tensor_blocks(target, elements):
+        candidate = scratch[: block.numel()].reshape(block.shape)
+        raw = candidate.reshape(-1).view(torch.uint8).numpy()
+        with memoryview(raw) as destination:
+            offset = 0
+            while offset < len(destination):
+                if not remaining:
+                    data = next(chunks, None)
+                    if data is None:
+                        raise ArchiveError(
+                            "Tensor bytes ended before the target was filled"
+                        )
+                    remaining = memoryview(data)
+                width = min(len(remaining), len(destination) - offset)
+                with remaining[:width] as part:
+                    destination[offset : offset + width] = part
+                remaining = remaining[width:]
+                offset += width
+        block.copy_(candidate)
+    if remaining or next(chunks, None) is not None:
+        raise ArchiveError("Tensor bytes exceed the target size")
 
 
 def _original_chunks(tensor):
@@ -568,8 +637,16 @@ def _prepare(
         else:
             storage = shared_meta.get(identifier)
             if storage is None:
+                memory_format = (
+                    torch.contiguous_format
+                    if original.is_contiguous()
+                    else _channel_last_format(original)
+                )
                 data = torch.empty(
-                    original.shape, dtype=original.dtype, device=group.device
+                    original.shape,
+                    dtype=original.dtype,
+                    device=group.device,
+                    memory_format=memory_format,
                 )
             else:
                 if storage not in backings:
@@ -585,7 +662,7 @@ def _prepare(
             if staging.enabled_for(group.device):
                 staging.copy(_raw_view(data), chunks)
             else:
-                _copy_into(data, chunks)
+                _copy_cpu_blocks(data, chunks)
             replacements[identifier] = _replacement(original, data)
 
     if decode_workers == 1:

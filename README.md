@@ -254,7 +254,9 @@ source group. Workers stop before a failure or interrupt leaves the load, and
 the module is published only after every selected payload has been verified.
 
 This path uses contiguous registered state and skips module load hooks.
-Materialized CPU tensors can use disjoint slices of a shared allocation.
+It can also materialize channels-last and channels-last-3D meta state into
+CPU allocations with the same strides. Materialized CPU tensors can use
+disjoint slices of a shared allocation.
 When a selection updates one slice in place, unselected disjoint registrations
 retain their values, objects, and offsets. The reader rejects overlapping
 byte ranges and moves that would separate registered views. It checks selected

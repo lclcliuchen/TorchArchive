@@ -4,7 +4,6 @@ import contextlib
 import copy
 import hashlib
 import io
-import math
 import operator
 import os
 import re
@@ -24,7 +23,12 @@ from ._archive_encode import _TensorEncoding
 from ._decode_prefetch import visit_decoded_payloads
 from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile
 from ._module import hydrate_module as _hydrate_module
-from ._module_select import _copy_into, _signature, _value_chunks
+from ._module_select import (
+    _copy_cpu_blocks,
+    _signature,
+    _tensor_blocks,
+    _value_chunks,
+)
 from ._module_select import load_into_module as _load_into_module
 from ._ordered_payloads import check_worker_count, visit_ordered_payloads
 from ._prefetch import (
@@ -164,55 +168,6 @@ def _little_endian_chunks(tensor, lane_bytes):
                         .byteswap()
                         .tobytes()
                     )
-
-
-def _tensor_blocks(tensor, max_elements):
-    if tensor.numel() <= max_elements:
-        yield tensor
-        return
-    elements_per_row = math.prod(tensor.shape[1:])
-    if elements_per_row > max_elements:
-        for row in range(tensor.shape[0]):
-            yield from _tensor_blocks(tensor[row], max_elements)
-    else:
-        step = max_elements // elements_per_row
-        for row in range(0, tensor.shape[0], step):
-            yield tensor.narrow(0, row, min(step, tensor.shape[0] - row))
-
-
-def _copy_cpu_blocks(target, chunks):
-    if any(name is not None for name in getattr(target, "names", ())):
-        target = target.rename(None)
-    if target.is_contiguous():
-        _copy_into(target, chunks)
-        return
-
-    elements = CHUNK_BYTES // target.element_size()
-    scratch = torch.empty(
-        min(elements, target.numel()), dtype=target.dtype, device="cpu"
-    )
-    remaining = memoryview(b"")
-    for block in _tensor_blocks(target, elements):
-        candidate = scratch[: block.numel()].reshape(block.shape)
-        raw = candidate.reshape(-1).view(torch.uint8).numpy()
-        with memoryview(raw) as destination:
-            offset = 0
-            while offset < len(destination):
-                if not remaining:
-                    data = next(chunks, None)
-                    if data is None:
-                        raise ArchiveError(
-                            "Tensor bytes ended before the target was filled"
-                        )
-                    remaining = memoryview(data)
-                width = min(len(remaining), len(destination) - offset)
-                with remaining[:width] as part:
-                    destination[offset : offset + width] = part
-                remaining = remaining[width:]
-                offset += width
-        block.copy_(candidate)
-    if remaining or next(chunks, None) is not None:
-        raise ArchiveError("Tensor bytes exceed the target size")
 
 
 def _logical_cpu_chunks(tensor, dtype, *, block_bytes=CHUNK_BYTES):

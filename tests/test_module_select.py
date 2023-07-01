@@ -407,3 +407,48 @@ def test_module_journal_budget_charges_target_dtype_and_tied_values_once(
     assert list(scratch.iterdir()) == []
     assert target.embedding.weight is target.head.weight
     torch.testing.assert_close(target.head.weight, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "shape,memory_format",
+    [
+        ((3, 8, 13, 15), torch.channels_last),
+        ((2, 3, 7, 9, 11), torch.channels_last_3d),
+    ],
+)
+@pytest.mark.parametrize("sharded", [False, True])
+def test_selective_channels_last_meta_materialization_keeps_tied_layout(
+    tmp_path, monkeypatch, shape, memory_format, sharded
+):
+    from tensorizer import ShardedArchiveReader, split_archive
+
+    path, manifest = tmp_path / "model.tza", tmp_path / "model.tzm"
+    expected = torch.randn(shape).contiguous(memory_format=memory_format)
+    save_state_dict(
+        {"features": expected, "tied": expected}, path, compression="zlib"
+    )
+    target = torch.nn.Module()
+    value = torch.empty(shape, device="meta", memory_format=memory_format)
+    target.register_buffer("features", value)
+    target.register_buffer("tied", value)
+
+    if sharded:
+        split_archive(path, manifest, max_shard_bytes=expected.nbytes)
+        reader = ShardedArchiveReader(manifest)
+    else:
+        reader = ArchiveReader(path)
+
+    def reject_journal(*args, **kwargs):
+        pytest.fail("Channels-last meta materialization must not use journals")
+
+    monkeypatch.setattr(
+        _module_select.tempfile, "TemporaryFile", reject_journal
+    )
+    with reader:
+        reader.load_into_module(
+            target, names=["tied"], max_journal_bytes=0, decode_workers=2
+        )
+    assert target.features is target.tied
+    assert target.features.is_contiguous(memory_format=memory_format)
+    assert target.features.stride() == value.stride()
+    torch.testing.assert_close(target.features, expected, rtol=0, atol=0)
