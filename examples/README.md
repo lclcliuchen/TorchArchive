@@ -119,3 +119,15 @@ changes one tensor value, builds the new catalog, and refreshes the same
 destination by reusing matching blocks from the previous archive. A read-only
 plan reports the reusable and missing bytes before each transfer. The example
 checks both predictions against the final results.
+
+## Restore a preallocated channels-last module
+
+```sh
+python examples/streaming_module_restore.py
+```
+
+The script restores weights larger than its whole-tensor materialization limit
+into an initialized CPU module. A verified streaming load preserves its
+channels-last layout, storage pointer, and tied buffers. A separate meta
+module uses the same archive and hydrates tied channels-last CPU allocations
+under a zero-byte journal budget.
