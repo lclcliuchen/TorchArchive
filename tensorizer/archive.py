@@ -274,6 +274,87 @@ def _check_restore_storage(targets, entries):
         previous = span
 
 
+def _check_materialization_limit(info, limit):
+    if info.nbytes > limit:
+        raise ArchiveError(
+            f"Tensor {info.name!r} exceeds the materialization limit of {limit} bytes"
+        )
+
+
+def _restore_targets(reader, module, *, streaming):
+    if type(streaming) is not bool:
+        raise TypeError("streaming must be a boolean")
+    if not isinstance(module, torch.nn.Module):
+        raise TypeError("Expected an initialized torch.nn.Module")
+    targets = module.state_dict(keep_vars=True)
+    missing = sorted(targets.keys() - reader._entries.keys())
+    unexpected = sorted(reader._entries.keys() - targets.keys())
+    if missing or unexpected:
+        raise ArchiveError(
+            f"Module state keys differ: missing {missing!r}, unexpected {unexpected!r}"
+        )
+    if reader._metadata is not None and reader._metadata != getattr(
+        targets, "_metadata", None
+    ):
+        raise ArchiveError(
+            "Archive metadata differs from the module state metadata"
+        )
+
+    registered = dict(module.named_parameters(remove_duplicate=False))
+    registered.update(module.named_buffers(remove_duplicate=False))
+    for name, info in reader._entries.items():
+        target = targets[name]
+        if (
+            not isinstance(target, torch.Tensor)
+            or target is not registered.get(name)
+            or torch.nn.parameter.is_lazy(target)
+            or target.device.type != "cpu"
+            or target.layout != torch.strided
+            or target.is_quantized
+            or target.is_nested
+            or target.is_conj()
+            or target.is_neg()
+            or (target.is_inference() and not torch.is_inference_mode_enabled())
+        ):
+            raise ArchiveError(
+                f"Module tensor {name!r} must be a writable registered dense CPU tensor"
+            )
+        if not (
+            target.is_contiguous()
+            or target.is_contiguous(memory_format=torch.channels_last)
+            or target.is_contiguous(memory_format=torch.channels_last_3d)
+        ):
+            raise ArchiveError(
+                f"Module tensor {name!r} must have a contiguous memory format"
+            )
+        dtype = str(target.dtype).removeprefix("torch.")
+        if tuple(target.shape) != info.shape or dtype != info.dtype:
+            raise ArchiveError(
+                f"Module tensor {name!r} has shape {tuple(target.shape)} and dtype {dtype}, "
+                f"expected shape {info.shape} and dtype {info.dtype}"
+            )
+        if not streaming:
+            _check_materialization_limit(info, reader._max_tensor_bytes)
+    _check_restore_storage(targets, reader._entries)
+    return targets
+
+
+def _restore_values(reader, targets, names, *, streaming):
+    with torch.no_grad():
+        for name in names:
+            target = targets[name]
+            if streaming:
+                with (
+                    contextlib.closing(reader.iter_bytes(name)) as payload,
+                    contextlib.closing(
+                        _value_chunks(reader, name, target.dtype, payload)
+                    ) as chunks,
+                ):
+                    _copy_cpu_blocks(target, chunks)
+            else:
+                target.copy_(reader.read(name))
+
+
 class ArchiveWriter:
     """Write named dense tensors to an atomically published local archive."""
 
@@ -717,10 +798,7 @@ class ArchiveReader(Mapping):
             raise IntegrityError(f"Tensor {name!r} SHA-256 verification failed")
 
     def _check_materialization_limit(self, info):
-        if info.nbytes > self._max_tensor_bytes:
-            raise ArchiveError(
-                f"Tensor {info.name!r} exceeds the materialization limit of {self._max_tensor_bytes} bytes"
-            )
+        _check_materialization_limit(info, self._max_tensor_bytes)
 
     def _local_raw_reader(self, info, *, verify=True, native_order=False):
         if (
@@ -1107,83 +1185,11 @@ class ArchiveReader(Mapping):
                     self._tensor_streams.discard(resources)
                     resources.close()
 
-    def _restore_targets(self, module, *, streaming):
-        if not isinstance(module, torch.nn.Module):
-            raise TypeError("Expected an initialized torch.nn.Module")
-        targets = module.state_dict(keep_vars=True)
-        missing = sorted(targets.keys() - self._entries.keys())
-        unexpected = sorted(self._entries.keys() - targets.keys())
-        if missing or unexpected:
-            raise ArchiveError(
-                f"Module state keys differ: missing {missing!r}, unexpected {unexpected!r}"
-            )
-        if self._metadata is not None and self._metadata != getattr(
-            targets, "_metadata", None
-        ):
-            raise ArchiveError(
-                "Archive metadata differs from the module state metadata"
-            )
-
-        registered = dict(module.named_parameters(remove_duplicate=False))
-        registered.update(module.named_buffers(remove_duplicate=False))
-        for name, info in self._entries.items():
-            target = targets[name]
-            if (
-                not isinstance(target, torch.Tensor)
-                or target is not registered.get(name)
-                or torch.nn.parameter.is_lazy(target)
-                or target.device.type != "cpu"
-                or target.layout != torch.strided
-                or target.is_quantized
-                or target.is_nested
-                or target.is_conj()
-                or target.is_neg()
-                or (
-                    target.is_inference()
-                    and not torch.is_inference_mode_enabled()
-                )
-            ):
-                raise ArchiveError(
-                    f"Module tensor {name!r} must be a writable registered dense CPU tensor"
-                )
-            if not (
-                target.is_contiguous()
-                or target.is_contiguous(memory_format=torch.channels_last)
-                or target.is_contiguous(memory_format=torch.channels_last_3d)
-            ):
-                raise ArchiveError(
-                    f"Module tensor {name!r} must have a contiguous memory format"
-                )
-            dtype = str(target.dtype).removeprefix("torch.")
-            if tuple(target.shape) != info.shape or dtype != info.dtype:
-                raise ArchiveError(
-                    f"Module tensor {name!r} has shape {tuple(target.shape)} and dtype {dtype}, "
-                    f"expected shape {info.shape} and dtype {info.dtype}"
-                )
-            if not streaming:
-                self._check_materialization_limit(info)
-        _check_restore_storage(targets, self._entries)
-        return targets
-
     def restore_module(self, module, *, streaming=False):
         """Verify and restore existing CPU state, optionally in bounded blocks."""
-        if type(streaming) is not bool:
-            raise TypeError("streaming must be a boolean")
-        targets = self._restore_targets(module, streaming=streaming)
+        targets = _restore_targets(self, module, streaming=streaming)
         self.verify()
-        with torch.no_grad():
-            for name in self:
-                target = targets[name]
-                if streaming:
-                    with (
-                        contextlib.closing(self.iter_bytes(name)) as payload,
-                        contextlib.closing(
-                            _value_chunks(self, name, target.dtype, payload)
-                        ) as chunks,
-                    ):
-                        _copy_cpu_blocks(target, chunks)
-                else:
-                    target.copy_(self.read(name))
+        _restore_values(self, targets, self, streaming=streaming)
 
     def hydrate_module(
         self,

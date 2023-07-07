@@ -30,6 +30,8 @@ from .archive import (
     _archive_read_limits,
     _encrypted_archive,
     _positive_integer,
+    _restore_targets,
+    _restore_values,
     _separate_paths,
     _write,
 )
@@ -745,6 +747,19 @@ class ShardedArchiveReader(Mapping):
         for filename, group in self._groups(names):
             with self._open(filename) as archive:
                 archive.verify(group)
+
+    def restore_module(self, module, *, streaming=False):
+        """Verify all shards, then restore existing registered CPU state."""
+        with self._lock:
+            if self._closed:
+                raise ValueError("Sharded archive reader is closed")
+            targets = _restore_targets(self, module, streaming=streaming)
+            self.verify()
+            for filename, group in self._groups(None):
+                with self._open(filename) as archive:
+                    _restore_values(
+                        archive, targets, group, streaming=streaming
+                    )
 
     def verify_module(
         self, module, *, names=None, prefixes=None, verify_payloads=True

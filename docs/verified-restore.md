@@ -12,7 +12,7 @@ a known input before use.
 | --- | --- | --- |
 | Run PyTorch state-dictionary hooks | `load_state_dict` followed by the model's `load_state_dict` | A CPU state dictionary with every selected tensor |
 | Fill a fully initialized CPU module | `ArchiveReader.restore_module` | At most one full tensor read at a time, with existing parameter identity |
-| Fill a large preallocated CPU module | `ArchiveReader.restore_module(streaming=True)` | Bounded conversion blocks, with existing parameters and channels-last layout |
+| Fill a large preallocated CPU module | `restore_module(streaming=True)` on an archive or shard reader | Bounded conversion blocks, with existing parameters and channels-last layout |
 | Allocate a complete model from meta state | `ArchiveReader.hydrate_module` | Final CPU or CUDA allocations for registered state |
 | Load named regions or apply a dtype policy | `ArchiveReader.load_into_module` | Final allocations and, for in-place writes, temporary rollback data |
 | Read a verified subset of one tensor | `TensorRowReader.read_rows` | The requested rows and a bounded page or authenticated-block cache |
