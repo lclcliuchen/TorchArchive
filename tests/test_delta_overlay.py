@@ -639,3 +639,41 @@ def test_delta_read_into_checks_selected_digest_before_transactional_publish(
         still_valid = torch.zeros_like(target["same"])
         reader.read_into("same", still_valid, transactional=False)
         assert still_valid.equal(target["same"])
+
+
+def test_full_overlay_module_restore_streams_inherited_and_changed_values(
+    tmp_path, monkeypatch
+):
+    base, delta, _, expected = _checkpoint(tmp_path / "inputs", large=True)
+    target = torch.nn.Module()
+    for name, value in expected.items():
+        target.register_buffer(name, torch.zeros_like(value))
+    storage = {
+        name: value.data_ptr() for name, value in target.state_dict().items()
+    }
+
+    def no_full_read(*args, **kwargs):
+        pytest.fail("A streaming overlay restore tried to read a whole tensor")
+
+    monkeypatch.setattr(ArchiveReader, "read", no_full_read)
+    with DeltaArchiveReader(base, delta, max_tensor_bytes=1) as reader:
+        with pytest.raises(ArchiveError, match="materialization limit"):
+            reader.restore_module(target)
+        reader.restore_module(target, streaming=True)
+    for name, value in target.state_dict().items():
+        assert value.data_ptr() == storage[name]
+        assert value.equal(expected[name])
+
+
+def test_overlay_full_module_restore_validates_entire_state_before_writes(
+    tmp_path,
+):
+    base, delta, _, expected = _checkpoint(tmp_path / "inputs")
+    _damage(delta, "added")
+    target = torch.nn.Module()
+    for name, value in expected.items():
+        target.register_buffer(name, torch.full_like(value, -4))
+    with DeltaArchiveReader(base, delta, max_tensor_bytes=1) as reader:
+        with pytest.raises(IntegrityError, match="added.*SHA-256"):
+            reader.restore_module(target, streaming=True)
+    assert all(torch.all(value == -4) for value in target.state_dict().values())

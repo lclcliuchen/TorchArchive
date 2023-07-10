@@ -21,6 +21,8 @@ from .archive import (
     ArchiveWriter,
     _archive_read_limits,
     _positive_integer,
+    _restore_targets,
+    _restore_values,
     _separate_paths,
 )
 from .delta import (
@@ -312,13 +314,9 @@ class DeltaArchiveReader(Mapping):
         workers, _ = _archive_read_limits(prefetch_workers, MAX_INDEX_BYTES)
         with self._access():
             selected = _selection(self, names)
-        for _, group in groupby(
-            selected, key=lambda name: id(self._sources[name])
-        ):
-            first = next(group)
-            source = self._sources[first]
+        for source, group in self._groups(selected):
             with closing(
-                read(source, chain((first,), group), prefetch_workers=workers)
+                read(source, group, prefetch_workers=workers)
             ) as entries:
                 while True:
                     with self._access():
@@ -328,6 +326,13 @@ class DeltaArchiveReader(Mapping):
                     yield entry
                     del entry
 
+    def _groups(self, names):
+        for _, group in groupby(
+            names, key=lambda name: id(self._sources[name])
+        ):
+            first = next(group)
+            yield self._sources[first], chain((first,), group)
+
     def _visit(self, names, visit, *, decode_workers=1):
         names = (
             self
@@ -335,18 +340,22 @@ class DeltaArchiveReader(Mapping):
             else (names,) if isinstance(names, str) else names
         )
         with self._access():
-            for _, group in groupby(
-                names, key=lambda name: id(self._sources[name])
-            ):
-                first = next(group)
-                source = self._sources[first]
+            for source, group in self._groups(names):
                 source._visit_module_payloads(
-                    chain((first,), group), visit, decode_workers=decode_workers
+                    group, visit, decode_workers=decode_workers
                 )
 
     def verify(self, names=None):
         """Verify the target's selected payloads from their original sources."""
         self._visit(names, lambda source, name: source._verify_tensor(name))
+
+    def restore_module(self, module, *, streaming=False):
+        """Verify the final checkpoint, then restore its initialized CPU state."""
+        with self._access():
+            targets = _restore_targets(self, module, streaming=streaming)
+            self.verify()
+            for source, group in self._groups(self):
+                _restore_values(source, targets, group, streaming=streaming)
 
     def verify_module(
         self, module, *, names=None, prefixes=None, verify_payloads=True

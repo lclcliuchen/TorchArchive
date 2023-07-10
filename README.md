@@ -112,9 +112,9 @@ channels-last layout. The materialization limit applies to newly allocated
 whole tensors, so it does not restrict this mode. If a read or copy fails
 after updates begin, discard the target state or retry with a verified source.
 
-Local and remote sharded readers support the same full-module restore.
-They verify all shards first, then group the copy pass by shard so consecutive
-tensors use the same open file.
+Local and remote sharded readers and delta overlays support the same
+full-module restore. They verify the complete state first, then group the
+copy pass by shard or contributing archive.
 
 ```python
 with ArchiveReader("model.tza") as archive:

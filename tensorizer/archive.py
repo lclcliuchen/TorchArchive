@@ -242,10 +242,10 @@ def _trackable_cpu_tensor(tensor):
     )
 
 
-def _check_restore_storage(targets, entries):
+def _check_restore_storage(targets, reader):
     spans = []
     for name, target in targets.items():
-        info = entries[name]
+        info = reader.info(name)
         if info.nbytes:
             start = target.data_ptr()
             if not start:
@@ -259,7 +259,7 @@ def _check_restore_storage(targets, entries):
         start, end, name = span
         if previous is not None and start < previous[1]:
             previous_start, previous_end, previous_name = previous
-            info, previous_info = entries[name], entries[previous_name]
+            info, previous_info = reader.info(name), reader.info(previous_name)
             if (
                 start != previous_start
                 or end != previous_end
@@ -287,8 +287,8 @@ def _restore_targets(reader, module, *, streaming):
     if not isinstance(module, torch.nn.Module):
         raise TypeError("Expected an initialized torch.nn.Module")
     targets = module.state_dict(keep_vars=True)
-    missing = sorted(targets.keys() - reader._entries.keys())
-    unexpected = sorted(reader._entries.keys() - targets.keys())
+    missing = sorted(targets.keys() - reader.keys())
+    unexpected = sorted(reader.keys() - targets.keys())
     if missing or unexpected:
         raise ArchiveError(
             f"Module state keys differ: missing {missing!r}, unexpected {unexpected!r}"
@@ -302,7 +302,8 @@ def _restore_targets(reader, module, *, streaming):
 
     registered = dict(module.named_parameters(remove_duplicate=False))
     registered.update(module.named_buffers(remove_duplicate=False))
-    for name, info in reader._entries.items():
+    for name in reader:
+        info = reader.info(name)
         target = targets[name]
         if (
             not isinstance(target, torch.Tensor)
@@ -335,7 +336,7 @@ def _restore_targets(reader, module, *, streaming):
             )
         if not streaming:
             _check_materialization_limit(info, reader._max_tensor_bytes)
-    _check_restore_storage(targets, reader._entries)
+    _check_restore_storage(targets, reader)
     return targets
 
 
