@@ -157,12 +157,15 @@ def _validate_tensor(reader, slot, name, dtype_policy):
         or tensor.is_neg()
         or (
             not tensor.is_contiguous()
-            and (not tensor.is_meta or _channel_last_format(tensor) is None)
+            and (
+                tensor.device.type not in ("cpu", "meta")
+                or _channel_last_format(tensor) is None
+            )
         )
         or (tensor.is_inference() and not tensor.is_meta)
     ):
         raise ArchiveError(
-            f"Module tensor {name!r} requires writable contiguous registered state"
+            f"Module tensor {name!r} requires writable registered state in a supported contiguous memory format"
         )
     info = reader.info(name)
     if tuple(tensor.shape) != info.shape:
@@ -395,7 +398,7 @@ def _plan(
         )
         if not group.original.is_contiguous() and group.device.type != "cpu":
             raise ArchiveError(
-                "Channels-last meta tensors require a CPU destination"
+                "Channels-last module state requires a CPU destination"
             )
     shared_meta = _check_registered_storage(slots, groups)
     backing_sizes = [storage.nbytes() for storage in set(shared_meta.values())]
@@ -521,9 +524,15 @@ def _copy_cpu_blocks(target, chunks):
 
 
 def _original_chunks(tensor):
-    raw = _raw_view(tensor)
-    for offset in range(0, raw.numel(), MAX_RANGE_BYTES):
-        yield raw[offset : offset + MAX_RANGE_BYTES].cpu().numpy().tobytes()
+    if tensor.is_contiguous():
+        raw = _raw_view(tensor)
+        for offset in range(0, raw.numel(), MAX_RANGE_BYTES):
+            yield raw[offset : offset + MAX_RANGE_BYTES].cpu().numpy().tobytes()
+        return
+    elements = MAX_RANGE_BYTES // tensor.element_size()
+    for block in _tensor_blocks(tensor.detach(), elements):
+        dense = block.contiguous()
+        yield dense.reshape(-1).view(torch.uint8).numpy().tobytes()
 
 
 def _check_journal_budget(limit, nbytes, encrypted, *, operation):
@@ -679,7 +688,7 @@ def _publish(groups, pending, replacements, prepared, undo, originals):
     try:
         for identifier, span in pending.items():
             touched.append(identifier)
-            _copy_into(groups[identifier].original, prepared.chunks(span))
+            _copy_cpu_blocks(groups[identifier].original, prepared.chunks(span))
         for identifier, value in replacements.items():
             for slot in groups[identifier].registrations.values():
                 registered.append(slot)
@@ -690,7 +699,7 @@ def _publish(groups, pending, replacements, prepared, undo, originals):
             slot.registry[slot.key] = slot.tensor
         for identifier in reversed(touched):
             try:
-                _copy_into(
+                _copy_cpu_blocks(
                     groups[identifier].original,
                     undo.chunks(originals[identifier]),
                 )

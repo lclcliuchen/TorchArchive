@@ -452,3 +452,74 @@ def test_selective_channels_last_meta_materialization_keeps_tied_layout(
     assert target.features.is_contiguous(memory_format=memory_format)
     assert target.features.stride() == value.stride()
     torch.testing.assert_close(target.features, expected, rtol=0, atol=0)
+
+
+def test_selective_channels_last_cpu_load_preserves_shared_storage_and_unused_slice(
+    tmp_path,
+):
+    shape = (2, 4, 8, 9)
+    state = torch.rand(shape)
+    expected = torch.nn.Module()
+    expected.register_buffer("chosen", state)
+    expected.register_buffer("untouched", state + 1)
+    expected.register_buffer("tied", state)
+    path = tmp_path / "model.tza"
+    save_state_dict(expected.state_dict(), path)
+
+    full = torch.full((4, 4, 8, 9), -7.0).contiguous(
+        memory_format=torch.channels_last
+    )
+    target = torch.nn.Module()
+    changed, untouched = full[:2], full[2:]
+    target.register_buffer("chosen", changed)
+    target.register_buffer("untouched", untouched)
+    target.register_buffer("tied", changed)
+    pointer = full.data_ptr()
+    assert changed.is_contiguous(memory_format=torch.channels_last)
+
+    with ArchiveReader(path) as reader:
+        reader.load_into_module(
+            target, names=["chosen"], max_journal_bytes=2 * changed.nbytes
+        )
+    assert target.chosen is target.tied is changed
+    assert full.data_ptr() == pointer
+    assert torch.equal(changed, state) and torch.all(untouched == -7)
+
+
+def test_channels_last_selective_load_rolls_back_logical_bytes_after_partial_copy(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "model.tza"
+    original = torch.randn((3, 32, 64, 64)).contiguous(
+        memory_format=torch.channels_last
+    )
+    target = torch.nn.Module()
+    target.register_buffer(
+        "samples", original.clone(memory_format=torch.preserve_format)
+    )
+    same = target.samples
+    pointer = same.data_ptr()
+    save_state_dict({"samples": original * 2}, path, compression="zlib")
+    copy = _module_select._copy_cpu_blocks
+    calls = 0
+
+    def reject_copy_after_partial_write(destination, chunks):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            destination[0, :, :, :].fill_(3)
+            raise OSError("channels-last destination copy interrupted")
+        copy(destination, chunks)
+
+    monkeypatch.setattr(
+        _module_select, "_copy_cpu_blocks", reject_copy_after_partial_write
+    )
+    with ArchiveReader(path) as reader:
+        with pytest.raises(OSError, match="destination copy interrupted"):
+            reader.load_into_module(
+                target, max_journal_bytes=2 * original.nbytes
+            )
+    assert calls == 2
+    assert target.samples is same and same.data_ptr() == pointer
+    assert same.is_contiguous(memory_format=torch.channels_last)
+    torch.testing.assert_close(same, original, rtol=0, atol=0)
