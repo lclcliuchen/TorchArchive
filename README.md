@@ -59,9 +59,10 @@ authenticated framing before replacing the destination.
 
 ### Read into an existing CPU tensor
 
-Use `read_into` to reuse caller-allocated storage. The destination must be
-contiguous and match the archived shape and dtype. A contiguous slice of a
-larger CPU allocation can serve as the destination.
+Use `read_into` to reuse caller-allocated storage. The CPU destination must
+match the archived shape and dtype and use a contiguous, channels-last, or
+channels-last-3D memory format. Views with those layouts can use separate
+slices of a larger allocation.
 
 ```python
 import torch
@@ -96,8 +97,9 @@ For a destination you can discard or refill after failure, pass
 temporary journals. Archive digests and available independent Safetensors
 digests are still checked before a successful return. If the read raises, the
 destination can contain partial or unverified bytes. For raw unencrypted local
-payloads, the file reads straight into the destination storage and updates
-the shared PyTorch mutation counter.
+payloads with a row-major destination, the file reads straight into destination
+storage and updates the shared PyTorch mutation counter. Channels-last
+destinations use bounded conversion blocks to place values in logical order.
 
 ### Restore directly into a CPU model
 

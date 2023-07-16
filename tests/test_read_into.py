@@ -80,7 +80,7 @@ def test_read_into_rolls_back_a_partial_destination_write(
     path = tmp_path / "weights.tza"
     save_state_dict({"weight": torch.arange(6)}, path)
     output = torch.full((6,), -1, dtype=torch.int64)
-    original_copy = _tensor_out._copy_into
+    original_copy = _tensor_out._copy_cpu_blocks
     failed = False
 
     def fail_first(tensor, chunks):
@@ -91,7 +91,7 @@ def test_read_into_rolls_back_a_partial_destination_write(
             raise OSError("Injected destination copy failure")
         original_copy(tensor, chunks)
 
-    monkeypatch.setattr(_tensor_out, "_copy_into", fail_first)
+    monkeypatch.setattr(_tensor_out, "_copy_cpu_blocks", fail_first)
     with ArchiveReader(path) as reader:
         with pytest.raises(OSError, match="destination copy"):
             reader.read_into("weight", output)
@@ -229,3 +229,29 @@ def test_journal_budget_preflight_and_custom_scratch_directory(
     assert sealed == [file_size, file_size]
     assert list(scratch.iterdir()) == []
     assert torch.equal(destination, data)
+
+
+@pytest.mark.parametrize("compression", ["raw", "zlib"])
+@pytest.mark.parametrize("transactional", [True, False])
+def test_read_into_channels_last_cpu_keeps_original_layout_and_storage(
+    tmp_path, compression, transactional
+):
+    path = tmp_path / "source"
+    width = CHUNK_BYTES // 4
+    shape = (2, 32, 32, width // (32 * 32) + 1)
+    source = torch.arange(
+        shape[0] * shape[1] * shape[2] * shape[3], dtype=torch.float32
+    ).reshape(shape)
+    save_state_dict({"features": source}, path, compression=compression)
+    destination = torch.empty_like(source, memory_format=torch.channels_last)
+    pointer, stride = destination.data_ptr(), destination.stride()
+    with ArchiveReader(path, max_tensor_bytes=1) as reader:
+        result = reader.read_into(
+            "features",
+            destination,
+            transactional=transactional,
+            max_journal_bytes=2 * destination.nbytes if transactional else 0,
+        )
+    assert result is destination
+    assert destination.data_ptr() == pointer and destination.stride() == stride
+    torch.testing.assert_close(destination, source, rtol=0, atol=0)

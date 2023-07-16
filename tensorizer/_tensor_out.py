@@ -7,8 +7,9 @@ from contextlib import closing
 import torch
 
 from ._module_select import (
+    _channel_last_format,
     _check_journal_budget,
-    _copy_into,
+    _copy_cpu_blocks,
     _Journal,
     _original_chunks,
     _raw_view,
@@ -29,11 +30,14 @@ def _check_destination(destination, info):
         or destination.is_conj()
         or destination.is_neg()
         or destination.is_inference()
-        or not destination.is_contiguous()
+        or (
+            not destination.is_contiguous()
+            and _channel_last_format(destination) is None
+        )
         or any(name is not None for name in getattr(destination, "names", ()))
     ):
         raise ArchiveError(
-            "Tensor destination must be a writable contiguous CPU tensor"
+            "Tensor destination must be a writable CPU tensor in a supported contiguous memory format"
         )
     if (
         tuple(destination.shape) != info.shape
@@ -74,7 +78,7 @@ def read_into(
             _write_with_rollback(
                 reader, name, destination, info.nbytes, journal_dir
             )
-        elif read_raw is not None:
+        elif read_raw is not None and destination.is_contiguous():
             target = _raw_view(destination)
             try:
                 read_raw(target.numpy())
@@ -85,7 +89,7 @@ def read_into(
             with closing(
                 _destination_chunks(reader, name, destination)
             ) as chunks:
-                _copy_into(destination, chunks)
+                _copy_cpu_blocks(destination, chunks)
     return destination
 
 
@@ -116,10 +120,10 @@ def _write_with_rollback(reader, name, destination, nbytes, journal_dir):
         if _signature(destination) != signature:
             raise ArchiveError("Tensor destination changed during archive read")
         try:
-            _copy_into(destination, prepared.chunks(candidate))
+            _copy_cpu_blocks(destination, prepared.chunks(candidate))
         except BaseException as error:
             try:
-                _copy_into(destination, undo.chunks(original))
+                _copy_cpu_blocks(destination, undo.chunks(original))
             except Exception:
                 raise ArchiveError(
                     "Tensor read failed and the destination could not be rolled back"
