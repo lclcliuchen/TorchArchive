@@ -57,6 +57,21 @@ def main():
             destination, expected.features, rtol=0, atol=0
         )
 
+        # Select either name of the shared state to update its existing storage.
+        destination.zero_()
+        journal_budget = 2 * payload_bytes
+        with ArchiveReader(archive) as reader:
+            reader.load_into_module(
+                initialized, names=["shared"], max_journal_bytes=journal_budget
+            )
+        assert initialized.features is initialized.shared is destination
+        assert (
+            destination.data_ptr() == pointer and destination.stride() == stride
+        )
+        torch.testing.assert_close(
+            destination, expected.features, rtol=0, atol=0
+        )
+
         fresh = _model("meta")
         with ArchiveReader(archive) as reader:
             reader.load_into_module(fresh, max_journal_bytes=0)
@@ -73,6 +88,7 @@ def main():
                     "logical_bytes_per_registration": payload_bytes,
                     "archive_bytes": archive.stat().st_size,
                     "streaming_reader_materialization_limit_bytes": STORAGE_LIMIT,
+                    "selective_update_journal_budget_bytes": journal_budget,
                     "fresh_meta_journal_budget_bytes": 0,
                     "existing_channels_last_storage_preserved": True,
                     "existing_and_fresh_ties_preserved": True,

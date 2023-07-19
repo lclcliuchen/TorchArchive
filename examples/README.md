@@ -128,6 +128,7 @@ python examples/streaming_module_restore.py
 
 The script restores weights larger than its whole-tensor materialization limit
 into an initialized CPU module. A verified streaming load preserves its
-channels-last layout, storage pointer, and tied buffers. A separate meta
-module uses the same archive and hydrates tied channels-last CPU allocations
-under a zero-byte journal budget.
+channels-last layout, storage pointer, and tied buffers. A selective update
+then updates the same allocation under an explicit journal limit. A separate
+meta module uses the same archive and hydrates tied channels-last CPU
+allocations under a zero-byte journal budget.
