@@ -62,7 +62,9 @@ authenticated framing before replacing the destination.
 Use `read_into` to reuse caller-allocated storage. The CPU destination must
 match the archived shape and dtype and use a contiguous, channels-last, or
 channels-last-3D memory format. Views with those layouts can use separate
-slices of a larger allocation.
+slices of a larger allocation. The dtype matches by default. Set
+`dtype_policy="floating"` to convert supported real floating-point dtypes
+in bounded blocks. The journal budget uses the destination tensor's size.
 
 ```python
 import torch

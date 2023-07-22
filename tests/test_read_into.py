@@ -255,3 +255,77 @@ def test_read_into_channels_last_cpu_keeps_original_layout_and_storage(
     assert result is destination
     assert destination.data_ptr() == pointer and destination.stride() == stride
     torch.testing.assert_close(destination, source, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("transactional", [True, False])
+@pytest.mark.parametrize("target_dtype", [torch.float16, torch.bfloat16])
+def test_float_downcast_into_existing_storage_uses_target_journal_budget(
+    tmp_path, monkeypatch, transactional, target_dtype
+):
+    from tensorizer import archive as implementation
+
+    path = tmp_path / "weights.tza"
+    values = torch.linspace(-3, 4, CHUNK_BYTES // 4 + 17, dtype=torch.float32)
+    save_state_dict({"weight": values}, path)
+    expected = values.to(target_dtype)
+    arena = torch.full((values.numel() + 5,), -11, dtype=target_dtype)
+    destination = arena[2:-3]
+    pointer = destination.data_ptr()
+
+    def no_raw_copy(*_args, **_kwargs):
+        pytest.fail("A dtype conversion must transform the archived values")
+
+    monkeypatch.setattr(implementation, "_read_raw_output", no_raw_copy)
+    with ArchiveReader(path, max_tensor_bytes=1) as reader:
+        with pytest.raises(ArchiveError, match="dtype differs"):
+            reader.read_into("weight", destination)
+        if transactional:
+            with pytest.raises(ArchiveError, match="journal bytes"):
+                reader.read_into(
+                    "weight",
+                    destination,
+                    dtype_policy="floating",
+                    max_journal_bytes=2 * destination.nbytes - 1,
+                )
+            assert torch.all(arena == -11)
+        assert (
+            reader.read_into(
+                "weight",
+                destination,
+                dtype_policy="floating",
+                transactional=transactional,
+                max_journal_bytes=(
+                    2 * destination.nbytes if transactional else 0
+                ),
+            )
+            is destination
+        )
+    assert destination.data_ptr() == pointer
+    assert torch.equal(destination, expected)
+    assert torch.all(arena[:2] == -11) and torch.all(arena[-3:] == -11)
+
+
+def test_float_policy_rejects_integer_and_complex_conversion_before_reads(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "unsupported.tza"
+    values = {
+        "integer": torch.arange(7, dtype=torch.int32),
+        "complex": torch.ones(7, dtype=torch.complex64),
+    }
+    save_state_dict(values, path)
+    with ArchiveReader(path) as reader:
+
+        def no_payload(*_args, **_kwargs):
+            pytest.fail("Invalid dtype conversion started reading")
+
+        monkeypatch.setattr(reader, "iter_bytes", no_payload)
+        for name in values:
+            with pytest.raises(ArchiveError, match="dtype differs"):
+                reader.read_into(name, torch.zeros(7), dtype_policy="floating")
+        with pytest.raises(ValueError, match="dtype policy"):
+            reader.read_into(
+                "integer",
+                torch.zeros(7, dtype=torch.int32),
+                dtype_policy="unsafe",
+            )

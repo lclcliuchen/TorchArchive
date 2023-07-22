@@ -267,6 +267,7 @@ class DeltaArchiveReader(Mapping):
         destination,
         *,
         transactional=True,
+        dtype_policy="exact",
         journal_dir=None,
         max_journal_bytes=None,
     ):
@@ -280,6 +281,7 @@ class DeltaArchiveReader(Mapping):
                 name,
                 destination,
                 transactional=transactional,
+                dtype_policy=dtype_policy,
                 journal_dir=journal_dir,
                 max_journal_bytes=max_journal_bytes,
             )

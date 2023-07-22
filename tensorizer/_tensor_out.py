@@ -10,16 +10,17 @@ from ._module_select import (
     _channel_last_format,
     _check_journal_budget,
     _copy_cpu_blocks,
+    _dtype_matches,
     _Journal,
     _original_chunks,
     _raw_view,
     _signature,
     _value_chunks,
 )
-from .format import ArchiveError
+from .format import DTYPES, ArchiveError
 
 
-def _check_destination(destination, info):
+def _check_destination(destination, info, dtype_policy):
     if (
         type(destination) not in (torch.Tensor, torch.nn.Parameter)
         or torch.nn.parameter.is_lazy(destination)
@@ -39,9 +40,12 @@ def _check_destination(destination, info):
         raise ArchiveError(
             "Tensor destination must be a writable CPU tensor in a supported contiguous memory format"
         )
+    archived_dtype = getattr(torch, info.dtype, None)
     if (
         tuple(destination.shape) != info.shape
-        or str(destination.dtype).removeprefix("torch.") != info.dtype
+        or not isinstance(archived_dtype, torch.dtype)
+        or str(destination.dtype).removeprefix("torch.") not in DTYPES
+        or not _dtype_matches(archived_dtype, destination.dtype, dtype_policy)
     ):
         raise ArchiveError(
             f"Tensor destination shape or dtype differs from {info.name!r}"
@@ -59,26 +63,32 @@ def read_into(
     destination,
     *,
     transactional=True,
+    dtype_policy="exact",
     journal_dir=None,
     max_journal_bytes=None,
     read_raw=None,
 ):
     if type(transactional) is not bool:
         raise TypeError("transactional must be a boolean")
+    if dtype_policy not in ("exact", "floating"):
+        raise ValueError("Tensor dtype policy must be 'exact' or 'floating'")
     info = reader.info(name)
-    _check_destination(destination, info)
+    _check_destination(destination, info, dtype_policy)
+    nbytes = destination.numel() * destination.element_size()
     _check_journal_budget(
         max_journal_bytes,
-        info.nbytes if transactional else 0,
+        nbytes if transactional else 0,
         transactional and reader._encrypted,
         operation="Tensor read",
     )
     with torch.inference_mode(False), torch.no_grad():
         if transactional:
-            _write_with_rollback(
-                reader, name, destination, info.nbytes, journal_dir
-            )
-        elif read_raw is not None and destination.is_contiguous():
+            _write_with_rollback(reader, name, destination, nbytes, journal_dir)
+        elif (
+            read_raw is not None
+            and destination.is_contiguous()
+            and destination.dtype == getattr(torch, info.dtype)
+        ):
             target = _raw_view(destination)
             try:
                 read_raw(target.numpy())

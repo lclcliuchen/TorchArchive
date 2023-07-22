@@ -145,6 +145,14 @@ def _channel_last_format(tensor):
     return None
 
 
+def _dtype_matches(archived, destination, policy):
+    return archived == destination or (
+        policy == "floating"
+        and archived.is_floating_point
+        and destination.is_floating_point
+    )
+
+
 def _validate_tensor(reader, slot, name, dtype_policy):
     tensor = slot.tensor
     if (
@@ -177,12 +185,7 @@ def _validate_tensor(reader, slot, name, dtype_policy):
         raise ArchiveError(
             f"This PyTorch build does not support dtype {info.dtype!r}"
         )
-    floating = (
-        dtype_policy == "floating"
-        and archived_dtype.is_floating_point
-        and tensor.dtype.is_floating_point
-    )
-    if tensor.dtype != archived_dtype and not floating:
+    if not _dtype_matches(archived_dtype, tensor.dtype, dtype_policy):
         raise ArchiveError(
             f"Module tensor {name!r} dtype differs under the {dtype_policy!r} policy"
         )
