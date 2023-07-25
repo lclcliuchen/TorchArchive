@@ -103,8 +103,9 @@ The script fills a 4 MiB slice of a larger CPU allocation. It checks that a
 transactional read rejects an undersized journal budget before changing the
 destination. It also attempts a direct read of a damaged copy, catches the
 checksum error, refills the same storage from the healthy archive, and checks
-the neighboring values. Its journal budgets and timings are for the generated
-local fixture.
+the neighboring values. It also converts the same float32 payload into a
+preallocated float16 tensor under the smaller destination-based budget.
+Reported journal budgets and timings describe the local fixture.
 
 ## Resume a replica and refresh a matched archive
 

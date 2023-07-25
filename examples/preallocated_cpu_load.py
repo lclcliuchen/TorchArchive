@@ -18,7 +18,7 @@ from tensorizer import (
 
 def main():
     torch.set_num_threads(1)
-    expected = torch.arange(1 << 20, dtype=torch.float32)
+    expected = torch.linspace(-1.0, 1.0, 1 << 20, dtype=torch.float32)
     arena = torch.full((expected.numel() + 2,), -1.0)
     destination = arena[1:-1]
     pointer = destination.data_ptr()
@@ -83,6 +83,20 @@ def main():
             )
             direct_ms = (perf_counter() - start) * 1000
 
+        half = torch.empty_like(expected, dtype=torch.float16)
+        half_budget = 2 * half.nbytes
+        with ArchiveReader(source, max_tensor_bytes=1) as archive:
+            archive.read_into(
+                "weight",
+                half,
+                dtype_policy="floating",
+                journal_dir=journal_dir,
+                max_journal_bytes=half_budget,
+            )
+        torch.testing.assert_close(
+            half, expected.to(torch.float16), rtol=0, atol=0
+        )
+
         assert destination.data_ptr() == pointer
         assert torch.equal(destination, expected)
         assert arena[0].item() == arena[-1].item() == -1
@@ -94,6 +108,8 @@ def main():
                     "payload_bytes": expected.nbytes,
                     "rollback_journal_budget_bytes": rollback_budget,
                     "direct_journal_budget_bytes": 0,
+                    "float16_destination_bytes": half.nbytes,
+                    "float16_journal_budget_bytes": half_budget,
                     "transactional_read_ms": round(rollback_ms, 3),
                     "direct_read_ms": round(direct_ms, 3),
                     "math_threads": torch.get_num_threads(),
