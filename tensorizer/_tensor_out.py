@@ -2,7 +2,9 @@
 
 import os
 import tempfile
+from collections.abc import Mapping
 from contextlib import closing
+from itertools import pairwise
 
 import torch
 
@@ -70,8 +72,7 @@ def read_into(
 ):
     if type(transactional) is not bool:
         raise TypeError("transactional must be a boolean")
-    if dtype_policy not in ("exact", "floating"):
-        raise ValueError("Tensor dtype policy must be 'exact' or 'floating'")
+    _check_dtype_policy(dtype_policy)
     info = reader.info(name)
     _check_destination(destination, info, dtype_policy)
     nbytes = destination.numel() * destination.element_size()
@@ -83,7 +84,9 @@ def read_into(
     )
     with torch.inference_mode(False), torch.no_grad():
         if transactional:
-            _write_with_rollback(reader, name, destination, nbytes, journal_dir)
+            _write_with_rollback(
+                reader, [(name, destination, nbytes)], journal_dir
+            )
         elif (
             read_raw is not None
             and destination.is_contiguous()
@@ -112,30 +115,92 @@ def _increment_version(destination, raw):
         increment(destination)
 
 
-def _write_with_rollback(reader, name, destination, nbytes, journal_dir):
-    signature = _signature(destination)
+def _check_dtype_policy(dtype_policy):
+    if dtype_policy not in ("exact", "floating"):
+        raise ValueError("Tensor dtype policy must be 'exact' or 'floating'")
+
+
+def read_into_many(
+    reader,
+    destinations,
+    *,
+    dtype_policy="exact",
+    journal_dir=None,
+    max_journal_bytes=None,
+):
+    if not isinstance(destinations, Mapping):
+        raise TypeError("Tensor destinations must map names to CPU tensors")
+    _check_dtype_policy(dtype_policy)
+    targets, ranges = [], []
+    for name, destination in destinations.items():
+        _check_destination(destination, reader.info(name), dtype_policy)
+        nbytes = destination.numel() * destination.element_size()
+        targets.append((name, destination, nbytes))
+        if nbytes:
+            start = destination.data_ptr()
+            ranges.append((start, start + nbytes, name))
+    ranges.sort(key=lambda span: span[0])
+    for (_, end, left), (start, _, right) in pairwise(ranges):
+        if start < end:
+            raise ArchiveError(
+                f"Tensor destinations {left!r} and {right!r} overlap"
+            )
+    _check_journal_budget(
+        max_journal_bytes,
+        sum(nbytes for _, _, nbytes in targets),
+        bool(targets) and reader._encrypted,
+        operation="Batch tensor read",
+    )
+    if targets:
+        with torch.inference_mode(False), torch.no_grad():
+            _write_with_rollback(reader, targets, journal_dir)
+    return destinations
+
+
+def _write_with_rollback(reader, targets, journal_dir):
+    signatures = [_signature(destination) for _, destination, _ in targets]
+
+    def check_destinations():
+        for (_, destination, _), signature in zip(targets, signatures):
+            if _signature(destination) != signature:
+                raise ArchiveError(
+                    "Tensor destination changed during archive read"
+                )
+
     key = os.urandom(32) if reader._encrypted else None
     with (
         tempfile.TemporaryFile(dir=journal_dir) as prepared_file,
         tempfile.TemporaryFile(dir=journal_dir) as undo_file,
     ):
         prepared, undo = _Journal(prepared_file, key), _Journal(undo_file, key)
-        with closing(_destination_chunks(reader, name, destination)) as chunks:
-            candidate = prepared.put(chunks, nbytes)
+        candidates, originals = [], []
+        for name, destination, nbytes in targets:
+            with closing(
+                _destination_chunks(reader, name, destination)
+            ) as chunks:
+                candidates.append(prepared.put(chunks, nbytes))
         prepared.seal()
-        if _signature(destination) != signature:
-            raise ArchiveError("Tensor destination changed during archive read")
-        original = undo.put(_original_chunks(destination), nbytes)
+        check_destinations()
+        for _, destination, nbytes in targets:
+            originals.append(undo.put(_original_chunks(destination), nbytes))
         undo.seal()
-        if _signature(destination) != signature:
-            raise ArchiveError("Tensor destination changed during archive read")
+        check_destinations()
+        touched = []
         try:
-            _copy_cpu_blocks(destination, prepared.chunks(candidate))
+            for (_, destination, _), candidate, original in zip(
+                targets, candidates, originals
+            ):
+                touched.append((destination, original))
+                _copy_cpu_blocks(destination, prepared.chunks(candidate))
         except BaseException as error:
-            try:
-                _copy_cpu_blocks(destination, undo.chunks(original))
-            except Exception:
+            rollback_failed = False
+            for destination, original in reversed(touched):
+                try:
+                    _copy_cpu_blocks(destination, undo.chunks(original))
+                except Exception:
+                    rollback_failed = True
+            if rollback_failed:
                 raise ArchiveError(
-                    "Tensor read failed and the destination could not be rolled back"
+                    "Tensor read failed and a destination could not be rolled back"
                 ) from error
             raise

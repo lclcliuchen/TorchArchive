@@ -43,6 +43,7 @@ from ._ranges import MAX_RANGE_BYTES, RangeFile
 from ._redis import open_redis_archive, put_verified_redis_archive
 from ._s3 import S3RangeFile
 from ._tensor_out import read_into as _read_into
+from ._tensor_out import read_into_many as _read_into_many
 from .format import (
     CODECS,
     DTYPES,
@@ -857,6 +858,26 @@ class ArchiveReader(Mapping):
                     if transactional is False
                     else None
                 ),
+            )
+
+    def read_into_many(
+        self,
+        destinations,
+        *,
+        dtype_policy="exact",
+        journal_dir=None,
+        max_journal_bytes=None,
+    ):
+        """Transactionally load named tensors into nonoverlapping CPU buffers."""
+        with self._lock:
+            if self._file.closed:
+                raise ValueError("Archive reader is closed")
+            return _read_into_many(
+                self,
+                destinations,
+                dtype_policy=dtype_policy,
+                journal_dir=journal_dir,
+                max_journal_bytes=max_journal_bytes,
             )
 
     def _read_tensor(self, name, chunks, *, read_raw=None):
