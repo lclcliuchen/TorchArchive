@@ -623,3 +623,46 @@ def test_structured_checkpoint_http_metadata_budget_and_truncated_storage(
             endpoint.url, output, http=True, paths=[("model",)]
         )
     assert output.read_bytes() == b"unchanged prior export"
+
+
+def test_batch_preallocated_http_read_coalesces_ranges_and_verifies_all_outputs(
+    tmp_path, endpoint
+):
+    path = tmp_path / "batch.tza"
+    first = torch.arange(0, 1500, dtype=torch.int16)
+    middle = torch.arange(0, 1700, dtype=torch.int16)
+    last = torch.arange(0, 2000, dtype=torch.int16)
+    skipped = torch.full((MAX_RANGE_BYTES + 1,), 7, dtype=torch.uint8)
+    values = {"first": first, "middle": middle, "last": last}
+    save_state_dict({**values, "skipped": skipped}, path)
+    endpoint.archive = path.read_bytes()
+    output = {name: torch.zeros_like(values[name]) for name in reversed(values)}
+    with ArchiveReader(endpoint.url, http=True, max_tensor_bytes=1) as reader:
+        before = len(endpoint.requests)
+        for name, target in output.items():
+            reader.read_into(name, target)
+        sequential = endpoint.requests[before:]
+        for target in output.values():
+            target.fill_(-1)
+        before = len(endpoint.requests)
+        reader.read_into_many(output)
+        batched = endpoint.requests[before:]
+        assert len(sequential) == 3 and len(batched) == 1
+        assert {match for _, _, match, *_ in batched} == {endpoint.etag}
+        assert batched[0][:2] == (
+            reader.info("first").offset,
+            reader.info("skipped").offset - 1,
+        )
+        assert sum(stop - start + 1 for start, stop, *_ in sequential) == (
+            batched[0][1] - batched[0][0] + 1
+        )
+        assert all(
+            torch.equal(output[name], value) for name, value in values.items()
+        )
+
+        endpoint.etag = '"batch-v2"'
+        with pytest.raises(IntegrityError, match="changed"):
+            reader.read_into_many(output)
+        assert all(
+            torch.equal(output[name], value) for name, value in values.items()
+        )

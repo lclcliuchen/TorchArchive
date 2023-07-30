@@ -869,6 +869,11 @@ class ArchiveReader(Mapping):
         max_journal_bytes=None,
     ):
         """Transactionally load named tensors into nonoverlapping CPU buffers."""
+
+        def visit_payloads(names, visit):
+            ordered = sorted(names, key=lambda name: self.info(name).offset)
+            self._visit_module_payloads(ordered, visit)
+
         with self._lock:
             if self._file.closed:
                 raise ValueError("Archive reader is closed")
@@ -878,6 +883,7 @@ class ArchiveReader(Mapping):
                 dtype_policy=dtype_policy,
                 journal_dir=journal_dir,
                 max_journal_bytes=max_journal_bytes,
+                visit_payloads=visit_payloads,
             )
 
     def _read_tensor(self, name, chunks, *, read_raw=None):

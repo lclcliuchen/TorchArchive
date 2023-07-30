@@ -127,6 +127,7 @@ def read_into_many(
     dtype_policy="exact",
     journal_dir=None,
     max_journal_bytes=None,
+    visit_payloads=None,
 ):
     if not isinstance(destinations, Mapping):
         raise TypeError("Tensor destinations must map names to CPU tensors")
@@ -153,11 +154,13 @@ def read_into_many(
     )
     if targets:
         with torch.inference_mode(False), torch.no_grad():
-            _write_with_rollback(reader, targets, journal_dir)
+            _write_with_rollback(
+                reader, targets, journal_dir, visit_payloads=visit_payloads
+            )
     return destinations
 
 
-def _write_with_rollback(reader, targets, journal_dir):
+def _write_with_rollback(reader, targets, journal_dir, *, visit_payloads=None):
     signatures = [_signature(destination) for _, destination, _ in targets]
 
     def check_destinations():
@@ -173,12 +176,23 @@ def _write_with_rollback(reader, targets, journal_dir):
         tempfile.TemporaryFile(dir=journal_dir) as undo_file,
     ):
         prepared, undo = _Journal(prepared_file, key), _Journal(undo_file, key)
-        candidates, originals = [], []
-        for name, destination, nbytes in targets:
+        candidates, originals = {}, []
+        outputs = {
+            name: (destination, nbytes) for name, destination, nbytes in targets
+        }
+
+        def stage(source, name):
+            destination, nbytes = outputs[name]
             with closing(
-                _destination_chunks(reader, name, destination)
+                _destination_chunks(source, name, destination)
             ) as chunks:
-                candidates.append(prepared.put(chunks, nbytes))
+                candidates[name] = prepared.put(chunks, nbytes)
+
+        if visit_payloads is None:
+            for name in outputs:
+                stage(reader, name)
+        else:
+            visit_payloads(tuple(outputs), stage)
         prepared.seal()
         check_destinations()
         for _, destination, nbytes in targets:
@@ -187,11 +201,9 @@ def _write_with_rollback(reader, targets, journal_dir):
         check_destinations()
         touched = []
         try:
-            for (_, destination, _), candidate, original in zip(
-                targets, candidates, originals
-            ):
+            for (name, destination, _), original in zip(targets, originals):
                 touched.append((destination, original))
-                _copy_cpu_blocks(destination, prepared.chunks(candidate))
+                _copy_cpu_blocks(destination, prepared.chunks(candidates[name]))
         except BaseException as error:
             rollback_failed = False
             for destination, original in reversed(touched):
