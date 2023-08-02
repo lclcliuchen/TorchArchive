@@ -22,6 +22,7 @@ from ._module_select import load_into_module as _load_into_module
 from ._prefetch import MAX_PREFETCH_WORKERS
 from ._shard_prefetch import iter_prefetched_shards, visit_prefetched_shards
 from ._tensor_out import read_into as _read_into
+from ._tensor_out import read_into_many as _read_into_many
 from .archive import (
     CHUNK_BYTES,
     DEFAULT_MAX_TENSOR_BYTES,
@@ -626,6 +627,32 @@ class ShardedArchiveReader(Mapping):
                 max_journal_bytes=max_journal_bytes,
             )
 
+    def read_into_many(
+        self,
+        destinations,
+        *,
+        dtype_policy="exact",
+        journal_dir=None,
+        max_journal_bytes=None,
+    ):
+        """Stage batches across selected shards before filling CPU buffers."""
+
+        def visit_payloads(names, visit):
+            ordered = sorted(names, key=lambda name: self.info(name).shard)
+            self._visit_module_payloads(ordered, visit)
+
+        with self._lock:
+            if self._closed:
+                raise ValueError("Sharded archive reader is closed")
+            return _read_into_many(
+                self,
+                destinations,
+                dtype_policy=dtype_policy,
+                journal_dir=journal_dir,
+                max_journal_bytes=max_journal_bytes,
+                visit_payloads=visit_payloads,
+            )
+
     def iter_bytes(self, name, *, chunk_bytes=CHUNK_BYTES):
         """Stream a tensor directly from its verified shard."""
         with self._open(self.info(name).shard) as archive:
@@ -788,7 +815,7 @@ class ShardedArchiveReader(Mapping):
         return state
 
     def _visit_module_payloads(self, names, visit, *, decode_workers=1):
-        # Selection arrives in manifest order, so each admitted shard opens once.
+        # The caller groups names by shard so each admitted shard opens once.
         groups = self._groups(names)
         if self._prefetch_workers > 1 and names:
 

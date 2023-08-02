@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from tensorizer import (
+    ArchiveReader,
     IntegrityError,
     RemoteSafetensorsIndexReader,
     RemoteShardedArchiveReader,
@@ -13,7 +14,7 @@ from tensorizer import (
     split_archive,
 )
 from test_remote_shard_ranges import _checkpoint
-from test_remote_shards import _endpoint
+from test_remote_shards import _endpoint, _fixture
 from test_safetensors_remote import FIRST, THIRD, _extent, _parts
 from test_safetensors_remote import official_checkpoint as _official_checkpoint
 from test_safetensors_remote import storage_server as _storage_server
@@ -120,3 +121,68 @@ def test_safetensors_read_into_checks_pinned_digest_before_mutating_buffer(
         with pytest.raises(IntegrityError, match="SHA-256"):
             source.read_into("weight", result)
         assert torch.equal(result, torch.full_like(weight, -11))
+
+
+def test_batch_shard_selection_opens_each_required_shard_once(
+    tmp_path, monkeypatch
+):
+    manifest, _, values = _fixture(tmp_path)
+    output = {
+        name: torch.zeros_like(values[name])
+        for name in ("left", "right", "scalar")
+    }
+    with ShardedArchiveReader(manifest, max_tensor_bytes=1) as source:
+        expected_shards = {source.info(name).shard for name in output}
+        sentinels = source.info("big").shard
+        observed = []
+        open_shard = source._open
+
+        def track_shard(filename, **kwargs):
+            observed.append(filename)
+            return open_shard(filename, **kwargs)
+
+        monkeypatch.setattr(source, "_open", track_shard)
+        assert source.read_into_many(output) is output
+        assert len(observed) == len(expected_shards) == 2
+        assert set(observed) == expected_shards and sentinels not in observed
+    assert all(
+        torch.equal(result, values[name]) for name, result in output.items()
+    )
+
+
+def test_http_batch_shard_corruption_keeps_all_cpu_buffers_unchanged(tmp_path):
+    manifest, files, values = _fixture(tmp_path)
+    anchor = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    with ArchiveReader(files[-1]) as last:
+        offset = last.info("right").offset
+    output = {
+        name: torch.zeros_like(values[name])
+        for name in ("right", "scalar", "left")
+    }
+    with _endpoint(manifest, files) as (origin, paths, data, _, requests):
+        with RemoteShardedArchiveReader(
+            origin + paths[0],
+            http=True,
+            expected_manifest_sha256=anchor,
+            range_only=True,
+            max_tensor_bytes=1,
+        ) as source:
+            original = data[paths[-1]]
+            corrupted = bytearray(original)
+            corrupted[offset] ^= 1
+            data[paths[-1]] = bytes(corrupted)
+            with pytest.raises(IntegrityError, match="right"):
+                source.read_into_many(output)
+            assert all(
+                torch.count_nonzero(value) == 0 for value in output.values()
+            )
+            assert {entry[1] for entry in requests} == {
+                paths[0],
+                paths[1],
+                paths[3],
+            }
+            data[paths[-1]] = original
+            source.read_into_many(output)
+    assert all(
+        torch.equal(result, values[name]) for name, result in output.items()
+    )
