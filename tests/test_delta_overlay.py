@@ -677,3 +677,43 @@ def test_overlay_full_module_restore_validates_entire_state_before_writes(
         with pytest.raises(IntegrityError, match="added.*SHA-256"):
             reader.restore_module(target, streaming=True)
     assert all(torch.all(value == -4) for value in target.state_dict().values())
+
+
+def test_batch_overlay_loads_inherited_and_changed_cpu_buffers(tmp_path):
+    base, delta, _, values = _checkpoint(tmp_path / "inputs", large=True)
+    output = {
+        name: torch.zeros_like(values[name])
+        for name in ("large", "change", "same", "added")
+    }
+    pointers = {name: value.data_ptr() for name, value in output.items()}
+    with DeltaArchiveReader(base, delta, max_tensor_bytes=1) as reader:
+        assert reader.read_into_many(output) is output
+    assert all(
+        value.data_ptr() == pointers[name] for name, value in output.items()
+    )
+    assert all(value.equal(values[name]) for name, value in output.items())
+
+
+def test_batch_overlay_validates_sources_again_before_publishing(
+    tmp_path, monkeypatch
+):
+    base, delta, _, values = _checkpoint(tmp_path / "inputs")
+    output = {
+        name: torch.full_like(values[name], -1)
+        for name in ("same", "change", "added")
+    }
+    with DeltaArchiveReader(base, delta, max_tensor_bytes=1) as reader:
+        delta_source = reader._sources["added"]
+        original = delta_source.iter_bytes
+
+        def revise_base_after_last_payload(name):
+            yield from original(name)
+            if name == "added":
+                _damage(base, "same")
+
+        monkeypatch.setattr(
+            delta_source, "iter_bytes", revise_base_after_last_payload
+        )
+        with pytest.raises(IntegrityError, match="changed"):
+            reader.read_into_many(output)
+    assert all(torch.all(value == -1) for value in output.values())

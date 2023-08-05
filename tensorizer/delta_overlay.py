@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from ._http import DEFAULT_HTTP_TIMEOUT
 from ._module_select import load_into_module as _load_into_module
 from ._tensor_out import read_into as _read_into
+from ._tensor_out import read_into_many as _read_into_many
 from .archive import (
     CHUNK_BYTES,
     DEFAULT_MAX_TENSOR_BYTES,
@@ -284,6 +285,39 @@ class DeltaArchiveReader(Mapping):
                 dtype_policy=dtype_policy,
                 journal_dir=journal_dir,
                 max_journal_bytes=max_journal_bytes,
+            )
+
+    def read_into_many(
+        self,
+        destinations,
+        *,
+        dtype_policy="exact",
+        journal_dir=None,
+        max_journal_bytes=None,
+    ):
+        """Stage final-state payloads across delta layers before filling buffers."""
+
+        def visit_payloads(names, visit):
+            groups = {}
+            for name in names:
+                groups.setdefault(id(self._sources[name]), []).append(name)
+            ordered = chain.from_iterable(
+                sorted(group, key=lambda name: self.info(name).offset)
+                for group in groups.values()
+            )
+            self._visit(ordered, visit)
+
+        with self._lock:
+            if self._closed:
+                raise ValueError("Delta overlay reader is closed")
+            self._verify_revisions()
+            return _read_into_many(
+                self,
+                destinations,
+                dtype_policy=dtype_policy,
+                journal_dir=journal_dir,
+                max_journal_bytes=max_journal_bytes,
+                visit_payloads=visit_payloads,
             )
 
     def iter_bytes(self, name, *, chunk_bytes=CHUNK_BYTES, verify=True):
