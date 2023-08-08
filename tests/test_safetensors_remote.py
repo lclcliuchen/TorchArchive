@@ -858,3 +858,92 @@ def test_http_byte_iterator_bounds_payload_and_rechecks_changed_etag(
         storage_server.objects[FIRST].etag = '"later-etag"'
         with pytest.raises(IntegrityError, match="changed"):
             next(reader.iter_bytes("weight", chunk_bytes=12))
+
+
+@pytest.mark.parametrize("s3", [False, True])
+def test_batch_safetensors_restores_only_selected_pinned_bytes(
+    storage_server, official_checkpoint, s3
+):
+    values, _, anchor = official_checkpoint
+    names = ("bias", "auxiliary", "weight")
+    digests = {
+        name: hashlib.sha256(
+            values[name].reshape(-1).view(torch.uint8).numpy().tobytes()
+        ).hexdigest()
+        for name in names
+    }
+    options = {"http": True}
+    location = storage_server.index
+    client = None
+    if s3:
+        boto3 = pytest.importorskip("boto3")
+        config = pytest.importorskip("botocore.config")
+        client = boto3.client(
+            "s3",
+            region_name="us-east-1",
+            aws_access_key_id="fixture-only",
+            aws_secret_access_key="fixture-only",
+            endpoint_url=storage_server.url,
+            config=config.Config(
+                s3={"addressing_style": "path"},
+                proxies={},
+                retries={"total_max_attempts": 1},
+            ),
+        )
+        location = (
+            f"s3://fixture-bucket/checkpoint/{INDEX_NAME}?versionId=manifest-v1"
+        )
+        options = {"s3": True, "s3_client": client}
+    destinations = {name: torch.full_like(values[name], -9) for name in names}
+    try:
+        with RemoteSafetensorsIndexReader(
+            location,
+            expected_index_sha256=anchor,
+            tensor_sha256=digests,
+            max_tensor_bytes=1,
+            max_selection_bytes=1,
+            **options,
+        ) as reader:
+            for name in names:
+                reader.info(name)
+            storage_server.requests.clear()
+            assert reader.read_into_many(destinations) is destinations
+            for name in names:
+                assert torch.equal(destinations[name], values[name])
+            for member, selected in (
+                (FIRST, ("weight", "bias")),
+                (SECOND, ("auxiliary",)),
+            ):
+                obj = storage_server.objects[member]
+                extents = [_extent(obj.data, name) for name in selected]
+                start = min(begin for begin, _ in extents)
+                stop = max(end for _, end in extents)
+                ranges = [
+                    (begin, end, query, condition)
+                    for begin, end, query, condition in _parts(
+                        storage_server, member
+                    )
+                    if begin >= start
+                ]
+                ((low, high, query, condition),) = ranges
+                assert (low, high + 1) == (start, stop)
+                assert condition == obj.etag
+                if s3:
+                    assert parse_qs(query) == {"versionId": [obj.version]}
+            assert not _parts(storage_server, THIRD)
+
+            corrupted = storage_server.objects[SECOND]
+            bytes_ = bytearray(corrupted.data)
+            start, _ = _extent(bytes_, "auxiliary")
+            bytes_[start] ^= 1
+            corrupted.data = bytes(bytes_)
+            for target in destinations.values():
+                target.fill_(-9)
+            with pytest.raises(IntegrityError, match="auxiliary.*SHA-256"):
+                reader.read_into_many(destinations)
+            assert all(
+                torch.all(value == -9) for value in destinations.values()
+            )
+    finally:
+        if client is not None:
+            client.close()

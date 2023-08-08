@@ -20,6 +20,7 @@ from ._module_select import load_into_module as _load_into_module
 from ._ranges import MAX_RANGE_BYTES, RangeFile, strong_etag
 from ._s3 import S3RangeFile, _open_s3_client
 from ._tensor_out import read_into as _read_into
+from ._tensor_out import read_into_many as _read_into_many
 from .archive import (
     CHUNK_BYTES,
     DEFAULT_MAX_TENSOR_BYTES,
@@ -94,19 +95,19 @@ class _TensorInfo:
 
 
 @dataclass(slots=True)
-class _ModulePayload:
+class _TensorPayload:
     reader: "RemoteSafetensorsIndexReader"
     file: RangeFile
     shard: _RemoteShard
-    aliases: dict[str, str]
-    digests: dict[str, bytes]
+    aliases: dict[str, str] | None
+    digests: dict[str, bytes] | None
 
     def info(self, name):
         return self.reader.info(name)
 
     def iter_bytes(self, name):
         chunks = self.reader._tensor_chunks(self.file, self.shard, name)
-        representative = self.aliases.get(name)
+        representative = self.aliases.get(name) if self.aliases else None
         if representative is None:
             yield from chunks
             return
@@ -529,6 +530,27 @@ class RemoteSafetensorsIndexReader(Mapping):
                 max_journal_bytes=max_journal_bytes,
             )
 
+    def read_into_many(
+        self,
+        destinations,
+        *,
+        dtype_policy="exact",
+        journal_dir=None,
+        max_journal_bytes=None,
+    ):
+        """Stage selected Safetensors ranges before filling existing CPU buffers."""
+        with self._lock:
+            if self._resources is None:
+                raise ValueError("Remote Safetensors index reader is closed")
+            return _read_into_many(
+                self,
+                destinations,
+                dtype_policy=dtype_policy,
+                journal_dir=journal_dir,
+                max_journal_bytes=max_journal_bytes,
+                visit_payloads=self._visit_tensor_payloads,
+            )
+
     def iter_bytes(self, name, *, chunk_bytes=CHUNK_BYTES):
         """Yield bounded wire bytes. Exhaust the iterator to verify its digest."""
         chunk_bytes = _chunk_size(chunk_bytes)
@@ -641,6 +663,16 @@ class RemoteSafetensorsIndexReader(Mapping):
                         for name in group:
                             visit(file, shard, name)
 
+    def _visit_tensor_payloads(
+        self, names, visit, *, aliases=None, digests=None
+    ):
+        _, groups = self._select(names)
+
+        def stream(file, shard, name):
+            visit(_TensorPayload(self, file, shard, aliases, digests), name)
+
+        self._visit_tensors(groups, stream)
+
     def load_state_dict(self, names=None):
         """Read selected CPU tensors in caller order, bounded before allocation."""
         with self._lock:
@@ -700,14 +732,6 @@ class RemoteSafetensorsIndexReader(Mapping):
                             (name, group.names[0]) for name in group.names
                         )
 
-        def visit_payloads(selected, visit):
-            _, groups = self._select(selected)
-
-            def stream(file, shard, name):
-                visit(_ModulePayload(self, file, shard, aliases, digests), name)
-
-            self._visit_tensors(groups, stream)
-
         with self._lock:
             if self._resources is None:
                 raise ValueError("Remote Safetensors index reader is closed")
@@ -725,7 +749,11 @@ class RemoteSafetensorsIndexReader(Mapping):
                 allow_missing_tied=allow_missing_tied,
                 max_selection_bytes=self._selection_limit,
                 configure_payloads=configure_payloads,
-                visit_payloads=visit_payloads,
+                visit_payloads=partial(
+                    self._visit_tensor_payloads,
+                    aliases=aliases,
+                    digests=digests,
+                ),
             )
 
     def write_archive(
