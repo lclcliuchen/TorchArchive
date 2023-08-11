@@ -133,3 +133,14 @@ channels-last layout, storage pointer, and tied buffers. A selective update
 then updates the same allocation under an explicit journal limit. A separate
 meta module uses the same archive and hydrates tied channels-last CPU
 allocations under a zero-byte journal budget.
+
+## Restore a batch into one CPU arena
+
+```sh
+python examples/batch_buffer_restore.py
+```
+
+The example restores two tensors from separate shards into disjoint slices of
+a single float16 allocation. It caps journal space using the destination
+sizes, checks that a damaged later shard leaves both slices unchanged, and
+retries with the verified original archive.

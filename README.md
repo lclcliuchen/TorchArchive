@@ -103,6 +103,34 @@ payloads with a row-major destination, the file reads straight into destination
 storage and updates the shared PyTorch mutation counter. Channels-last
 destinations use bounded conversion blocks to place values in logical order.
 
+### Read a batch into existing CPU storage
+
+Use `read_into_many` with a mapping from tensor names to existing CPU
+tensors. Destinations can share a single allocation when their byte ranges
+are disjoint. The reader checks every selected payload before starting to
+write. If a copy fails, the already touched buffers are restored from the undo
+journal. The caller must keep destinations free of concurrent reads and writes
+during the operation.
+
+```python
+with ArchiveReader("linear.tza") as archive:
+    arena = torch.empty(4 * 3 + 4, dtype=torch.float16)
+    targets = {"weight": arena[:12].view(4, 3), "bias": arena[12:]}
+    archive.read_into_many(
+        targets,
+        dtype_policy="floating",
+        max_journal_bytes=2 * arena.nbytes,
+    )
+```
+
+The batch uses one pair of temporary files, sized to the sum of destination
+bytes plus any encrypted framing. Native HTTP and S3 readers can coalesce
+adjacent selected ranges. The same API is available for local and remote
+shards, delta overlays, and remote Safetensors indexes. To independently verify
+Safetensors payloads, supply expected tensor digests or a publication receipt.
+Run [the CPU arena example](examples/batch_buffer_restore.py) to see a
+two-shard restore and recovery from a damaged second shard.
+
 ### Restore directly into a CPU model
 
 An initialized CPU model can receive the archive directly. This uses at most
