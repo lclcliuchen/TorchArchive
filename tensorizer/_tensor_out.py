@@ -3,7 +3,7 @@
 import os
 import tempfile
 from collections.abc import Mapping
-from contextlib import closing
+from contextlib import ExitStack, closing
 from itertools import pairwise
 
 import torch
@@ -127,10 +127,13 @@ def read_into_many(
     dtype_policy="exact",
     journal_dir=None,
     max_journal_bytes=None,
+    stage_payloads=True,
     visit_payloads=None,
 ):
     if not isinstance(destinations, Mapping):
         raise TypeError("Tensor destinations must map names to CPU tensors")
+    if type(stage_payloads) is not bool:
+        raise TypeError("stage_payloads must be a boolean")
     _check_dtype_policy(dtype_policy)
     targets, ranges = [], []
     for name, destination in destinations.items():
@@ -151,17 +154,32 @@ def read_into_many(
         sum(nbytes for _, _, nbytes in targets),
         bool(targets) and reader._encrypted,
         operation="Batch tensor read",
+        files=2 if stage_payloads else 1,
     )
     if targets:
         with torch.inference_mode(False), torch.no_grad():
             _write_with_rollback(
-                reader, targets, journal_dir, visit_payloads=visit_payloads
+                reader,
+                targets,
+                journal_dir,
+                stage_payloads=stage_payloads,
+                visit_payloads=visit_payloads,
             )
     return destinations
 
 
-def _write_with_rollback(reader, targets, journal_dir, *, visit_payloads=None):
+def _write_with_rollback(
+    reader,
+    targets,
+    journal_dir,
+    *,
+    stage_payloads=True,
+    visit_payloads=None,
+):
     signatures = [_signature(destination) for _, destination, _ in targets]
+    outputs = {
+        name: (destination, nbytes) for name, destination, nbytes in targets
+    }
 
     def check_destinations():
         for (_, destination, _), signature in zip(targets, signatures):
@@ -170,40 +188,65 @@ def _write_with_rollback(reader, targets, journal_dir, *, visit_payloads=None):
                     "Tensor destination changed during archive read"
                 )
 
-    key = os.urandom(32) if reader._encrypted else None
-    with (
-        tempfile.TemporaryFile(dir=journal_dir) as prepared_file,
-        tempfile.TemporaryFile(dir=journal_dir) as undo_file,
-    ):
-        prepared, undo = _Journal(prepared_file, key), _Journal(undo_file, key)
-        candidates, originals = {}, []
-        outputs = {
-            name: (destination, nbytes) for name, destination, nbytes in targets
-        }
-
-        def stage(source, name):
-            destination, nbytes = outputs[name]
-            with closing(
-                _destination_chunks(source, name, destination)
-            ) as chunks:
-                candidates[name] = prepared.put(chunks, nbytes)
-
+    def visit_all(visit):
         if visit_payloads is None:
             for name in outputs:
-                stage(reader, name)
+                visit(reader, name)
         else:
-            visit_payloads(tuple(outputs), stage)
-        prepared.seal()
+            visit_payloads(tuple(outputs), visit)
+
+    key = os.urandom(32) if reader._encrypted else None
+    with ExitStack() as resources:
+
+        def open_journal():
+            file = resources.enter_context(
+                tempfile.TemporaryFile(dir=journal_dir)
+            )
+            return _Journal(file, key)
+
+        candidates = {}
+        if stage_payloads:
+            prepared = open_journal()
+
+            def stage(source, name):
+                destination, nbytes = outputs[name]
+                with closing(
+                    _destination_chunks(source, name, destination)
+                ) as chunks:
+                    candidates[name] = prepared.put(chunks, nbytes)
+
+            visit_all(stage)
+            prepared.seal()
+        else:
+            visit_all(lambda source, name: source._verify_tensor(name))
         check_destinations()
-        for _, destination, nbytes in targets:
-            originals.append(undo.put(_original_chunks(destination), nbytes))
+        undo = open_journal()
+        originals = {
+            name: undo.put(_original_chunks(destination), nbytes)
+            for name, destination, nbytes in targets
+        }
         undo.seal()
         check_destinations()
         touched = []
+
+        def write(name, chunks):
+            destination, _ = outputs[name]
+            touched.append((destination, originals[name]))
+            _copy_cpu_blocks(destination, chunks)
+
+        def replay(source, name):
+            destination, _ = outputs[name]
+            with closing(
+                _destination_chunks(source, name, destination)
+            ) as chunks:
+                write(name, chunks)
+
         try:
-            for (name, destination, _), original in zip(targets, originals):
-                touched.append((destination, original))
-                _copy_cpu_blocks(destination, prepared.chunks(candidates[name]))
+            if stage_payloads:
+                for name in outputs:
+                    write(name, prepared.chunks(candidates[name]))
+            else:
+                visit_all(replay)
         except BaseException as error:
             rollback_failed = False
             for destination, original in reversed(touched):

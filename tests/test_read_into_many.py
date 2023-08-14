@@ -193,3 +193,66 @@ def test_batch_detects_target_reassignment_during_staging(
             reader.read_into_many(output)
     assert torch.all(output["a"] == -4)
     assert torch.all(output["b"] == -8)
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_replay_batch_uses_one_destination_sized_undo_journal(
+    tmp_path, monkeypatch, encrypted
+):
+    if encrypted:
+        pytest.importorskip("cryptography")
+        from tensorizer._aead import _physical_size
+
+    path = tmp_path / "weights.tza"
+    values = {
+        "one": torch.linspace(-1, 1, steps=30),
+        "two": torch.linspace(-1, 1, steps=12).reshape(3, 4),
+    }
+    key = b"r" * 32 if encrypted else None
+    save_state_dict(values, path, encryption_key=key, compression="zlib")
+    targets = {
+        name: torch.full_like(value, -5, dtype=torch.float16)
+        for name, value in values.items()
+    }
+    required = sum(value.nbytes for value in targets.values())
+    if encrypted:
+        required = _physical_size(required)
+    created = []
+    open_temp = _tensor_out.tempfile.TemporaryFile
+    seal = _tensor_out._Journal.seal
+    sizes = []
+
+    def track_file(*args, **kwargs):
+        file = open_temp(*args, **kwargs)
+        created.append(file)
+        return file
+
+    def track_size(journal):
+        seal(journal)
+        sizes.append(os.fstat(journal.file.fileno()).st_size)
+
+    monkeypatch.setattr(_tensor_out.tempfile, "TemporaryFile", track_file)
+    monkeypatch.setattr(_tensor_out._Journal, "seal", track_size)
+    with ArchiveReader(path, max_tensor_bytes=1, encryption_key=key) as reader:
+        with pytest.raises(
+            ArchiveError, match=f"requires {required} journal bytes"
+        ):
+            reader.read_into_many(
+                targets,
+                stage_payloads=False,
+                dtype_policy="floating",
+                max_journal_bytes=required - 1,
+            )
+        assert not created
+        assert all(torch.all(value == -5) for value in targets.values())
+        reader.read_into_many(
+            targets,
+            stage_payloads=False,
+            dtype_policy="floating",
+            max_journal_bytes=required,
+        )
+    assert len(created) == 1 and created[0].closed
+    assert sizes == [required]
+    assert all(
+        targets[name].equal(value.half()) for name, value in values.items()
+    )

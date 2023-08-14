@@ -538,7 +538,7 @@ def _original_chunks(tensor):
         yield dense.reshape(-1).view(torch.uint8).numpy().tobytes()
 
 
-def _check_journal_budget(limit, nbytes, encrypted, *, operation):
+def _check_journal_budget(limit, nbytes, encrypted, *, operation, files=2):
     if limit is None:
         return
     if isinstance(limit, bool):
@@ -550,7 +550,7 @@ def _check_journal_budget(limit, nbytes, encrypted, *, operation):
         from ._aead import _physical_size
 
         nbytes = _physical_size(nbytes)
-    required = 2 * nbytes
+    required = files * nbytes
     if required > limit:
         raise ArchiveError(
             f"{operation} requires {required} journal bytes, exceeding the limit of {limit}"

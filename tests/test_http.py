@@ -666,3 +666,43 @@ def test_batch_preallocated_http_read_coalesces_ranges_and_verifies_all_outputs(
         assert all(
             torch.equal(output[name], value) for name, value in values.items()
         )
+
+
+def test_replayed_http_batch_rolls_back_after_late_second_pass_corruption(
+    tmp_path, endpoint, monkeypatch
+):
+    from tensorizer import _tensor_out
+
+    path = tmp_path / "replay.tza"
+    values = {
+        "first": torch.arange(203, dtype=torch.int16),
+        "second": torch.arange(405, dtype=torch.int16),
+    }
+    save_state_dict(values, path)
+    endpoint.archive = path.read_bytes()
+    outputs = {
+        name: torch.full_like(value, -1) for name, value in values.items()
+    }
+    copy = _tensor_out._copy_cpu_blocks
+    with ArchiveReader(endpoint.url, http=True) as reader:
+        endpoint.requests.clear()
+        body_start = reader.info("first").offset
+
+        def damage_replay(status, headers, payload):
+            if len(endpoint.requests) == 2:
+                return status, headers, payload[:-1] + bytes((payload[-1] ^ 1,))
+            return status, headers, payload
+
+        def observe(target, chunks):
+            if target is outputs["second"]:
+                assert torch.equal(outputs["first"], values["first"])
+            copy(target, chunks)
+
+        endpoint.reply = damage_replay
+        monkeypatch.setattr(_tensor_out, "_copy_cpu_blocks", observe)
+        with pytest.raises(IntegrityError, match="second.*SHA-256"):
+            reader.read_into_many(outputs, stage_payloads=False)
+        assert len(endpoint.requests) == 2
+        assert endpoint.requests[0] == endpoint.requests[1]
+        assert endpoint.requests[0][0] == body_start
+    assert all(torch.all(target == -1) for target in outputs.values())
