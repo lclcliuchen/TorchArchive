@@ -186,3 +186,50 @@ def test_http_batch_shard_corruption_keeps_all_cpu_buffers_unchanged(tmp_path):
     assert all(
         torch.equal(result, values[name]) for name, result in output.items()
     )
+
+
+def test_replay_batch_rolls_back_previous_cpu_buffer_after_late_remote_shard_change(
+    tmp_path, monkeypatch
+):
+    manifest, files, values = _fixture(tmp_path)
+    fingerprint = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    output = {
+        name: torch.full_like(values[name], -1) for name in ("left", "right")
+    }
+    with _endpoint(manifest, files) as (origin, paths, _, faults, requests):
+        with RemoteShardedArchiveReader(
+            origin + paths[0],
+            http=True,
+            range_only=True,
+            expected_manifest_sha256=fingerprint,
+            max_tensor_bytes=1,
+        ) as source:
+            open_shard = source._open
+            right_shard = source.info("right").shard
+            right_visits = 0
+
+            def change_right_shard(filename):
+                nonlocal right_visits
+                if filename == right_shard:
+                    right_visits += 1
+                    if right_visits == 2:
+                        assert output["left"].equal(values["left"])
+                        faults[paths[-1]] = "revision"
+                return open_shard(filename)
+
+            monkeypatch.setattr(source, "_open", change_right_shard)
+            with pytest.raises(IntegrityError, match="changed"):
+                source.read_into_many(
+                    output,
+                    stage_payloads=False,
+                    max_journal_bytes=sum(
+                        value.nbytes for value in output.values()
+                    ),
+                )
+            assert right_visits == 2
+        assert {entry[1] for entry in requests} == {
+            paths[0],
+            paths[1],
+            paths[-1],
+        }
+    assert all(torch.all(value == -1) for value in output.values())

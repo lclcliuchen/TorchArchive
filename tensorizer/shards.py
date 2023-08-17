@@ -634,6 +634,7 @@ class ShardedArchiveReader(Mapping):
         dtype_policy="exact",
         journal_dir=None,
         max_journal_bytes=None,
+        stage_payloads=True,
     ):
         """Stage batches across selected shards before filling CPU buffers."""
 
@@ -650,6 +651,7 @@ class ShardedArchiveReader(Mapping):
                 dtype_policy=dtype_policy,
                 journal_dir=journal_dir,
                 max_journal_bytes=max_journal_bytes,
+                stage_payloads=stage_payloads,
                 visit_payloads=visit_payloads,
             )
 
