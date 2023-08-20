@@ -694,8 +694,9 @@ def test_batch_overlay_loads_inherited_and_changed_cpu_buffers(tmp_path):
     assert all(value.equal(values[name]) for name, value in output.items())
 
 
+@pytest.mark.parametrize("stage_payloads", [True, False])
 def test_batch_overlay_validates_sources_again_before_publishing(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, stage_payloads
 ):
     base, delta, _, values = _checkpoint(tmp_path / "inputs")
     output = {
@@ -705,15 +706,21 @@ def test_batch_overlay_validates_sources_again_before_publishing(
     with DeltaArchiveReader(base, delta, max_tensor_bytes=1) as reader:
         delta_source = reader._sources["added"]
         original = delta_source.iter_bytes
+        last_reads = 0
 
         def revise_base_after_last_payload(name):
+            nonlocal last_reads
             yield from original(name)
             if name == "added":
-                _damage(base, "same")
+                last_reads += 1
+                if last_reads == (1 if stage_payloads else 2):
+                    if not stage_payloads:
+                        assert output["same"].equal(values["same"])
+                    _damage(base, "same")
 
         monkeypatch.setattr(
             delta_source, "iter_bytes", revise_base_after_last_payload
         )
         with pytest.raises(IntegrityError, match="changed"):
-            reader.read_into_many(output)
+            reader.read_into_many(output, stage_payloads=stage_payloads)
     assert all(torch.all(value == -1) for value in output.values())
