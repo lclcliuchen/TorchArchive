@@ -537,6 +537,7 @@ class RemoteSafetensorsIndexReader(Mapping):
         dtype_policy="exact",
         journal_dir=None,
         max_journal_bytes=None,
+        stage_payloads=True,
     ):
         """Stage selected Safetensors ranges before filling existing CPU buffers."""
         with self._lock:
@@ -548,6 +549,7 @@ class RemoteSafetensorsIndexReader(Mapping):
                 dtype_policy=dtype_policy,
                 journal_dir=journal_dir,
                 max_journal_bytes=max_journal_bytes,
+                stage_payloads=stage_payloads,
                 visit_payloads=self._visit_tensor_payloads,
             )
 

@@ -861,8 +861,9 @@ def test_http_byte_iterator_bounds_payload_and_rechecks_changed_etag(
 
 
 @pytest.mark.parametrize("s3", [False, True])
+@pytest.mark.parametrize("stage_payloads", [True, False])
 def test_batch_safetensors_restores_only_selected_pinned_bytes(
-    storage_server, official_checkpoint, s3
+    storage_server, official_checkpoint, s3, stage_payloads
 ):
     values, _, anchor = official_checkpoint
     names = ("bias", "auxiliary", "weight")
@@ -907,7 +908,12 @@ def test_batch_safetensors_restores_only_selected_pinned_bytes(
             for name in names:
                 reader.info(name)
             storage_server.requests.clear()
-            assert reader.read_into_many(destinations) is destinations
+            assert (
+                reader.read_into_many(
+                    destinations, stage_payloads=stage_payloads
+                )
+                is destinations
+            )
             for name in names:
                 assert torch.equal(destinations[name], values[name])
             for member, selected in (
@@ -925,22 +931,43 @@ def test_batch_safetensors_restores_only_selected_pinned_bytes(
                     )
                     if begin >= start
                 ]
-                ((low, high, query, condition),) = ranges
-                assert (low, high + 1) == (start, stop)
-                assert condition == obj.etag
-                if s3:
-                    assert parse_qs(query) == {"versionId": [obj.version]}
+                assert len(ranges) == (1 if stage_payloads else 2)
+                for low, high, query, condition in ranges:
+                    assert (low, high + 1) == (start, stop)
+                    assert condition == obj.etag
+                    if s3:
+                        assert parse_qs(query) == {"versionId": [obj.version]}
             assert not _parts(storage_server, THIRD)
 
             corrupted = storage_server.objects[SECOND]
             bytes_ = bytearray(corrupted.data)
             start, _ = _extent(bytes_, "auxiliary")
             bytes_[start] ^= 1
-            corrupted.data = bytes(bytes_)
+            saw_previous_write = []
+            if stage_payloads:
+                corrupted.data = bytes(bytes_)
+            else:
+                reads = 0
+
+                def corrupt_on_replay(path, offset, _stop):
+                    nonlocal reads
+                    if path.endswith(SECOND) and offset == start:
+                        reads += 1
+                        if reads == 2:
+                            saw_previous_write.append(
+                                destinations["bias"].equal(values["bias"])
+                            )
+                            corrupted.data = bytes(bytes_)
+
+                storage_server.before_body = corrupt_on_replay
             for target in destinations.values():
                 target.fill_(-9)
             with pytest.raises(IntegrityError, match="auxiliary.*SHA-256"):
-                reader.read_into_many(destinations)
+                reader.read_into_many(
+                    destinations, stage_payloads=stage_payloads
+                )
+            if not stage_payloads:
+                assert saw_previous_write == [True]
             assert all(
                 torch.all(value == -9) for value in destinations.values()
             )
