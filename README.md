@@ -131,6 +131,14 @@ Safetensors payloads, supply expected tensor digests or a publication receipt.
 Run [the CPU arena example](examples/batch_buffer_restore.py) to see a
 two-shard restore and recovery from a damaged second shard.
 
+Set `stage_payloads=False` to keep only the undo journal. The reader first
+checks all selected payloads, then reads and verifies them again while filling
+the target buffers. A source change or copy failure during the second pass
+triggers rollback. This reduces journal space to the total destination bytes
+plus any encrypted framing. It requires two passes over selected payloads,
+which is most practical when local scratch space is scarce or the source is
+nearby.
+
 ### Restore directly into a CPU model
 
 An initialized CPU model can receive the archive directly. This uses at most

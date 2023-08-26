@@ -29,7 +29,7 @@ def main():
     }
     addresses = {name: value.data_ptr() for name, value in outputs.items()}
     reference = {name: value.half() for name, value in archive_values.items()}
-    budget = 2 * sum(value.nbytes for value in outputs.values())
+    destination_bytes = sum(value.nbytes for value in outputs.values())
 
     with TemporaryDirectory(prefix="tensorizer-batch-restore-") as directory:
         workspace = Path(directory)
@@ -42,7 +42,7 @@ def main():
         options = {
             "dtype_policy": "floating",
             "journal_dir": scratch,
-            "max_journal_bytes": budget,
+            "max_journal_bytes": 2 * destination_bytes,
         }
 
         with ShardedArchiveReader(manifest, max_tensor_bytes=1) as reader:
@@ -73,7 +73,13 @@ def main():
                 raise AssertionError("The damaged shard must stop the batch")
 
         with ArchiveReader(path, max_tensor_bytes=1) as original:
-            original.read_into_many(outputs, **options)
+            original.read_into_many(
+                outputs,
+                dtype_policy="floating",
+                journal_dir=scratch,
+                max_journal_bytes=destination_bytes,
+                stage_payloads=False,
+            )
         assert all(
             torch.equal(outputs[name], value)
             for name, value in reference.items()
@@ -91,8 +97,9 @@ def main():
                     "selected_payload_bytes": sum(
                         value.nbytes for value in archive_values.values()
                     ),
-                    "destination_bytes": arena[1:-1].nbytes,
-                    "journal_budget_bytes": budget,
+                    "destination_bytes": destination_bytes,
+                    "staged_journal_budget_bytes": 2 * destination_bytes,
+                    "replay_journal_budget_bytes": destination_bytes,
                     "math_threads": torch.get_num_threads(),
                     "shared_arena_retained": True,
                     "damaged_late_shard_left_buffers_unchanged": True,

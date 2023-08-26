@@ -143,4 +143,4 @@ python examples/batch_buffer_restore.py
 The example restores two tensors from separate shards into disjoint slices of
 a single float16 allocation. It caps journal space using the destination
 sizes, checks that a damaged later shard leaves both slices unchanged, and
-retries with the verified original archive.
+retries with the verified original archive using one undo journal.
