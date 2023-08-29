@@ -1,0 +1,148 @@
+# Split and restore native shards
+
+Use a sharded checkpoint to publish a manifest for several independent
+archives. Restore a selection without assembling a single large archive.
+
+## Split a checkpoint into independently readable shards
+
+`split_archive` streams tensors into native indexed shards from a local archive
+path or an open `ArchiveReader`, `ShardedArchiveReader` (including remote
+shards), or `DeltaArchiveReader`. Each shard fits its uncompressed payload budget, and tensor order
+determines placement. A tensor must fit in one shard. The total file size also
+includes the archive index, framing, and any compression overhead.
+
+```python
+from tensorizer.shards import ShardedArchiveReader, split_archive
+
+split_archive("model.tza", "model.tzm", max_shard_bytes=64 << 20, compression="zlib")
+with ShardedArchiveReader("model.tzm") as checkpoint:
+    checkpoint.verify(["weight"])
+    state = checkpoint.load_state_dict(["weight", "bias"])
+```
+
+```sh
+tensorizer split-archive model.tza model.tzm --max-shard-bytes 67108864 --compression zlib
+tensorizer verify-shards model.tzm weight bias
+```
+
+Both commands accept selected tensor names as positional arguments.
+`split-archive --key-file` opens an encrypted source and
+`--output-key-file` sets a new destination key. Use `--plaintext-output` to
+explicitly decrypt the output, and `verify-shards --key-file` to check an
+encrypted checkpoint.
+
+Reshard a selected remote checkpoint using a pinned manifest digest. Range
+mode checks the selected tensor digests and transfers their encoded ranges
+and the shard indexes. It skips untouched shards.
+
+```sh
+tensorizer split-archive s3://bucket/model.tzm encoder.tzm encoder.weight \
+  --s3 --source-shards --range-only --manifest-sha256 "$MANIFEST_SHA256" \
+  --max-shard-bytes 67108864
+```
+
+In Python, an open reader stays under the caller's ownership. Set
+`destination_encryption_key` or `plaintext_output=True` when passing an open
+encrypted reader. A local archive path can reuse `source_encryption_key`
+automatically.
+
+The manifest records each shard's exact file size and SHA-256, its tensor
+order and metadata, and the checkpoint's module metadata. The reader opens
+only the shards selected by the request. It checks each opened shard against
+the manifest and verifies selected tensors as it reads them. Use
+`checkpoint.shard_files` to open any member separately with `ArchiveReader`.
+Keep the manifest and its sibling generation directory together when moving a
+checkpoint. For repeated selections from the same local shard, set
+`cache_verified_shards=True` on `ShardedArchiveReader`. It retains up to
+32 verified file revisions and repeats the complete shard hash when a file's
+identity or timestamps change. The index and selected tensor digests are
+checked on every read.
+
+Publication checks the staged shard indexes, reads back each tensor to verify
+its logical checksum, and checks the staged manifest against its planned
+contents. It then installs the manifest with an atomic hard link and a
+create-only destination rule. Use a filesystem with
+hard-link support.
+`cancel` accepts an event and discards incomplete shards before publication.
+Encrypted source archives carry their key to the destination by default.
+Set `destination_encryption_key` to rotate the key or encrypt plaintext
+input. The resulting manifest and all shards use the same key.
+
+### Load module weights directly from shards
+
+```python
+with ShardedArchiveReader("model.tzm") as checkpoint:
+    checkpoint.load_into_module(model, prefixes="encoder", device="cpu")
+```
+
+The sharded reader uses the same selection, dtype, placement, and rollback
+rules as [loading module weights from one archive](../README.md#select-and-load-module-weights).
+It verifies each required shard's file digest once and waits for all checks
+before updating the model. Tied keys can require additional shards even when
+only one key was selected. Encrypted checkpoints protect the temporary files
+used to prepare and roll back in-place updates.
+
+Pass `prefetch_workers=3` to `ShardedArchiveReader` to check several local shard
+files concurrently during model loading. The reader still parses one shard
+index at a time and streams tensor ranges into the existing transactional
+loader. The default uses one worker. Measure the effect on your filesystem,
+since hashing in parallel uses more CPU and may slow down already-cached reads.
+
+### Open a sharded checkpoint over HTTP or S3
+
+```python
+from tensorizer import RemoteShardedArchiveReader
+
+with RemoteShardedArchiveReader("https://storage.example/model.tzm", http=True) as checkpoint:
+    checkpoint.load_into_module(model, prefixes="encoder", device="cpu")
+```
+
+Use `s3=True` for an `s3://` manifest. A requested tensor first causes its shard
+to be streamed to a bounded temporary spool. The reader checks the full shard
+digest and its tensor index before exposing values. Untouched shards require no
+reads. Keep the shard generation directory next to the manifest and use a
+trusted manifest or a shared encryption key to establish the expected digests.
+Set `max_shard_bytes` to cap a single download and `spool_memory_bytes` to choose
+when spooling moves from memory to a temporary file.
+
+```sh
+tensorizer verify-shards https://storage.example/model.tzm encoder.weight --http
+```
+
+For selective access within large shards, provide a trusted SHA-256 of the
+manifest file and use `range_only=True` or `--range-only`. The reader checks
+each opened shard's index against the trusted manifest, pins its transport
+revision, and verifies the selected tensor payloads. It reads the native
+index and the byte ranges needed by the selection. An encrypted shard also
+reads and authenticates the surrounding encryption blocks. The default mode
+verifies each opened shard's complete physical contents.
+When using `iter_bytes` directly, exhaust the iterator to complete the logical
+tensor digest check before publishing its output.
+
+```sh
+tensorizer verify-shards https://storage.example/model.tzm encoder.weight \
+  --http --range-only --manifest-sha256 "$MANIFEST_SHA256"
+tensorizer merge-shards https://storage.example/model.tzm encoder.tza encoder.weight \
+  --http --range-only --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+Distribute the manifest SHA-256 separately from the download URL. For versioned
+S3 publications, use the exact manifest version and its SHA-256 from the
+publication receipt. `merge_sharded_archive` accepts an open remote shard reader
+and publishes the local archive only after its selected tensors verify.
+
+### Assemble shards into one archive
+
+```sh
+tensorizer merge-shards model.tzm selected.tza weight bias --compression zlib
+tensorizer verify selected.tza
+```
+
+`merge_sharded_archive` and `merge-shards` stream selected tensors in the
+requested order. Omit the names to assemble the entire checkpoint in manifest
+order. The output retains module metadata. The staged archive is verified before
+it replaces the destination, so a failed merge preserves an existing output.
+
+Use `--key-file` for protected inputs. The source key is reused by default.
+Use `--output-key-file` to set a new key or `--plaintext-output` to explicitly
+remove encryption from the new archive.

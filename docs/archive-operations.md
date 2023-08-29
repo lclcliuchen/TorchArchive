@@ -1,0 +1,155 @@
+# Resume, repack, and compose archives
+
+Use these workflows to resume an interrupted transfer, reuse unchanged
+archive blocks, or assemble a new checkpoint from verified inputs.
+
+## Resume an archive copy
+
+Build a replica manifest from a trusted local `.tza` or `.tze` file. Distribute
+the printed manifest SHA-256 through a trusted channel. The manifest contains a
+digest for each physical block and for the complete archive.
+
+```sh
+tensorizer build-replica-manifest model.tza model.replica
+tensorizer replicate-archive https://mirror.example/model.tza model-copy.tza \
+  model.replica --http --manifest-sha256 "$REPLICA_MANIFEST_SHA256"
+```
+
+The source can be a local file, HTTP(S) endpoint, or S3 object. Replica
+publication requires POSIX file locking. Each destination has one adjacent
+private `.tensorizer-replica-*.part` file. Run the same command after an
+interruption to revalidate retained blocks and fetch missing or damaged ones.
+Valid blocks after a damaged block are reused as well. Adjacent missing
+HTTP or S3 blocks share a range of up to 1 MiB. Each block must match its
+catalog digest before it is written, so an error on a later block keeps
+earlier verified progress. The command reports reused and transferred bytes.
+The staging file becomes the destination once a complete readback matches
+the trusted SHA-256. Earlier failures keep the previous destination in place.
+
+When updating a published replica, pass `--reuse-destination` to copy blocks
+from the existing destination if their bytes match the new catalog. The
+remaining blocks come from the source. Tensorizer verifies the staged archive
+and checks that the original destination has stayed unchanged before replacing
+it.
+
+Before resuming a transfer, inspect the saved progress with
+`plan-archive-replica`. It verifies the local blocks and reports what remains
+without opening a network connection or creating staging files. The payload
+request count reflects the HTTP or S3 batching limit. Pass the same
+`--reuse-destination` setting when planning and resuming.
+
+```sh
+tensorizer plan-archive-replica model-copy.tza model.replica \
+  --manifest-sha256 "$REPLICA_MANIFEST_SHA256" --reuse-destination
+```
+
+The catalog uses 1 MiB blocks by default. `--chunk-bytes` accepts 4096 through
+1048576 bytes. `.tze` replicas preserve the exact authenticated ciphertext and
+can be copied without the encryption key. Use the key with `ArchiveReader`
+to load or verify the replicated tensor payloads.
+
+### Replicate into a versioned S3 bucket
+
+```sh
+tensorizer replicate-archive-to-s3 https://mirror.example/model.tze \
+  s3://model-registry/model.tze model.replica --http \
+  --manifest-sha256 "$REPLICA_MANIFEST_SHA256"
+```
+
+The S3 destination bucket must have versioning enabled. Each transfer verifies
+the catalog blocks while staging one request body or multipart part at a time.
+The publisher checks the complete archive digest before the conditional commit
+and verifies the exact returned version by reading it back. The destination
+defaults to create-only. An existing version with matching bytes can be
+verified and reused. Supply `--if-match` with the current ETag to replace it.
+
+On a pre-commit failure or cancellation, the publisher aborts an active
+multipart upload. If S3's commit response is lost, it checks the current
+version against the catalog before returning a result. Rerunning an aborted
+multipart transfer starts a new upload. The local replica command retains
+staged blocks across interruptions and verifies them again before reuse.
+
+## Repack an archive
+
+`repack_archive` selects tensors or changes their compression without allocating
+a complete tensor. It streams and verifies each selected payload, preserves module
+metadata, and replaces the destination atomically after all checks pass.
+
+```python
+from tensorizer import repack_archive
+
+repack_archive("model.tza", "weights.tza", names=["weight"], compression="zlib")
+```
+
+Omit `names` to copy every tensor in index order. An explicit selection determines
+the output order and verifies only selected payloads. The destination must be
+separate from the source.
+
+### Compose a checkpoint and rename tensor keys
+
+Use `compose_archive` to copy selected tensors from open native archives or
+shard readers. Each selection names an input and an output key. The selection
+order determines the output index order. Specify `state_metadata` for the
+target model when it needs module version metadata.
+
+```python
+from tensorizer import ArchiveReader, ShardedArchiveReader, TensorSelection, compose_archive
+
+with ArchiveReader("base.tza") as base, ShardedArchiveReader("head.tzm") as head:
+    compose_archive(
+        "model.tza", {"base": base, "head": head},
+        [TensorSelection("base", "module.encoder.weight", "encoder.weight"),
+         TensorSelection("head", "classifier.bias", "head.bias")],
+        compression="zlib",
+    )
+```
+
+The composer rejects duplicate output names, checks each selected payload,
+then verifies the staged archive before replacing the destination. Optional
+`TensorSelection.sha256` values pin logical tensor bytes. With the same
+encoder, repeated plaintext exports with the same ordered selection, tensor
+bytes, metadata, and codec produce identical files. When any selected source
+is encrypted, supply an output encryption key or explicitly authorize
+plaintext output.
+
+For repeated conversions, save the selections in a version 1 JSON plan.
+Source paths are relative to the plan directory. A native shard source can
+also specify `manifest_sha256` for the exact manifest file.
+
+```json
+{
+  "version": 1,
+  "sources": {
+    "base": {"format": "archive", "path": "base.tza"},
+    "head": {"format": "shards", "path": "head.tzm"}
+  },
+  "tensors": [
+    {"source": "base", "tensor": "module.encoder.weight", "output": "encoder.weight"},
+    {"source": "head", "tensor": "classifier.bias", "output": "head.bias"}
+  ]
+}
+```
+
+```sh
+tensorizer compose-archive compose.json model.tza --compression zlib
+```
+
+An encrypted source uses `--source-key SOURCE KEY_FILE`, where `SOURCE` is
+its label in the plan. Use `--output-key-file` to encrypt the result or
+`--plaintext-output` to explicitly authorize a plaintext result.
+
+Python compositions also accept a pinned `RemoteSafetensorsIndexReader`.
+An S3 publication receipt supplies the trusted index, shard header, and
+tensor digests. A manually configured reader needs the same pins. A selection
+can supply its own payload SHA-256 when the reader lacks that tensor digest.
+
+```python
+from tensorizer import TensorSelection, compose_archive, load_s3_safetensors_receipt
+
+receipt = load_s3_safetensors_receipt("published.receipt.json", expected_sha256=trusted_receipt_sha256)
+with receipt.open_reader() as published:
+    compose_archive(
+        "encoder.tza", {"published": published},
+        [TensorSelection("published", "model.encoder.weight", "encoder.weight")],
+    )
+```
