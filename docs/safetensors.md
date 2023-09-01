@@ -1,0 +1,228 @@
+# Work with Safetensors checkpoints
+
+Convert local files and Hugging Face shard indexes, fetch selected remote
+weights, or publish and restore exact S3 versions through a receipt.
+
+## Convert local Safetensors files
+
+```sh
+tensorizer import-safetensors model.safetensors model.tza --compression zlib
+tensorizer export-safetensors model.tza selected.safetensors layer.weight layer.bias
+```
+
+Both commands stream payloads and preserve dtype, shape, exact little-endian
+bytes, and the Safetensors string metadata map. With no selection, they use
+lexicographic tensor-name order. A native archive created by importing a
+Safetensors file retains the original string metadata for re-export. The
+Safetensors format requires materialized tensors. Resolve meta descriptors
+to actual weights before exporting them.
+
+`--key-file` encrypts the native destination on import and opens the native
+source on export. Export of a protected native archive requires
+`--plaintext-output`. The conversion checks the index and streamed bytes
+before replacing the destination. In Python, use `import_safetensors` and
+`export_safetensors`. The export API also accepts a replacement string metadata
+mapping. [Safetensors wire format](https://github.com/huggingface/safetensors#format)
+
+### Import and export Safetensors shard indexes
+
+```sh
+tensorizer import-safetensors-index model.safetensors.index.json model.tza --compression zlib
+tensorizer export-safetensors-index model.tza model.safetensors.index.json \
+  --max-shard-bytes 67108864
+```
+
+The index uses the Hugging Face `weight_map` and `metadata.total_size` fields.
+Local import validates relative paths and the tensor inventories of all referenced
+shards before copying selected ranges. Export packs whole tensors under the
+logical payload budget, verifies the completed shard group, and then replaces
+the index. Keep its relative shard directory together with the index when
+moving an export. Both commands accept selected tensor names. Use `--key-file`
+to read or create the native encrypted archive. Export from an encrypted
+archive requires `--plaintext-output`. The Python equivalents are
+`import_safetensors_index` and `export_safetensors_index`.
+
+The exporter also accepts an open native shard reader. It streams selected
+tensors directly into Safetensors files and verifies the completed generation
+before publishing its index. Consecutive tensors from one source shard share
+the same open reader, even when they go to different output files.
+
+```python
+from tensorizer import ShardedArchiveReader, export_safetensors_index
+
+with ShardedArchiveReader("model.tzm") as checkpoint:
+    export_safetensors_index(
+        checkpoint, "encoder.safetensors.index.json",
+        names=["encoder.weight", "encoder.bias"], max_shard_bytes=64 << 20,
+    )
+```
+
+An open `RemoteShardedArchiveReader` works the same way. Its range mode uses
+the trusted native manifest to verify only the selected source tensors, so the
+export can stream from remote storage without a merged staging archive.
+
+```sh
+tensorizer export-safetensors-index model.tzm encoder.safetensors.index.json \
+  encoder.weight encoder.bias --sharded-source --max-shard-bytes 67108864
+tensorizer export-safetensors-index https://storage.example/model.tzm encoder.safetensors.index.json \
+  encoder.weight encoder.bias --sharded-source --http --range-only \
+  --manifest-sha256 "$TRUSTED_MANIFEST_SHA256" --max-shard-bytes 67108864
+```
+
+Use `--s3` for an S3 manifest. An encrypted native source requires its key
+and the same explicit plaintext-output option as a single native archive.
+
+#### Read selected remote Safetensors shards
+
+```sh
+tensorizer import-safetensors-index https://host.example/model.safetensors.index.json \
+  selected.tza encoder.weight encoder.bias --http --index-sha256 "$TRUSTED_INDEX_SHA256"
+```
+
+Use `--s3` for an `s3://` index. The reader opens only shards that own the
+requested tensors. It validates each chosen shard's complete header against
+the weight map, then reads only the requested payload ranges. HTTP members
+are fetched from the same origin and index directory with the index query
+omitted. S3 members remain in the index bucket and key prefix. A version ID
+on the index applies to the index alone. Each selected shard gets its own
+pinned ETag and, when available, S3 version ID.
+
+```python
+from tensorizer import RemoteSafetensorsIndexReader
+
+with RemoteSafetensorsIndexReader(
+    "https://host.example/model.safetensors.index.json", http=True,
+    expected_index_sha256=trusted_index_digest,
+) as checkpoint:
+    weights = checkpoint.load_state_dict(["encoder.weight", "encoder.bias"])
+model.load_state_dict(weights, strict=False)
+```
+
+`load_state_dict` preserves explicit tensor order, checks individual and
+combined tensor allocation limits, and materializes only the selected values.
+`write_archive` streams selected values without materializing tensors. Native
+Safetensors headers specify offsets and tensor metadata. Supply an independent
+`shard_identities` mapping using `SafetensorsShardIdentity`, or a
+`tensor_sha256` mapping covering every requested tensor, to check against
+trusted revision or content identities. A shard identity can also anchor the
+SHA-256 of the exact wire header, including its length prefix. An index SHA-256 authenticates the
+index bytes. Unopened shards and their contribution to the full checkpoint
+size remain outside a selective read's verification scope.
+[Hugging Face index format](https://huggingface.co/docs/huggingface_hub/en/package_reference/serialization#huggingface_hub.split_torch_state_dict_into_shards)
+
+#### Load directly into a PyTorch module
+
+Use `load_into_module` to stream chosen remote Safetensors weights into an
+existing module or a module constructed on PyTorch's meta device.
+
+```python
+with RemoteSafetensorsIndexReader(index_url, http=True) as checkpoint:
+    checkpoint.load_into_module(
+        model, prefixes=["encoder", "lm_head"], device="cpu"
+    )
+```
+
+`names` selects individual weights and `prefixes` selects dotted module
+paths. `dtype_policy="exact"` requires matching dtypes and
+`dtype_policy="floating"` allows real floating-point casts. The reader verifies
+the selected payloads before updating registered parameters or buffers. It
+stages existing values through temporary storage for rollback and keeps
+parameter identity where tensors stay on their current device. Meta tensor
+replacements are registered after the checks succeed. Payloads stream into
+candidate allocations or journals in bounded chunks.
+The selection byte limit applies separately to source bytes and unique
+target tensor bytes.
+
+Hugging Face checkpoints can omit a repeated tied name. By default this
+loader accepts that omission when the target already registers the same
+parameter or buffer object under a name present in the index. Set
+`allow_missing_tied=False` to require every selected name to be present.
+If several names for a tie are stored, their raw dtype and bytes must agree,
+including aliases outside an explicit selection.
+
+#### Publish Safetensors shards to versioned S3
+
+```sh
+tensorizer publish-s3-safetensors model.tza \
+  s3://published-models/checkpoints/model.safetensors.index.json \
+  --max-shard-bytes 67108864 --receipt model.receipt.json
+```
+
+Add tensor names to publish a subset, or omit them to publish the complete
+archive. The publisher stages and verifies one shard at a time. Shard keys
+contain their content SHA-256. The publisher creates each shard conditionally
+or reuses a byte-identical object, verifies each exact S3 version, then
+conditionally writes the Hugging Face index. Use `--if-match` with the
+current index ETag to replace it. The bucket must return non-null object
+version IDs. [S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) · [S3 versioned objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html)
+
+```python
+from tensorizer import load_s3_safetensors_receipt, publish_s3_safetensors
+
+receipt = publish_s3_safetensors(
+    "model.tza", "s3://published-models/checkpoints/model.safetensors.index.json",
+    max_shard_bytes=64 << 20,
+)
+receipt_sha256 = receipt.write_receipt("model.receipt.json")
+
+# Use the digest recorded through a trusted channel when restoring later.
+saved = load_s3_safetensors_receipt(
+    "model.receipt.json", expected_sha256=receipt_sha256
+)
+with saved.open_reader() as checkpoint:
+    checkpoint.load_into_module(model, prefixes="encoder")
+    checkpoint.write_archive("encoder.tza", names=["encoder.weight", "encoder.bias"])
+```
+
+```sh
+tensorizer inspect-s3-safetensors-receipt model.receipt.json \
+  --receipt-sha256 "$TRUSTED_RECEIPT_SHA256"
+tensorizer restore-s3-safetensors model.receipt.json encoder.tza \
+  encoder.weight encoder.bias --receipt-sha256 "$TRUSTED_RECEIPT_SHA256"
+```
+
+The inspector works offline. The loader also accepts earlier unversioned
+`publish-s3-safetensors` JSON receipts. Restoring uses the exact index and
+shard versions from the receipt, even when their current keys have changed.
+It checks the index against its complete set of pins and fetches headers and
+payload byte ranges for the chosen tensors. The restore publishes the local
+archive only after all selected payload digests match. Omit tensor names for
+a full restore. Reading through `saved.open_reader().iter_bytes(...)`
+requires exhausting the iterator to complete the tensor digest check. Closing
+an iterator early stops further reads.
+
+A failure before the index write leaves the prior index in place. Completed
+immutable shards can be reused on retry. An incomplete multipart upload is
+aborted. If S3 accepts the index write and readback fails, the API reports
+the verification failure so the caller can reconcile the destination.
+Publishing from a protected native archive requires `--key-file` and
+`--plaintext-output` to authorize a standard Safetensors export.
+
+#### Verify remote Safetensors row slices
+
+Build a row catalog once for tensors that are often read in slices. Catalog
+construction reads each named tensor in full and verifies its SHA-256 from the
+receipt. Keep the printed catalog fingerprint with the publication receipt in
+a trusted channel.
+
+```sh
+tensorizer build-safetensors-row-catalog model.receipt.json model.rows \
+  embedding.weight --block-bytes 65536 --receipt-sha256 "$TRUSTED_RECEIPT_SHA256"
+tensorizer read-safetensors-rows model.receipt.json model.rows embedding.tza \
+  embedding.weight 128 256 --catalog-sha256 "$TRUSTED_CATALOG_SHA256"
+```
+
+The read checks the index digest, exact Safetensors wire header, tensor offsets,
+and SHA-256 for every block that intersects the half-open row interval. It
+fetches the whole intersecting blocks, then copies only the requested rows.
+The publication receipt pins the exact S3 versions. With
+`--http`, pass an HTTP(S) index URL as the first argument. The same catalog
+works on a byte-identical mirror with matching index and shard headers.
+
+In Python, borrow an open receipt or HTTP reader with
+`SafetensorsRowReader(checkpoint, "model.rows", expected_sha256=digest)`. Its
+`read_rows("embedding.weight", 128, 256)` returns a contiguous CPU tensor.
+`write_archive` streams the slice and replaces the output only after every
+required block verifies. Catalog and block bounds are limited to 32 MiB and
+1 MiB respectively. A catalog authenticates only the names indexed into it
+and the blocks fetched for a given slice.

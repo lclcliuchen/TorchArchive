@@ -56,6 +56,31 @@ For direct native writing, call `save_torch_checkpoint` with the assembled state
 instead of saving a PyTorch file first. Use the conversion path when the
 training job already produces a compatible PyTorch checkpoint.
 
+## Supported PyTorch files and graph values
+
+The Python APIs are `import_torch_checkpoint`, `export_torch_checkpoint`,
+`save_torch_checkpoint`, and `load_torch_checkpoint`. Native structured
+checkpoints use a versioned data-only graph with one payload per PyTorch
+storage. A round trip preserves dict and `OrderedDict` entries and order,
+module `_metadata`, lists, tuples, `torch.Size`, primitive values, repeated
+containers and tensors, and same-dtype strided tensor views. The importer
+moves serialized tensors to CPU. The native loader restores supported tensor
+dtypes, offsets, strides, and `requires_grad` flags. It allocates only the
+distinct shared storages, including storage bytes outside individual views.
+Use `--max-storage-bytes` or `max_storage_bytes` to limit their combined size.
+
+Import accepts uncompressed ZIP checkpoints written with the default
+`torch.save` pickle protocol. It checks references against PyTorch's built-in
+allowlist and uses `weights_only=True` on PyTorch 2.6 or later. PyTorch's
+weights-only loader still has resource and memory-safety
+limitations. Use a current patched release.
+[PyTorch serialization documentation](https://docs.pytorch.org/docs/2.15/notes/serialization.html#weights-only-security) · [PyTorch 2.6 security fix](https://github.com/pytorch/pytorch/security/advisories/GHSA-53q9-r3pm-6pq6)
+
+Cyclic graphs, arbitrary Python objects, tensor subclasses, mixed-dtype
+shared storage, and non-strided layouts are unsupported. Export writes a
+standard unencrypted PyTorch file. If the native input uses `--key-file`, add
+`--plaintext-output` to explicitly authorize that conversion.
+
 ## Select branches by typed path
 
 A path is an ordered sequence of keys and indices. The empty path selects the
@@ -126,13 +151,13 @@ validated index.
 
 ```python
 with TorchCheckpointReader(checkpoint) as reader:
-    optimizer_keys = reader.describe(("optimizer", "state")).keys
+    optimizer_keys = reader.describe(("optimizer",)).keys
     weight = reader.describe(("model", "weight")).tensor
 ```
 
 ```sh
 tensorizer inspect-torch-checkpoint scratch/structured/training.tza \
-  --path '["optimizer","state"]'
+  --path '["optimizer"]'
 ```
 
 For mappings, check the value and type of each key when constructing paths.
