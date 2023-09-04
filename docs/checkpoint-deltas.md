@@ -123,6 +123,42 @@ The reader rejects inconsistent lineage before publishing selected values.
 
 The overlay reader accepts up to eight ordered deltas. Consolidate a growing
 chain into a complete verified archive, then build the next delta against
-that new base. Use [`apply-delta`](../README.md#create-incremental-checkpoints)
+that new base. Use [`apply-delta`](#reconstruct-a-complete-archive)
 for each complete reconstruction, or extract all final names with the
 anchored overlay when the final ordered chain is already available.
+
+## Reconstruct a complete archive
+
+```sh
+tensorizer create-delta base.tza target.tza update.tza
+tensorizer apply-delta base.tza update.tza restored.tza
+```
+
+The delta carries added or changed payloads and describes the target order,
+metadata, shapes, dtypes, and digests. Reconstruction removes any tensor
+omitted by the target. It checks the exact base and each staged output tensor
+before replacing the destination. A complete `apply-delta` also verifies base
+tensors removed or replaced by the delta. In Python, use `create_delta` and
+`apply_delta`.
+
+Set `--base-key-file` and `--target-key-file` when creating a delta from
+encrypted inputs, or `--base-key-file` and `--delta-key-file` when applying
+one. Matching keys or one input key carry to the output by default. When the
+keys differ, set `--output-key-file` or explicitly allow `--plaintext-output`.
+Use `delta_encryption_keys` in Python for a chain with distinct keys.
+
+## Iterate over final-state tensors
+
+`DeltaArchiveReader.iter_tensors` and `iter_numpy_arrays` yield selected
+final-state values in order, one tensor or array at a time. Each value comes
+from its supplying base or delta and verifies before it is yielded.
+Consecutive selections from the same source share its ordered range reader.
+Open the overlay with `expected_target_sha256` in Python or supply
+`--target-sha256` on the CLI when a trusted channel provides the expected final
+fingerprint.
+
+```sh
+tensorizer extract-delta https://storage.example/base.tza \
+  s3://example-models/checkpoints/update.tza weights.tza encoder.weight \
+  --next-delta latest.tza --target-sha256 "$EXPECTED_CHECKPOINT_SHA256"
+```

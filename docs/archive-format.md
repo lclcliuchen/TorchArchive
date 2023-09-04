@@ -1,0 +1,79 @@
+# Native archive layout and encryption
+
+## Archive format
+
+The file starts with a versioned header, then stores contiguous tensor payloads
+followed by a bounded JSON index and a fixed-size footer. The footer locates the
+index and stores its SHA-256 digest. Each index entry carries the tensor shape,
+dtype, byte range, compression codec, and digest of its uncompressed payload.
+For plaintext archives, digests detect corruption. Compare against a separately
+obtained trusted digest if you need to authenticate a plaintext archive.
+
+| Region | Encoding |
+| --- | --- |
+| Header | 8-byte magic `TZAR2\r\n\x1a` and a little-endian 32-bit zero flags field |
+| Payloads | Contiguous row-major bytes in canonical little-endian order, stored raw or in individual zlib streams |
+| Index | UTF-8 JSON with `entries` and optional module metadata in `state_metadata` |
+| Footer | 8-byte magic `TZIDX2\r\n`, little-endian 64-bit index offset and length, then a 32-byte index digest |
+
+### Encrypted framing
+
+Encrypted archives start with the 8-byte magic `TZE1\r\n\x1a\n` and a 32-byte random
+salt. The body divides the inner v2 archive into blocks of 262,144 plaintext
+bytes and a final block of up to that size. Each block is AES-256-GCM ciphertext
+followed by its 16-byte tag. The footer stores the little-endian 64-bit inner
+length and a 16-byte authentication tag. The full encoded size must fit a signed
+64-bit file offset.
+
+Block numbers start at zero. HKDF-SHA256 derives a key per group of 4,096 blocks
+using the archive salt and the context `tensorizer/tze1/aes256-gcm/block` followed
+by the little-endian 64-bit group number. Each block nonce is its little-endian
+96-bit block number. The associated data is the outer header followed by the
+little-endian 64-bit block number. The footer tag authenticates the header and
+inner length as associated data with empty plaintext, a zero nonce, and the
+separately derived key for `tensorizer/tze1/aes256-gcm/footer`.
+[AES-GCM API](https://cryptography.io/en/latest/hazmat/primitives/aead/#cryptography.hazmat.primitives.ciphers.aead.AESGCM)
+· [HKDF specification](https://www.rfc-editor.org/rfc/rfc5869)
+
+## Encrypt an archive
+
+Install the optional encryption dependency to write and read encrypted archives.
+Generate a random key file and store it separately from the archives and source
+code.
+
+```sh
+python -m pip install '.[encryption]'
+tensorizer keygen /path/to/archive.key
+tensorizer pack model.pt model.tze --key-file /path/to/archive.key
+tensorizer verify model.tze weight --key-file /path/to/archive.key
+tensorizer list https://storage.example/model.tze --http --key-file /path/to/archive.key
+```
+
+`keygen` creates a 32-byte binary file with mode `0600` on POSIX systems,
+refuses to replace an existing file, and emits no key material. Use the key
+file path on the command line. The API takes exactly 32 random bytes.
+
+```python
+from pathlib import Path
+
+from tensorizer import ArchiveReader, save_state_dict
+
+key = Path("/path/to/archive.key").read_bytes()
+save_state_dict(model.state_dict(), "model.tze", encryption_key=key)
+with ArchiveReader("model.tze", encryption_key=key) as archive:
+    weight = archive["weight"]
+```
+
+Repacking an encrypted archive keeps it encrypted with the input key and a
+fresh salt. Use `--output-key-file` to choose a different key or to encrypt a
+plaintext input. Use `--plaintext-output` to write an unencrypted archive
+explicitly. The equivalent Python options are `source_encryption_key`,
+`destination_encryption_key`, and `plaintext_output`.
+
+The encrypted format wraps the complete v2 archive, including the tensor names
+and index. The reader authenticates the outer header and length when opening,
+then authenticates each block before returning its bytes. Random access uses a
+one-block plaintext cache. Encrypted writes stage ciphertext and publish it
+atomically. `unpack` exports a plaintext PyTorch checkpoint. The archive length
+and access pattern remain observable, and authentication does not establish
+whether a valid archive is the latest revision.

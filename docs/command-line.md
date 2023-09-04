@@ -1,0 +1,57 @@
+# Use the command line
+
+Verify, inspect, and convert archives from a shell. Inspect the options for
+an individual command with `tensorizer COMMAND --help`.
+
+## Command line
+
+```sh
+tensorizer pack model.pt model.tza --compression zlib
+tensorizer list model.tza --json
+tensorizer verify model.tza
+tensorizer repack model.tza weights.tza weight --compression zlib
+tensorizer unpack model.tza weights.pt weight bias
+```
+
+`pack` reads a tensor state dictionary produced by `torch.save` using
+PyTorch's weights-only loader. Pass `--encode-workers 2` to enable parallel
+CPU encoding. `unpack` can accept tensor names to export a subset. The same
+commands are available through `python -m tensorizer`.
+
+When writing PyTorch CPU tensors, Tensorizer reads strided views in logical
+row-major order and uses contiguous conversion blocks of up to 1 MiB. This
+covers transposed and channels-last tensors, repeated views, and conjugated
+values. The archive stores values in a packed layout. Each active CPU encoder
+uses the same block bound. Keep tensors stable while saving. The writer
+checks ordinary CPU tensor versions and storage identities and discards
+the staged archive when it detects a change during encoding.
+
+### Pack raw tensor files
+
+Use `ArchiveWriter.add_bytes` when a producer already emits little-endian tensor
+bytes. It accepts an iterable of contiguous buffers in row-major order and can
+verify an expected SHA-256 before publishing the archive.
+
+```python
+from tensorizer import ArchiveWriter
+
+with open("weight.f32", "rb") as payload, ArchiveWriter("weights.tza") as writer:
+    writer.add_bytes("weight", "float32", (2, 3), iter(lambda: payload.read(65536), b""))
+```
+
+The CLI takes a JSON manifest with a nonempty `tensors` list and optional
+`state_metadata`. Each record names a separate raw file beside the manifest
+and gives its tensor name, dtype, shape and optional `sha256`. Records appear
+in archive order. Shape `[]` represents a scalar. Each file must match the
+declared byte length.
+
+```json
+{"tensors":[{"file":"weight.f32","name":"weight","dtype":"float32","shape":[2,3]}]}
+```
+
+```sh
+tensorizer pack-raw weights.json weights.tza --compression zlib
+```
+
+`--key-file` encrypts the output. A size mismatch, digest mismatch, or source
+read failure aborts publication and preserves an existing destination.

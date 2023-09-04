@@ -76,7 +76,7 @@ with ShardedArchiveReader("model.tzm") as checkpoint:
 ```
 
 The sharded reader uses the same selection, dtype, placement, and rollback
-rules as [loading module weights from one archive](../README.md#select-and-load-module-weights).
+rules as [loading module weights from one archive](model-state.md#select-and-load-module-weights).
 It verifies each required shard's file digest once and waits for all checks
 before updating the model. Tied keys can require additional shards even when
 only one key was selected. Encrypted checkpoints protect the temporary files
