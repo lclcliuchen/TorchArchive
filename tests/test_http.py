@@ -706,3 +706,35 @@ def test_replayed_http_batch_rolls_back_after_late_second_pass_corruption(
         assert endpoint.requests[0] == endpoint.requests[1]
         assert endpoint.requests[0][0] == body_start
     assert all(torch.all(target == -1) for target in outputs.values())
+
+
+def test_direct_http_batch_merges_ranges_and_checks_each_tensor_digest(
+    tmp_path, endpoint
+):
+    path = tmp_path / "direct-batch.tza"
+    values = {
+        "first": torch.arange(530, dtype=torch.float32),
+        "second": torch.arange(405, dtype=torch.float32),
+    }
+    save_state_dict(values, path)
+    data = bytearray(path.read_bytes())
+    with ArchiveReader(path) as archive:
+        final = archive.info("second")
+    data[final.offset + final.stored_nbytes - 1] ^= 1
+    endpoint.archive = bytes(data)
+    outputs = {
+        name: torch.full_like(value, -1, dtype=torch.float16)
+        for name, value in values.items()
+    }
+    with ArchiveReader(endpoint.url, http=True, max_tensor_bytes=1) as reader:
+        endpoint.requests.clear()
+        with pytest.raises(IntegrityError, match="second.*SHA-256"):
+            reader.read_into_many(
+                outputs,
+                transactional=False,
+                dtype_policy="floating",
+                max_journal_bytes=0,
+            )
+        assert len(endpoint.requests) == 1
+        assert endpoint.requests[0][2] == endpoint.etag
+    assert outputs["first"].equal(values["first"].half())

@@ -256,3 +256,49 @@ def test_replay_batch_uses_one_destination_sized_undo_journal(
     assert all(
         targets[name].equal(value.half()) for name, value in values.items()
     )
+
+
+def test_direct_batch_uses_raw_cpu_views_and_creates_no_journals(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "weights.tza"
+    values = {
+        "first": torch.arange(7, dtype=torch.int32),
+        "second": torch.arange(9, dtype=torch.int32),
+    }
+    save_state_dict(values, path)
+    arena = torch.full((18,), -1, dtype=torch.int32)
+    destinations = {"first": arena[1:8], "second": arena[8:-1]}
+    initial_version = arena._version
+
+    def no_journal(*args, **kwargs):
+        pytest.fail("Direct batch read must not open a temporary journal")
+
+    monkeypatch.setattr(_tensor_out.tempfile, "TemporaryFile", no_journal)
+    with ArchiveReader(path, max_tensor_bytes=1) as reader:
+        observed = []
+        raw_reader = reader._local_raw_reader
+
+        def track_raw(info, **options):
+            fill = raw_reader(info, **options)
+            assert fill is not None and options["native_order"]
+
+            def write(target):
+                observed.append((info.name, target.nbytes))
+                return fill(target)
+
+            return write
+
+        monkeypatch.setattr(reader, "_local_raw_reader", track_raw)
+        assert (
+            reader.read_into_many(
+                destinations, transactional=False, max_journal_bytes=0
+            )
+            is destinations
+        )
+    assert observed == [(name, value.nbytes) for name, value in values.items()]
+    assert arena._version == initial_version + len(values)
+    assert arena[0].item() == arena[-1].item() == -1
+    assert all(
+        torch.equal(destinations[name], value) for name, value in values.items()
+    )

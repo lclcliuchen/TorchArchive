@@ -864,12 +864,13 @@ class ArchiveReader(Mapping):
         self,
         destinations,
         *,
+        transactional=True,
         dtype_policy="exact",
         journal_dir=None,
         max_journal_bytes=None,
         stage_payloads=True,
     ):
-        """Transactionally load named tensors into nonoverlapping CPU buffers."""
+        """Load named tensors into disjoint existing CPU buffers."""
 
         def visit_payloads(names, visit):
             ordered = sorted(names, key=lambda name: self.info(name).offset)
@@ -881,11 +882,15 @@ class ArchiveReader(Mapping):
             return _read_into_many(
                 self,
                 destinations,
+                transactional=transactional,
                 dtype_policy=dtype_policy,
                 journal_dir=journal_dir,
                 max_journal_bytes=max_journal_bytes,
                 stage_payloads=stage_payloads,
                 visit_payloads=visit_payloads,
+                raw_reader=lambda source, info: source._local_raw_reader(
+                    info, native_order=True
+                ),
             )
 
     def _read_tensor(self, name, chunks, *, read_raw=None):
