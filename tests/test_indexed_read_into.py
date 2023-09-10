@@ -123,8 +123,9 @@ def test_safetensors_read_into_checks_pinned_digest_before_mutating_buffer(
         assert torch.equal(result, torch.full_like(weight, -11))
 
 
+@pytest.mark.parametrize("transactional", [True, False])
 def test_batch_shard_selection_opens_each_required_shard_once(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, transactional
 ):
     manifest, _, values = _fixture(tmp_path)
     output = {
@@ -142,7 +143,9 @@ def test_batch_shard_selection_opens_each_required_shard_once(
             return open_shard(filename, **kwargs)
 
         monkeypatch.setattr(source, "_open", track_shard)
-        assert source.read_into_many(output) is output
+        assert (
+            source.read_into_many(output, transactional=transactional) is output
+        )
         assert len(observed) == len(expected_shards) == 2
         assert set(observed) == expected_shards and sentinels not in observed
     assert all(
@@ -150,7 +153,10 @@ def test_batch_shard_selection_opens_each_required_shard_once(
     )
 
 
-def test_http_batch_shard_corruption_keeps_all_cpu_buffers_unchanged(tmp_path):
+@pytest.mark.parametrize("transactional", [True, False])
+def test_http_batch_shard_corruption_checks_selected_payloads(
+    tmp_path, transactional
+):
     manifest, files, values = _fixture(tmp_path)
     anchor = hashlib.sha256(manifest.read_bytes()).hexdigest()
     with ArchiveReader(files[-1]) as last:
@@ -172,10 +178,14 @@ def test_http_batch_shard_corruption_keeps_all_cpu_buffers_unchanged(tmp_path):
             corrupted[offset] ^= 1
             data[paths[-1]] = bytes(corrupted)
             with pytest.raises(IntegrityError, match="right"):
-                source.read_into_many(output)
-            assert all(
-                torch.count_nonzero(value) == 0 for value in output.values()
-            )
+                source.read_into_many(output, transactional=transactional)
+            if transactional:
+                assert all(
+                    torch.count_nonzero(value) == 0 for value in output.values()
+                )
+            else:
+                assert output["left"].equal(values["left"])
+                assert output["scalar"].equal(values["scalar"])
             assert {entry[1] for entry in requests} == {
                 paths[0],
                 paths[1],

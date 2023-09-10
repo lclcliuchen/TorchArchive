@@ -631,6 +631,7 @@ class ShardedArchiveReader(Mapping):
         self,
         destinations,
         *,
+        transactional=True,
         dtype_policy="exact",
         journal_dir=None,
         max_journal_bytes=None,
@@ -648,11 +649,13 @@ class ShardedArchiveReader(Mapping):
             return _read_into_many(
                 self,
                 destinations,
+                transactional=transactional,
                 dtype_policy=dtype_policy,
                 journal_dir=journal_dir,
                 max_journal_bytes=max_journal_bytes,
                 stage_payloads=stage_payloads,
                 visit_payloads=visit_payloads,
+                allow_raw=True,
             )
 
     def iter_bytes(self, name, *, chunk_bytes=CHUNK_BYTES):

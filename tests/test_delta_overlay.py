@@ -679,7 +679,10 @@ def test_overlay_full_module_restore_validates_entire_state_before_writes(
     assert all(torch.all(value == -4) for value in target.state_dict().values())
 
 
-def test_batch_overlay_loads_inherited_and_changed_cpu_buffers(tmp_path):
+@pytest.mark.parametrize("transactional", [True, False])
+def test_batch_overlay_loads_inherited_and_changed_cpu_buffers(
+    tmp_path, transactional
+):
     base, delta, _, values = _checkpoint(tmp_path / "inputs", large=True)
     output = {
         name: torch.zeros_like(values[name])
@@ -687,7 +690,9 @@ def test_batch_overlay_loads_inherited_and_changed_cpu_buffers(tmp_path):
     }
     pointers = {name: value.data_ptr() for name, value in output.items()}
     with DeltaArchiveReader(base, delta, max_tensor_bytes=1) as reader:
-        assert reader.read_into_many(output) is output
+        assert (
+            reader.read_into_many(output, transactional=transactional) is output
+        )
     assert all(
         value.data_ptr() == pointers[name] for name, value in output.items()
     )

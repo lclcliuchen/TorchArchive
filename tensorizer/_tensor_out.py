@@ -133,7 +133,7 @@ def read_into_many(
     max_journal_bytes=None,
     stage_payloads=True,
     visit_payloads=None,
-    raw_reader=None,
+    allow_raw=False,
 ):
     if not isinstance(destinations, Mapping):
         raise TypeError("Tensor destinations must map names to CPU tensors")
@@ -181,7 +181,9 @@ def read_into_many(
                 def fill(source, name):
                     info = source.info(name)
                     read_raw = (
-                        None if raw_reader is None else raw_reader(source, info)
+                        source._local_raw_reader(info, native_order=True)
+                        if allow_raw
+                        else None
                     )
                     _fill_direct(source, name, outputs[name], info, read_raw)
 

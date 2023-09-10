@@ -888,9 +888,7 @@ class ArchiveReader(Mapping):
                 max_journal_bytes=max_journal_bytes,
                 stage_payloads=stage_payloads,
                 visit_payloads=visit_payloads,
-                raw_reader=lambda source, info: source._local_raw_reader(
-                    info, native_order=True
-                ),
+                allow_raw=True,
             )
 
     def _read_tensor(self, name, chunks, *, read_raw=None):
