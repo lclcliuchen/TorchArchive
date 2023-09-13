@@ -861,9 +861,11 @@ def test_http_byte_iterator_bounds_payload_and_rechecks_changed_etag(
 
 
 @pytest.mark.parametrize("s3", [False, True])
-@pytest.mark.parametrize("stage_payloads", [True, False])
+@pytest.mark.parametrize(
+    "transactional,stage_payloads", [(True, True), (True, False), (False, True)]
+)
 def test_batch_safetensors_restores_only_selected_pinned_bytes(
-    storage_server, official_checkpoint, s3, stage_payloads
+    storage_server, official_checkpoint, s3, transactional, stage_payloads
 ):
     values, _, anchor = official_checkpoint
     names = ("bias", "auxiliary", "weight")
@@ -910,7 +912,10 @@ def test_batch_safetensors_restores_only_selected_pinned_bytes(
             storage_server.requests.clear()
             assert (
                 reader.read_into_many(
-                    destinations, stage_payloads=stage_payloads
+                    destinations,
+                    stage_payloads=stage_payloads,
+                    transactional=transactional,
+                    max_journal_bytes=None if transactional else 0,
                 )
                 is destinations
             )
@@ -964,13 +969,20 @@ def test_batch_safetensors_restores_only_selected_pinned_bytes(
                 target.fill_(-9)
             with pytest.raises(IntegrityError, match="auxiliary.*SHA-256"):
                 reader.read_into_many(
-                    destinations, stage_payloads=stage_payloads
+                    destinations,
+                    stage_payloads=stage_payloads,
+                    transactional=transactional,
+                    max_journal_bytes=None if transactional else 0,
                 )
             if not stage_payloads:
                 assert saw_previous_write == [True]
-            assert all(
-                torch.all(value == -9) for value in destinations.values()
-            )
+            if transactional:
+                assert all(
+                    torch.all(value == -9) for value in destinations.values()
+                )
+            else:
+                assert destinations["bias"].equal(values["bias"])
+                assert destinations["weight"].equal(values["weight"])
     finally:
         if client is not None:
             client.close()

@@ -534,6 +534,7 @@ class RemoteSafetensorsIndexReader(Mapping):
         self,
         destinations,
         *,
+        transactional=True,
         dtype_policy="exact",
         journal_dir=None,
         max_journal_bytes=None,
@@ -546,6 +547,7 @@ class RemoteSafetensorsIndexReader(Mapping):
             return _read_into_many(
                 self,
                 destinations,
+                transactional=transactional,
                 dtype_policy=dtype_policy,
                 journal_dir=journal_dir,
                 max_journal_bytes=max_journal_bytes,
