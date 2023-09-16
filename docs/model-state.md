@@ -124,6 +124,13 @@ plus any encrypted framing. It requires two passes over selected payloads,
 which is most practical when local scratch space is scarce or the source is
 nearby.
 
+For a batch you can discard or refill if loading fails, pass
+`transactional=False`. This sends each selected payload straight to its
+destination buffer in one pass and uses no batch journals. Each payload is
+still checked as it is read. If the operation raises, treat all the destination
+buffers as invalid. With this option, `stage_payloads` has no effect. A remote
+shard reader configured to spool whole shards still uses its configured spool.
+
 ### Restore directly into a CPU model
 
 An initialized CPU model can receive the archive directly. This uses at most

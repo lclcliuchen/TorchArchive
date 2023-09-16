@@ -80,6 +80,17 @@ def main():
                 max_journal_bytes=destination_bytes,
                 stage_payloads=False,
             )
+            assert all(
+                torch.equal(outputs[name], value)
+                for name, value in reference.items()
+            )
+            arena[1:-1].fill_(0)
+            original.read_into_many(
+                outputs,
+                transactional=False,
+                dtype_policy="floating",
+                max_journal_bytes=0,
+            )
         assert all(
             torch.equal(outputs[name], value)
             for name, value in reference.items()
@@ -100,6 +111,7 @@ def main():
                     "destination_bytes": destination_bytes,
                     "staged_journal_budget_bytes": 2 * destination_bytes,
                     "replay_journal_budget_bytes": destination_bytes,
+                    "direct_journal_budget_bytes": 0,
                     "math_threads": torch.get_num_threads(),
                     "shared_arena_retained": True,
                     "damaged_late_shard_left_buffers_unchanged": True,
