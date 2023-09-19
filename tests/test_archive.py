@@ -512,3 +512,40 @@ def test_streaming_restore_verifies_every_tensor_before_first_write(tmp_path):
         == torch.count_nonzero(module.later)
         == 0
     )
+
+
+def test_state_dict_selection_limit_supports_exact_bytes_and_empty_tensors(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "selection.tza"
+    first = torch.arange(11, dtype=torch.int16)
+    second = torch.zeros(9, dtype=torch.float64)
+    empty = torch.empty(0, 4)
+    save_state_dict({"first": first, "second": second, "empty": empty}, path)
+
+    with ArchiveReader(path) as archive:
+        read = archive.read
+        observed = []
+
+        def track(name):
+            observed.append(name)
+            return read(name)
+
+        monkeypatch.setattr(archive, "read", track)
+        for limit in (-1, True):
+            with pytest.raises(ValueError, match="nonnegative integer"):
+                archive.load_state_dict(max_selection_bytes=limit)
+        with pytest.raises(ArchiveError, match="requires 94 bytes"):
+            archive.load_state_dict(max_selection_bytes=93)
+        assert observed == []
+        chosen = archive.load_state_dict(
+            (name for name in ("empty", "first", "first")),
+            max_selection_bytes=first.nbytes,
+        )
+        assert list(chosen) == observed == ["empty", "first"]
+        assert chosen["first"].equal(first) and chosen["empty"].shape == (0, 4)
+        zero_budget = archive.load_state_dict("empty", max_selection_bytes=0)
+        assert list(zero_budget) == ["empty"]
+    restored = load_state_dict(path, max_selection_bytes=94)
+    assert restored["second"].equal(second)
+    assert list(restored) == ["first", "second", "empty"]

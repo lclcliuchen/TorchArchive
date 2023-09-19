@@ -738,3 +738,28 @@ def test_direct_http_batch_merges_ranges_and_checks_each_tensor_digest(
         assert len(endpoint.requests) == 1
         assert endpoint.requests[0][2] == endpoint.etag
     assert outputs["first"].equal(values["first"].half())
+
+
+def test_http_state_dict_byte_preflight_needs_no_payload_requests(
+    tmp_path, endpoint
+):
+    path = tmp_path / "selection.tza"
+    values = {
+        "left": torch.arange(195, dtype=torch.float32),
+        "right": torch.arange(210, dtype=torch.float32),
+    }
+    save_state_dict(values, path, compression="zlib")
+    endpoint.archive = path.read_bytes()
+    total = sum(value.nbytes for value in values.values())
+    with ArchiveReader(endpoint.url, http=True) as reader:
+        endpoint.requests.clear()
+        with pytest.raises(ArchiveError, match=f"requires {total} bytes"):
+            reader.load_state_dict(max_selection_bytes=total - 1)
+        with pytest.raises(KeyError, match="unknown"):
+            reader.load_state_dict(
+                ("left", "unknown"), max_selection_bytes=total
+            )
+        assert endpoint.requests == []
+        state = reader.load_state_dict(max_selection_bytes=total)
+        assert len(endpoint.requests) == 1
+    assert all(state[name].equal(value) for name, value in values.items())

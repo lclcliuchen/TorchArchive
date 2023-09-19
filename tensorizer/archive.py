@@ -282,6 +282,35 @@ def _check_materialization_limit(info, limit):
         )
 
 
+def _state_dict_selection(reader, names, max_selection_bytes):
+    if isinstance(names, str):
+        names = (names,)
+    selected = reader if names is None else names
+    if max_selection_bytes is None:
+        return selected
+    if isinstance(max_selection_bytes, bool):
+        raise ValueError(
+            "State dictionary byte limit must be a nonnegative integer"
+        )
+    limit = operator.index(max_selection_bytes)
+    if limit < 0:
+        raise ValueError(
+            "State dictionary byte limit must be a nonnegative integer"
+        )
+
+    unique = dict.fromkeys(selected)
+    total = 0
+    for name in unique:
+        info = reader.info(name)
+        _check_materialization_limit(info, reader._max_tensor_bytes)
+        total += info.nbytes
+    if total > limit:
+        raise ArchiveError(
+            f"State dictionary selection requires {total} bytes, exceeding the limit of {limit}"
+        )
+    return unique
+
+
 def _restore_targets(reader, module, *, streaming):
     if type(streaming) is not bool:
         raise TypeError("streaming must be a boolean")
@@ -1092,11 +1121,9 @@ class ArchiveReader(Mapping):
                 names, chunks, partial(visit, self), decode_workers
             )
 
-    def load_state_dict(self, names=None):
-        """Read selected tensors as a PyTorch state dictionary."""
-        if isinstance(names, str):
-            names = (names,)
-        selected = self if names is None else names
+    def load_state_dict(self, names=None, *, max_selection_bytes=None):
+        """Read selected tensors within an optional total CPU tensor byte limit."""
+        selected = _state_dict_selection(self, names, max_selection_bytes)
         result = OrderedDict()
 
         def read_tensor(name):
@@ -1331,6 +1358,7 @@ def load_state_dict(
     path,
     *,
     max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
+    max_selection_bytes=None,
     http=False,
     s3=False,
     s3_client=None,
@@ -1353,7 +1381,7 @@ def load_state_dict(
         encryption_key=encryption_key,
         prefetch_workers=prefetch_workers,
     ) as reader:
-        return reader.load_state_dict()
+        return reader.load_state_dict(max_selection_bytes=max_selection_bytes)
 
 
 def repack_archive(
