@@ -34,6 +34,7 @@ from .archive import (
     _restore_targets,
     _restore_values,
     _separate_paths,
+    _state_dict_selection,
     _write,
 )
 from .format import (
@@ -809,10 +810,11 @@ class ShardedArchiveReader(Mapping):
             verify_payloads=verify_payloads,
         )
 
-    def load_state_dict(self, names=None):
-        """Load the selected tensors and their global PyTorch module metadata."""
+    def load_state_dict(self, names=None, *, max_selection_bytes=None):
+        """Load tensors and module metadata with an optional total byte limit."""
+        selected = _state_dict_selection(self, names, max_selection_bytes)
         state = OrderedDict()
-        for filename, group in self._groups(names):
+        for filename, group in self._groups(selected):
             with self._open(filename) as archive:
                 state.update(archive.load_state_dict(group))
         if self._metadata is not None:

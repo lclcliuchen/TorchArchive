@@ -25,6 +25,7 @@ from .archive import (
     _restore_targets,
     _restore_values,
     _separate_paths,
+    _state_dict_selection,
 )
 from .delta import (
     _SHA256,
@@ -412,14 +413,15 @@ class DeltaArchiveReader(Mapping):
             verify_payloads=verify_payloads,
         )
 
-    def load_state_dict(self, names=None):
-        """Materialize selected final-state tensors on CPU."""
+    def load_state_dict(self, names=None, *, max_selection_bytes=None):
+        """Load final-state tensors with an optional total CPU byte limit."""
+        selected = _state_dict_selection(self, names, max_selection_bytes)
         state = OrderedDict()
 
         def read(source, name):
             state[name] = source.read(name)
 
-        self._visit(names, read)
+        self._visit(selected, read)
         if self._metadata is not None:
             state._metadata = self.state_metadata
         return state

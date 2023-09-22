@@ -729,3 +729,21 @@ def test_batch_overlay_validates_sources_again_before_publishing(
         with pytest.raises(IntegrityError, match="changed"):
             reader.read_into_many(output, stage_payloads=stage_payloads)
     assert all(torch.all(value == -1) for value in output.values())
+
+
+def test_remote_overlay_state_budget_checks_all_keys_before_fetching(tmp_path):
+    base, delta, _, values = _checkpoint(tmp_path / "inputs", large=True)
+    names = ("same", "change", "added")
+    selected = sum(values[name].nbytes for name in names)
+    with _endpoint(base, (delta,)) as (origin, paths, _, _, requests):
+        with DeltaArchiveReader(*(origin + path for path in paths)) as reader:
+            requests.clear()
+            with pytest.raises(
+                ArchiveError, match=f"requires {selected} bytes"
+            ):
+                reader.load_state_dict(names, max_selection_bytes=selected - 1)
+            assert not requests
+            result = reader.load_state_dict(names, max_selection_bytes=selected)
+            assert sum(item[4] for item in requests) == selected
+    assert list(result) == list(names)
+    assert all(result[name].equal(values[name]) for name in names)

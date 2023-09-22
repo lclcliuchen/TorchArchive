@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from tensorizer import (
+    ArchiveError,
     ArchiveReader,
     IntegrityError,
     RemoteSafetensorsIndexReader,
@@ -243,3 +244,25 @@ def test_replay_batch_rolls_back_previous_cpu_buffer_after_late_remote_shard_cha
             paths[-1],
         }
     assert all(torch.all(value == -1) for value in output.values())
+
+
+def test_remote_shard_state_budget_rejects_before_admitting_shards(tmp_path):
+    manifest, files, values = _fixture(tmp_path)
+    expected = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    chosen = ("right", "left")
+    payload = sum(values[name].nbytes for name in chosen)
+    with _endpoint(manifest, files) as (origin, paths, _, _, requests):
+        with RemoteShardedArchiveReader(
+            origin + paths[0],
+            http=True,
+            range_only=True,
+            expected_manifest_sha256=expected,
+        ) as source:
+            requests.clear()
+            with pytest.raises(ArchiveError, match=f"requires {payload} bytes"):
+                source.load_state_dict(chosen, max_selection_bytes=payload - 1)
+            assert not requests
+            state = source.load_state_dict(chosen, max_selection_bytes=payload)
+        assert {entry[1] for entry in requests} == {paths[1], paths[-1]}
+    assert list(state) == list(chosen)
+    assert all(state[name].equal(values[name]) for name in chosen)
