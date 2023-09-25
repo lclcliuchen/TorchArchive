@@ -196,7 +196,9 @@ def _unpack(args):
     if not (args.http or args.s3 or args.redis):
         _separate_paths(Path(args.archive), args.destination)
     with _reader(args, output=args.destination) as reader:
-        state = reader.load_state_dict(args.names or None)
+        state = reader.load_state_dict(
+            args.names or None, max_selection_bytes=args.max_selection_bytes
+        )
     with _AtomicFile(args.destination) as output:
         torch.save(state, output.file)
         output.commit()
@@ -1427,6 +1429,11 @@ def main(argv=None):
     _prefetch_option(unpack)
     unpack.add_argument("destination", type=Path)
     unpack.add_argument("names", nargs="*")
+    unpack.add_argument(
+        "--max-selection-bytes",
+        type=int,
+        help="reject selections that exceed this total decoded tensor byte limit",
+    )
     unpack.set_defaults(run=_unpack)
 
     torch_import = commands.add_parser(

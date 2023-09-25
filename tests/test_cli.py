@@ -122,3 +122,26 @@ def test_cli_exports_legacy_and_verifies_sharded_archive(tmp_path, capsys):
         reader.verify()
         for name, tensor in weights.items():
             torch.testing.assert_close(reader[name], tensor)
+
+
+def test_cli_unpack_selection_budget_preserves_prior_output_on_failure(
+    tmp_path, capsys
+):
+    source = tmp_path / "source.tza"
+    destination = tmp_path / "selected.pt"
+    values = {
+        "first": torch.zeros(10, dtype=torch.float32),
+        "second": torch.zeros(9, dtype=torch.int16),
+    }
+    save_state_dict(values, source, compression="zlib")
+    destination.write_bytes(b"prior export")
+    before = ["unpack", str(source), str(destination)]
+    with pytest.raises(SystemExit, match="1"):
+        main([*before, "--max-selection-bytes", "57"])
+    assert "requires 58 bytes" in capsys.readouterr().err
+    assert destination.read_bytes() == b"prior export"
+
+    main([*before, "first", "--max-selection-bytes", "40"])
+    selected = torch.load(destination, map_location="cpu", weights_only=True)
+    assert list(selected) == ["first"]
+    assert selected["first"].equal(values["first"])

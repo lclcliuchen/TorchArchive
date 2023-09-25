@@ -42,6 +42,24 @@ with a version counter use the worker pool, including strided views. Keep the st
 saving. Entries stay in state-dictionary order, and the writer finishes any
 authenticated framing before replacing the destination.
 
+### Limit state dictionary allocations
+
+Pass `max_selection_bytes` to `ArchiveReader.load_state_dict` to cap the
+combined decoded size of selected tensors. The reader checks the index before
+reading any of their payloads. It counts each requested name once and includes
+all of each tensor's logical bytes. Python objects, state metadata, and
+transport buffers are outside this limit. A separate `max_tensor_bytes` limit
+applies to each whole tensor.
+
+```python
+with ArchiveReader("model.tza", max_tensor_bytes=16 << 20) as archive:
+    weights = archive.load_state_dict(("weight", "bias"), max_selection_bytes=24 << 20)
+```
+
+The same selection cap works with local and remote sharded readers and delta
+overlays. Use the [buffer API](#read-a-batch-into-existing-cpu-storage) to
+reuse memory that is already allocated.
+
 ### Read into an existing CPU tensor
 
 Use `read_into` to reuse caller-allocated storage. The CPU destination must

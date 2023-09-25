@@ -18,6 +18,14 @@ PyTorch's weights-only loader. Pass `--encode-workers 2` to enable parallel
 CPU encoding. `unpack` can accept tensor names to export a subset. The same
 commands are available through `python -m tensorizer`.
 
+Use `--max-selection-bytes` with `unpack` to bound the combined decoded
+tensor sizes. The command checks the index before reading selected payloads or
+replacing the output file.
+
+```sh
+tensorizer unpack model.tza weights.pt weight bias --max-selection-bytes 25165824
+```
+
 When writing PyTorch CPU tensors, Tensorizer reads strided views in logical
 row-major order and uses contiguous conversion blocks of up to 1 MiB. This
 covers transposed and channels-last tensors, repeated views, and conjugated
