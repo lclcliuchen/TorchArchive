@@ -763,3 +763,50 @@ def test_http_state_dict_byte_preflight_needs_no_payload_requests(
         state = reader.load_state_dict(max_selection_bytes=total)
         assert len(endpoint.requests) == 1
     assert all(state[name].equal(value) for name, value in values.items())
+
+
+def test_sparse_http_rows_verify_each_page_once_and_reject_late_corruption(
+    tmp_path, endpoint
+):
+    from tensorizer.rows import TensorRowReader, build_row_index
+
+    source, sidecar = tmp_path / "sparse.tza", tmp_path / "sparse.tzr"
+    value = torch.arange(256 * 972, dtype=torch.int16).reshape(256, 972)
+    chosen = (54, 1, 2, 54, 28, 1)
+    row_bytes = value[0].nbytes
+    page_bytes = 4096
+    save_state_dict({"value": value}, source)
+    fingerprint = build_row_index(source, sidecar, page_bytes=page_bytes)
+    endpoint.archive = source.read_bytes()
+    with ArchiveReader(
+        endpoint.url, http=True, max_tensor_bytes=len(chosen) * row_bytes
+    ) as archive:
+        reader = TensorRowReader(archive, sidecar, expected_sha256=fingerprint)
+        endpoint.requests.clear()
+        with pytest.raises(ValueError, match="row index"):
+            reader.gather_rows("value", [1, 256])
+        assert not endpoint.requests
+        assert reader.gather_rows("value", chosen).equal(value[list(chosen)])
+        pages = sorted(
+            {
+                page
+                for index in chosen
+                for page in range(
+                    index * row_bytes // page_bytes,
+                    ((index + 1) * row_bytes - 1) // page_bytes + 1,
+                )
+            }
+        )
+        offset = archive.info("value").offset
+        assert [start for start, *_ in endpoint.requests] == [
+            offset + page * page_bytes for page in pages
+        ]
+        assert all(
+            match == endpoint.etag for _, _, match, *_ in endpoint.requests
+        )
+
+        altered = bytearray(endpoint.archive)
+        altered[offset + pages[-1] * page_bytes] ^= 1
+        endpoint.archive = bytes(altered)
+        with pytest.raises(IntegrityError, match=f"page {pages[-1]} SHA-256"):
+            reader.gather_rows("value", chosen)

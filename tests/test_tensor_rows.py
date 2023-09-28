@@ -238,3 +238,46 @@ def test_rejects_compression_encryption_scalar_and_trailing_index_data(
         pytest.raises(ArchiveError, match="matching key option"),
     ):
         TensorRowReader(archive, index, expected_sha256=anchor)
+
+
+def test_sparse_encrypted_rows_preserve_duplicates_and_unaligned_row_order(
+    tmp_path,
+):
+    pytest.importorskip("cryptography")
+    source, index = tmp_path / "source.tze", tmp_path / "rows.tzr"
+    key = b"r" * 32
+    value = torch.arange(51 * 2053, dtype=torch.float32).reshape(51, 2053)
+    chosen = (31, 0, 16, 31, 1, 0)
+    reference = value[list(chosen)]
+    save_state_dict({"weight": value}, source, encryption_key=key)
+    anchor = build_row_index(source, index, encryption_key=key, page_bytes=4096)
+    with ArchiveReader(
+        source, encryption_key=key, max_tensor_bytes=reference.nbytes
+    ) as archive:
+        reader = TensorRowReader(
+            archive, index, expected_sha256=anchor, encryption_key=key
+        )
+        actual = reader.gather_rows("weight", torch.tensor(chosen))
+        assert actual.is_contiguous() and actual.equal(reference)
+        with pytest.raises(ArchiveError, match="row selection exceeds"):
+            reader.gather_rows("weight", (*chosen, 1))
+        for invalid in (True, torch.tensor(False), 2.5):
+            with pytest.raises(TypeError):
+                reader.gather_rows("weight", [invalid])
+        for invalid in (-1, len(value)):
+            with pytest.raises(ValueError, match="row index"):
+                reader.gather_rows("weight", [invalid])
+
+
+def test_sparse_empty_and_zero_width_selections_preserve_shape(tmp_path):
+    source, index = tmp_path / "source", tmp_path / "rows"
+    save_state_dict(
+        {"empty": torch.empty((2, 0, 3)), "full": torch.arange(8)}, source
+    )
+    anchor = build_row_index(source, index)
+    with ArchiveReader(source) as archive:
+        reader = TensorRowReader(archive, index, expected_sha256=anchor)
+        assert reader.gather_rows("empty", [1, 0, 1]).shape == (3, 0, 3)
+        assert reader.gather_rows("full", []).shape == (0,)
+        with pytest.raises(ValueError, match="row index"):
+            reader.gather_rows("empty", [2])

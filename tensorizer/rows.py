@@ -9,8 +9,11 @@ import stat
 import struct
 import sys
 from contextlib import closing, contextmanager
+from functools import partial
+from itertools import islice
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from ._http import HTTPRangeFile
@@ -381,6 +384,34 @@ def _row_index(value):
     return operator.index(value)
 
 
+def _gather_indices(indices, count, limit, *, materialize):
+    def checked():
+        for raw in indices:
+            if isinstance(raw, np.bool_) or (
+                isinstance(raw, torch.Tensor) and raw.dtype == torch.bool
+            ):
+                raise TypeError("Tensor row indices must be integers")
+            index = _row_index(raw)
+            if not 0 <= index < limit:
+                raise ValueError(
+                    f"Tensor row index {index} is outside the {limit} available rows"
+                )
+            yield index
+
+    values = checked()
+    if not materialize:
+        if (
+            sum(1 for _ in islice(values, count)) != count
+            or next(values, None) is not None
+        ):
+            raise ValueError("Tensor row selection length changed")
+        return None
+    result = np.fromiter(values, dtype=np.int64, count=count)
+    if next(values, None) is not None:
+        raise ValueError("Tensor row selection length changed")
+    return result
+
+
 class TensorRowReader:
     """Read verified first-axis ranges using a trusted index and borrowed archive."""
 
@@ -423,32 +454,69 @@ class TensorRowReader:
         self._data = data
         self._page_bytes = size
 
+    def _read_page(self, info, page):
+        offset = page * self._page_bytes
+        width = min(self._page_bytes, info.nbytes - offset)
+        data = self._archive._read_at(info.offset + offset, width)
+        index = self._locations[info.name] + page * _DIGEST_BYTES
+        if (
+            hashlib.sha256(data).digest()
+            != self._data[index : index + _DIGEST_BYTES]
+        ):
+            raise IntegrityError(
+                f"Tensor {info.name!r} row page {page} SHA-256 verification failed"
+            )
+        return memoryview(data)
+
     def _copy_rows(self, info, first, stop, destination):
         page_bytes = self._page_bytes
-        table = self._locations[info.name]
         for page in range(first // page_bytes, (stop - 1) // page_bytes + 1):
             offset = page * page_bytes
-            width = min(page_bytes, info.nbytes - offset)
-            data = self._archive._read_at(info.offset + offset, width)
-            index = table + page * _DIGEST_BYTES
-            if (
-                hashlib.sha256(data).digest()
-                != self._data[index : index + _DIGEST_BYTES]
-            ):
-                raise IntegrityError(
-                    f"Tensor {info.name!r} row page {page} SHA-256 verification failed"
-                )
-            left, right = max(first, offset), min(stop, offset + width)
-            destination[left - first : right - first] = memoryview(data)[
+            data = self._read_page(info, page)
+            left, right = max(first, offset), min(stop, offset + len(data))
+            destination[left - first : right - first] = data[
                 left - offset : right - offset
             ]
 
-    def read_rows(self, name, start, stop):
-        """Return a contiguous CPU tensor for the half-open range [start, stop)."""
+    def _gather_rows(self, info, row_bytes, indices, destination):
+        page_bytes = self._page_bytes
+        order = indices.argsort()
+        first = 0
+        loaded_page = -1
+        while first < len(order):
+            index = int(indices[order[first]])
+            last = first + 1
+            while last < len(order) and indices[order[last]] == index:
+                last += 1
+            start, stop = index * row_bytes, (index + 1) * row_bytes
+            for page in range(
+                start // page_bytes, (stop - 1) // page_bytes + 1
+            ):
+                offset = page * page_bytes
+                if page != loaded_page:
+                    data = self._read_page(info, page)
+                    loaded_page = page
+                left, right = max(start, offset), min(stop, offset + len(data))
+                part = data[left - offset : right - offset]
+                for output_row in order[first:last]:
+                    begin = int(output_row) * row_bytes + left - start
+                    destination[begin : begin + len(part)] = part
+            first = last
+
+    def _row_info(self, name):
         if name not in self._locations:
             raise KeyError(f"Tensor {name!r} is absent from the row index")
-        archive = self._archive
-        info = archive.info(name)
+        return self._archive.info(name)
+
+    def _check_row_bytes(self, info, byte_count):
+        if byte_count > self._archive._max_tensor_bytes:
+            raise ArchiveError(
+                f"Tensor {info.name!r} row selection exceeds the materialization limit"
+            )
+
+    def read_rows(self, name, start, stop):
+        """Return a contiguous CPU tensor for the half-open range [start, stop)."""
+        info = self._row_info(name)
         first, last = _row_index(start), _row_index(stop)
         if not 0 <= first <= last <= info.shape[0]:
             raise ValueError(
@@ -456,11 +524,34 @@ class TensorRowReader:
             )
         row_bytes = info.nbytes // info.shape[0] if info.shape[0] else 0
         byte_count = (last - first) * row_bytes
-        if byte_count > archive._max_tensor_bytes:
-            raise ArchiveError(
-                f"Tensor {name!r} row selection exceeds the materialization limit"
-            )
-        shape = (last - first, *info.shape[1:])
+        self._check_row_bytes(info, byte_count)
+        return self._materialize_rows(
+            info,
+            last - first,
+            byte_count,
+            partial(self._copy_rows, info, first * row_bytes, last * row_bytes),
+        )
+
+    def gather_rows(self, name, indices):
+        """Return rows in input order, verifying each contributing page once."""
+        info = self._row_info(name)
+        count = len(indices)
+        row_bytes = info.nbytes // info.shape[0] if info.shape[0] else 0
+        byte_count = count * row_bytes
+        self._check_row_bytes(info, byte_count)
+        selected = _gather_indices(
+            indices, count, info.shape[0], materialize=bool(byte_count)
+        )
+        return self._materialize_rows(
+            info,
+            count,
+            byte_count,
+            partial(self._gather_rows, info, row_bytes, selected),
+        )
+
+    def _materialize_rows(self, info, count, byte_count, copy_rows):
+        archive = self._archive
+        shape = (count, *info.shape[1:])
         dtype = getattr(torch, info.dtype, None)
         if not isinstance(dtype, torch.dtype):
             raise ArchiveError(
@@ -480,14 +571,12 @@ class TensorRowReader:
                 tensor = torch.empty(shape, dtype=dtype, device="cpu")
             except (RuntimeError, OverflowError) as error:
                 raise ArchiveError(
-                    f"Cannot allocate tensor rows {name!r} with shape {shape}"
+                    f"Cannot allocate tensor rows {info.name!r} with shape {shape}"
                 ) from error
             if byte_count:
                 raw = tensor.reshape(-1).view(torch.uint8).numpy()
                 with memoryview(raw) as target:
-                    self._copy_rows(
-                        info, first * row_bytes, last * row_bytes, target
-                    )
+                    copy_rows(target)
                 lane = DTYPES[info.dtype][1]
                 if sys.byteorder != "little" and lane > 1:
                     raw.view(f"u{lane}").byteswap(inplace=True)
