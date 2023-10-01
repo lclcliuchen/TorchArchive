@@ -6,6 +6,7 @@ import struct
 import sys
 from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -20,7 +21,13 @@ from .format import (
     IntegrityError,
     _no_duplicate_fields,
 )
-from .rows import _DigestWriter, _page_bytes, _row_index
+from .rows import (
+    _copy_sparse_rows,
+    _DigestWriter,
+    _gather_indices,
+    _page_bytes,
+    _row_index,
+)
 from .safetensors_index import _fingerprint, _shard_path
 from .safetensors_io import (
     _header_integer,
@@ -239,7 +246,7 @@ class SafetensorsRowReader:
                 )
         self._reader = reader
 
-    def _selection(self, name, start, stop):
+    def _bound_tensor(self, name):
         location, table = self._locations[name]
         reader = self._reader
         reader._select((name,))
@@ -250,6 +257,10 @@ class SafetensorsRowReader:
             raise IntegrityError(
                 f"Safetensors row catalog header or extent mismatch for {name!r}"
             )
+        return path, shard, record, location, table
+
+    def _selection(self, name, start, stop):
+        path, shard, record, location, table = self._bound_tensor(name)
         first, last = _row_index(start), _row_index(stop)
         if not 0 <= first <= last <= record.shape[0]:
             raise ValueError(
@@ -272,62 +283,106 @@ class SafetensorsRowReader:
             ),
         )
 
+    def _read_block(self, name, location, table, file, block):
+        offset = block * self._block_bytes
+        size = min(self._block_bytes, location.nbytes - offset)
+        file.seek(location.offset + offset)
+        data = _read_exact(file, size, "row block")
+        digest = table + block * _DIGEST_BYTES
+        if (
+            hashlib.sha256(data).digest()
+            != self._data[digest : digest + _DIGEST_BYTES]
+        ):
+            raise IntegrityError(
+                f"Safetensors tensor {name!r} row block {block} failed SHA-256 verification"
+            )
+        return memoryview(data)
+
     def _blocks(self, name, path, shard, location, table, start, stop):
         if start == stop:
             return
-        reader = self._reader
         width = self._block_bytes
-        with reader._open_shard(
+        with self._reader._open_shard(
             path, shard.identity, shard.size, pinned=True
         ) as (file, _, _):
             for block in range(start // width, (stop - 1) // width + 1):
                 offset = block * width
-                size = min(width, location.nbytes - offset)
-                file.seek(location.offset + offset)
-                data = _read_exact(file, size, "row block")
-                digest = table + block * _DIGEST_BYTES
-                if (
-                    hashlib.sha256(data).digest()
-                    != self._data[digest : digest + _DIGEST_BYTES]
-                ):
-                    raise IntegrityError(
-                        f"Safetensors tensor {name!r} row block {block} failed SHA-256 verification"
-                    )
-                left, right = max(offset, start), min(offset + size, stop)
-                yield memoryview(data)[left - offset : right - offset]
+                data = self._read_block(name, location, table, file, block)
+                left, right = max(offset, start), min(offset + len(data), stop)
+                yield data[left - offset : right - offset]
+
+    def _check_selection_size(self, nbytes):
+        if nbytes > min(
+            self._reader._max_tensor_bytes, self._reader._selection_limit
+        ):
+            raise ArchiveError(
+                "Safetensors row selection exceeds the materialization byte limit"
+            )
+
+    def _materialize(self, dtype, shape, nbytes, fill):
+        torch_dtype = getattr(torch, dtype, None)
+        if not isinstance(torch_dtype, torch.dtype):
+            raise ArchiveError(
+                f"This PyTorch build does not support dtype {dtype!r}"
+            )
+        try:
+            result = torch.empty(shape, dtype=torch_dtype, device="cpu")
+        except (RuntimeError, OverflowError) as error:
+            raise ArchiveError(
+                f"Cannot allocate Safetensors rows with shape {shape}"
+            ) from error
+        if nbytes:
+            raw = result.reshape(-1).view(torch.uint8).numpy()
+            with memoryview(raw) as target:
+                fill(target)
+            lane = DTYPES[dtype][1]
+            if sys.byteorder != "little" and lane > 1:
+                raw.view(f"u{lane}").byteswap(inplace=True)
+        return result
 
     def read_rows(self, name, start, stop):
         """Return verified rows in a contiguous CPU tensor."""
         with self._reader._lock:
             dtype, shape, nbytes, blocks = self._selection(name, start, stop)
-            if nbytes > min(
-                self._reader._max_tensor_bytes, self._reader._selection_limit
-            ):
-                raise ArchiveError(
-                    "Safetensors row selection exceeds the materialization byte limit"
-                )
-            torch_dtype = getattr(torch, dtype, None)
-            if not isinstance(torch_dtype, torch.dtype):
-                raise ArchiveError(
-                    f"This PyTorch build does not support dtype {dtype!r}"
-                )
-            try:
-                result = torch.empty(shape, dtype=torch_dtype, device="cpu")
-            except (RuntimeError, OverflowError) as error:
-                raise ArchiveError(
-                    f"Cannot allocate Safetensors rows {name!r} with shape {shape}"
-                ) from error
-            if nbytes:
-                raw = result.reshape(-1).view(torch.uint8).numpy()
+            self._check_selection_size(nbytes)
+
+            def fill(target):
                 offset = 0
-                with memoryview(raw) as target, closing(blocks):
+                with closing(blocks):
                     for data in blocks:
                         target[offset : offset + len(data)] = data
                         offset += len(data)
-                lane = DTYPES[dtype][1]
-                if sys.byteorder != "little" and lane > 1:
-                    raw.view(f"u{lane}").byteswap(inplace=True)
-            return result
+
+            return self._materialize(dtype, shape, nbytes, fill)
+
+    def gather_rows(self, name, indices):
+        """Return rows in request order, checking each selected block once."""
+        with self._reader._lock:
+            path, shard, record, location, table = self._bound_tensor(name)
+            count = len(indices)
+            height = record.shape[0]
+            row_bytes = location.nbytes // height if height else 0
+            nbytes = count * row_bytes
+            self._check_selection_size(nbytes)
+            chosen = _gather_indices(
+                indices, count, height, materialize=bool(nbytes)
+            )
+
+            def fill(target):
+                with self._reader._open_shard(
+                    path, shard.identity, shard.size, pinned=True
+                ) as (file, _, _):
+                    _copy_sparse_rows(
+                        row_bytes,
+                        chosen,
+                        self._block_bytes,
+                        partial(self._read_block, name, location, table, file),
+                        target,
+                    )
+
+            return self._materialize(
+                record.dtype, (count, *record.shape[1:]), nbytes, fill
+            )
 
     def write_archive(
         self,

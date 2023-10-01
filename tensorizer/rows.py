@@ -412,6 +412,29 @@ def _gather_indices(indices, count, limit, *, materialize):
     return result
 
 
+def _copy_sparse_rows(row_bytes, indices, page_bytes, read_page, destination):
+    order = indices.argsort()
+    first = 0
+    loaded_page = -1
+    while first < len(order):
+        index = int(indices[order[first]])
+        last = first + 1
+        while last < len(order) and indices[order[last]] == index:
+            last += 1
+        start, stop = index * row_bytes, (index + 1) * row_bytes
+        for page in range(start // page_bytes, (stop - 1) // page_bytes + 1):
+            offset = page * page_bytes
+            if page != loaded_page:
+                data = read_page(page)
+                loaded_page = page
+            left, right = max(start, offset), min(stop, offset + len(data))
+            part = data[left - offset : right - offset]
+            for output_row in order[first:last]:
+                begin = int(output_row) * row_bytes + left - start
+                destination[begin : begin + len(part)] = part
+        first = last
+
+
 class TensorRowReader:
     """Read verified first-axis ranges using a trusted index and borrowed archive."""
 
@@ -478,31 +501,6 @@ class TensorRowReader:
                 left - offset : right - offset
             ]
 
-    def _gather_rows(self, info, row_bytes, indices, destination):
-        page_bytes = self._page_bytes
-        order = indices.argsort()
-        first = 0
-        loaded_page = -1
-        while first < len(order):
-            index = int(indices[order[first]])
-            last = first + 1
-            while last < len(order) and indices[order[last]] == index:
-                last += 1
-            start, stop = index * row_bytes, (index + 1) * row_bytes
-            for page in range(
-                start // page_bytes, (stop - 1) // page_bytes + 1
-            ):
-                offset = page * page_bytes
-                if page != loaded_page:
-                    data = self._read_page(info, page)
-                    loaded_page = page
-                left, right = max(start, offset), min(stop, offset + len(data))
-                part = data[left - offset : right - offset]
-                for output_row in order[first:last]:
-                    begin = int(output_row) * row_bytes + left - start
-                    destination[begin : begin + len(part)] = part
-            first = last
-
     def _row_info(self, name):
         if name not in self._locations:
             raise KeyError(f"Tensor {name!r} is absent from the row index")
@@ -546,7 +544,13 @@ class TensorRowReader:
             info,
             count,
             byte_count,
-            partial(self._gather_rows, info, row_bytes, selected),
+            partial(
+                _copy_sparse_rows,
+                row_bytes,
+                selected,
+                self._page_bytes,
+                partial(self._read_page, info),
+            ),
         )
 
     def _materialize_rows(self, info, count, byte_count, copy_rows):

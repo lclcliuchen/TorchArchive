@@ -305,3 +305,44 @@ def test_cli_catalog_and_native_rows(
     )
     with ArchiveReader(output) as reader:
         assert torch.equal(reader.read(_NAME), reference[253:259])
+
+
+def test_sparse_safetensors_reads_each_block_of_the_receipt_version_once(
+    publication, tmp_path
+):
+    server, client, receipt, model, reference, path, wire = publication
+    catalog, anchor = _build(tmp_path, receipt, client)
+    selected = next(
+        shard
+        for shard in receipt.shards
+        if shard.uri.endswith(path.split("/")[-1])
+    )
+    version = selected.publication.version_id
+    with server.lock:
+        server.object(INDEX_PATH).store(b"new pointer")
+        server.object(path).store(b"new payload")
+
+    requested = (20001, 256, 0, 20000, 256, 32768)
+    with receipt.open_reader(s3_client=client) as network:
+        rows = SafetensorsRowReader(network, catalog, expected_sha256=anchor)
+        network.info(_NAME)
+        server.events.clear()
+        with pytest.raises(ValueError, match="row index"):
+            rows.gather_rows(_NAME, [0, 32769])
+        assert _ranges(server) == []
+        actual = rows.gather_rows(_NAME, requested)
+        assert actual.equal(reference[list(requested)])
+        assert actual.equal(model(torch.tensor(requested)).detach())
+        header = 8 + struct.unpack_from("<Q", wire)[0]
+        blocks = sorted(
+            {index * reference[0].nbytes // _BLOCK for index in requested}
+        )
+        assert _ranges(server) == [
+            (
+                path,
+                version,
+                header + block * _BLOCK,
+                min(len(wire), header + (block + 1) * _BLOCK) - 1,
+            )
+            for block in blocks
+        ]
