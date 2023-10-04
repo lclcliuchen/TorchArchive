@@ -69,6 +69,33 @@ blocks needed to authenticate the selected pages.
 In Python, pass `encryption_key=` to `build_row_index`, `ArchiveReader`,
 and `TensorRowReader` for encrypted row access.
 
+### Read sparse rows for embedding lookups
+
+`TensorRowReader.gather_rows(name, indices)` accepts a sized collection of
+integer indices, such as a list or a one-dimensional PyTorch integer tensor.
+It returns the rows in request order, including repeated indices. Each
+required page is read and authenticated once. The existing tensor
+materialization limit applies to the decoded result. The selection also uses
+two compact integer index arrays to preserve output order.
+
+```python
+from tensorizer import ArchiveReader, TensorRowReader
+
+with ArchiveReader("model.tza") as archive:
+    rows = TensorRowReader(archive, "model.tzr", expected_sha256=index_sha256)
+    embeddings = rows.gather_rows("embedding.weight", [2051, 9, 2051, 256])
+```
+
+Use the same trusted sidecar to write the selection to a standalone archive.
+
+```sh
+tensorizer gather-rows model.tza model.tzr embedding.weight chosen.tza 2051 9 2051 256 \
+  --index-sha256 "$INDEX_SHA256"
+```
+
+The CLI keeps encrypted input encrypted using the supplied `--key-file`.
+A bad selected page prevents the output archive from being published.
+
 ### Prefetch ranges in parallel
 
 Bulk loading, verification, and meta model hydration support opt-in range

@@ -281,3 +281,47 @@ def test_sparse_empty_and_zero_width_selections_preserve_shape(tmp_path):
         assert reader.gather_rows("full", []).shape == (0,)
         with pytest.raises(ValueError, match="row index"):
             reader.gather_rows("empty", [2])
+
+
+def test_sparse_row_cli_keeps_encryption_and_preserves_output_on_corruption(
+    tmp_path, capsys
+):
+    aead = pytest.importorskip("tensorizer._aead")
+    source, index, key_file, output = (
+        tmp_path / name
+        for name in ("source.tze", "rows.tzr", "key", "gathered.tze")
+    )
+    key = b"q" * 32
+    key_file.write_bytes(key)
+    values = torch.arange(6000).reshape(3000, 2)
+    save_state_dict({"weights": values}, source, encryption_key=key)
+    fingerprint = build_row_index(
+        source, index, encryption_key=key, page_bytes=4096
+    )
+    args = [
+        "gather-rows",
+        str(source),
+        str(index),
+        "weights",
+        str(output),
+        "2200",
+        "3",
+        "2200",
+        "--index-sha256",
+        fingerprint,
+        "--key-file",
+        str(key_file),
+    ]
+    main(args)
+    with ArchiveReader(output, encryption_key=key) as gathered:
+        assert gathered.read("weights").equal(values[[2200, 3, 2200]])
+    original = output.read_bytes()
+    with source.open("r+b") as archive:
+        archive.seek(aead.HEADER.size + values[2200].nbytes * 2200)
+        previous = archive.read(1)
+        archive.seek(-1, os.SEEK_CUR)
+        archive.write(bytes((previous[0] ^ 1,)))
+    with pytest.raises(SystemExit, match="1"):
+        main(args)
+    assert output.read_bytes() == original
+    assert "authentication" in capsys.readouterr().err.lower()

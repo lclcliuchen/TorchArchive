@@ -316,6 +316,19 @@ def _build_row_index(args):
 
 
 def _read_rows(args):
+    _export_rows(
+        args,
+        lambda source: source.read_rows(args.tensor, args.start, args.stop),
+    )
+
+
+def _gather_rows(args):
+    _export_rows(
+        args, lambda source: source.gather_rows(args.tensor, args.indices)
+    )
+
+
+def _export_rows(args, select):
     _separate_paths(args.index, args.destination)
     if not (args.http or args.s3):
         _separate_paths(Path(args.archive), args.destination)
@@ -333,7 +346,7 @@ def _read_rows(args):
             expected_sha256=args.index_sha256,
             encryption_key=key,
         )
-        tensor = rows.read_rows(args.tensor, args.start, args.stop)
+        tensor = select(rows)
     save_state_dict({args.tensor: tensor}, args.destination, encryption_key=key)
 
 
@@ -1282,6 +1295,18 @@ def main(argv=None):
     read_rows.add_argument("destination", type=Path)
     read_rows.add_argument("--index-sha256", required=True)
     read_rows.set_defaults(run=_read_rows)
+
+    gather_rows = commands.add_parser(
+        "gather-rows",
+        help="export verified sparse tensor rows in requested order",
+    )
+    _archive_input(gather_rows, supports_redis=False)
+    gather_rows.add_argument("index", type=Path)
+    gather_rows.add_argument("tensor")
+    gather_rows.add_argument("destination", type=Path)
+    gather_rows.add_argument("indices", nargs="+", type=int)
+    gather_rows.add_argument("--index-sha256", required=True)
+    gather_rows.set_defaults(run=_gather_rows)
 
     delta = commands.add_parser(
         "create-delta", help="store added and changed checkpoint tensors"

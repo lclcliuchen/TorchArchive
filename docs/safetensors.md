@@ -226,3 +226,9 @@ In Python, borrow an open receipt or HTTP reader with
 required block verifies. Catalog and block bounds are limited to 32 MiB and
 1 MiB respectively. A catalog authenticates only the names indexed into it
 and the blocks fetched for a given slice.
+
+For sparse lookups, use `SafetensorsRowReader.gather_rows(name, indices)`.
+This keeps requested row order, including duplicates, and fetches each
+required digest block once from the version pinned by the receipt or reader.
+It returns the selected rows as a contiguous CPU tensor, subject to the
+reader's materialization and selection byte limits.
