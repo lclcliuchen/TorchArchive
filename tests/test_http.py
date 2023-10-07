@@ -798,15 +798,45 @@ def test_sparse_http_rows_verify_each_page_once_and_reject_late_corruption(
             }
         )
         offset = archive.info("value").offset
-        assert [start for start, *_ in endpoint.requests] == [
-            offset + page * page_bytes for page in pages
+        assert [(start, stop + 1) for start, stop, *_ in endpoint.requests] == [
+            (offset, offset + 2 * page_bytes),
+            (offset + 13 * page_bytes, offset + 14 * page_bytes),
+            (offset + 25 * page_bytes, offset + 27 * page_bytes),
         ]
+        assert sum(
+            stop - start + 1 for start, stop, *_ in endpoint.requests
+        ) == (len(pages) * page_bytes)
         assert all(
             match == endpoint.etag for _, _, match, *_ in endpoint.requests
         )
 
         altered = bytearray(endpoint.archive)
         altered[offset + pages[-1] * page_bytes] ^= 1
+        original = endpoint.archive
         endpoint.archive = bytes(altered)
         with pytest.raises(IntegrityError, match=f"page {pages[-1]} SHA-256"):
             reader.gather_rows("value", chosen)
+        endpoint.archive = original
+        assert reader.gather_rows("value", chosen).equal(value[list(chosen)])
+
+
+def test_native_sparse_http_page_windows_remain_under_the_range_limit(
+    tmp_path, endpoint
+):
+    from tensorizer.rows import TensorRowReader, build_row_index
+
+    source, index = tmp_path / "model.tza", tmp_path / "model.tzr"
+    value = (
+        torch.arange(800 * 2048, dtype=torch.int32)
+        .to(torch.uint8)
+        .reshape(800, 2048)
+    )
+    save_state_dict({"value": value}, source)
+    digest = build_row_index(source, index, page_bytes=4096)
+    endpoint.archive = source.read_bytes()
+    with ArchiveReader(endpoint.url, http=True) as reader:
+        rows = TensorRowReader(reader, index, expected_sha256=digest)
+        endpoint.requests.clear()
+        assert rows.gather_rows("value", range(600)).equal(value[:600])
+        sizes = [end - start + 1 for start, end, *_ in endpoint.requests]
+        assert sizes == [MAX_RANGE_BYTES, value[:600].nbytes - MAX_RANGE_BYTES]

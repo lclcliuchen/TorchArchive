@@ -8,7 +8,7 @@ import re
 import stat
 import struct
 import sys
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -17,7 +17,8 @@ import numpy as np
 import torch
 
 from ._http import HTTPRangeFile
-from ._ranges import MAX_RANGE_BYTES
+from ._prefetch import coalesce_ranges, sequential_ranges
+from ._ranges import MAX_RANGE_BYTES, RangeFile
 from ._s3 import S3RangeFile
 from .archive import (
     ArchiveReader,
@@ -412,8 +413,23 @@ def _gather_indices(indices, count, limit, *, materialize):
     return result
 
 
-def _copy_sparse_rows(row_bytes, indices, page_bytes, read_page, destination):
-    order = indices.argsort()
+def _sparse_byte_ranges(indices, order, row_bytes, page_bytes, offset, nbytes):
+    next_page = 0
+    for position in order:
+        row = int(indices[position])
+        start, stop = row * row_bytes, (row + 1) * row_bytes
+        stop_page = (stop - 1) // page_bytes + 1
+        for page in range(max(next_page, start // page_bytes), stop_page):
+            first = page * page_bytes
+            yield offset + first, offset + min(first + page_bytes, nbytes)
+        next_page = stop_page
+
+
+def _copy_sparse_rows(
+    row_bytes, indices, page_bytes, read_page, destination, *, order=None
+):
+    if order is None:
+        order = indices.argsort()
     first = 0
     loaded_page = -1
     while first < len(order):
@@ -477,10 +493,12 @@ class TensorRowReader:
         self._data = data
         self._page_bytes = size
 
-    def _read_page(self, info, page):
+    def _read_page(self, info, page, *, read_at=None):
         offset = page * self._page_bytes
         width = min(self._page_bytes, info.nbytes - offset)
-        data = self._archive._read_at(info.offset + offset, width)
+        if read_at is None:
+            read_at = self._archive._read_at
+        data = read_at(info.offset + offset, width)
         index = self._locations[info.name] + page * _DIGEST_BYTES
         if (
             hashlib.sha256(data).digest()
@@ -544,14 +562,32 @@ class TensorRowReader:
             info,
             count,
             byte_count,
-            partial(
-                _copy_sparse_rows,
-                row_bytes,
-                selected,
-                self._page_bytes,
-                partial(self._read_page, info),
-            ),
+            partial(self._copy_gather, info, row_bytes, selected),
         )
+
+    def _copy_gather(self, info, row_bytes, indices, target):
+        file = self._archive._file
+        order = indices.argsort()
+        window = nullcontext(None)
+        if isinstance(file, RangeFile):
+            ranges = _sparse_byte_ranges(
+                indices,
+                order,
+                row_bytes,
+                self._page_bytes,
+                info.offset,
+                info.nbytes,
+            )
+            window = sequential_ranges(coalesce_ranges(ranges), file)
+        with window as read_at:
+            _copy_sparse_rows(
+                row_bytes,
+                indices,
+                self._page_bytes,
+                partial(self._read_page, info, read_at=read_at),
+                target,
+                order=order,
+            )
 
     def _materialize_rows(self, info, count, byte_count, copy_rows):
         archive = self._archive
