@@ -230,5 +230,6 @@ and the blocks fetched for a given slice.
 For sparse lookups, use `SafetensorsRowReader.gather_rows(name, indices)`.
 This keeps requested row order, including duplicates, and fetches each
 required digest block once from the version pinned by the receipt or reader.
+Adjacent covered blocks share HTTP or S3 requests of up to 1 MiB.
 It returns the selected rows as a contiguous CPU tensor, subject to the
 reader's materialization and selection byte limits.

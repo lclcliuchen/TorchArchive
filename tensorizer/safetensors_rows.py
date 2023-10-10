@@ -11,6 +11,7 @@ from pathlib import Path
 
 import torch
 
+from ._prefetch import coalesce_ranges, sequential_ranges
 from ._ranges import MAX_RANGE_BYTES
 from .archive import ArchiveWriter, _AtomicFile, _separate_paths, _write
 from .format import (
@@ -27,6 +28,7 @@ from .rows import (
     _gather_indices,
     _page_bytes,
     _row_index,
+    _sparse_byte_ranges,
 )
 from .safetensors_index import _fingerprint, _shard_path
 from .safetensors_io import (
@@ -283,11 +285,14 @@ class SafetensorsRowReader:
             ),
         )
 
-    def _read_block(self, name, location, table, file, block):
+    def _read_block(self, name, location, table, file, block, *, read_at=None):
         offset = block * self._block_bytes
         size = min(self._block_bytes, location.nbytes - offset)
-        file.seek(location.offset + offset)
-        data = _read_exact(file, size, "row block")
+        if read_at is None:
+            file.seek(location.offset + offset)
+            data = _read_exact(file, size, "row block")
+        else:
+            data = read_at(location.offset + offset, size)
         digest = table + block * _DIGEST_BYTES
         if (
             hashlib.sha256(data).digest()
@@ -372,13 +377,33 @@ class SafetensorsRowReader:
                 with self._reader._open_shard(
                     path, shard.identity, shard.size, pinned=True
                 ) as (file, _, _):
-                    _copy_sparse_rows(
-                        row_bytes,
+                    order = chosen.argsort()
+                    ranges = _sparse_byte_ranges(
                         chosen,
+                        order,
+                        row_bytes,
                         self._block_bytes,
-                        partial(self._read_block, name, location, table, file),
-                        target,
+                        location.offset,
+                        location.nbytes,
                     )
+                    with sequential_ranges(
+                        coalesce_ranges(ranges), file
+                    ) as read:
+                        _copy_sparse_rows(
+                            row_bytes,
+                            chosen,
+                            self._block_bytes,
+                            partial(
+                                self._read_block,
+                                name,
+                                location,
+                                table,
+                                file,
+                                read_at=read,
+                            ),
+                            target,
+                            order=order,
+                        )
 
             return self._materialize(
                 record.dtype, (count, *record.shape[1:]), nbytes, fill

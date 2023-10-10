@@ -334,15 +334,8 @@ def test_sparse_safetensors_reads_each_block_of_the_receipt_version_once(
         assert actual.equal(reference[list(requested)])
         assert actual.equal(model(torch.tensor(requested)).detach())
         header = 8 + struct.unpack_from("<Q", wire)[0]
-        blocks = sorted(
-            {index * reference[0].nbytes // _BLOCK for index in requested}
-        )
         assert _ranges(server) == [
-            (
-                path,
-                version,
-                header + block * _BLOCK,
-                min(len(wire), header + (block + 1) * _BLOCK) - 1,
-            )
-            for block in blocks
+            (path, version, header, header + 2 * _BLOCK - 1),
+            (path, version, header + 78 * _BLOCK, header + 79 * _BLOCK - 1),
+            (path, version, header + 128 * _BLOCK, len(wire) - 1),
         ]
