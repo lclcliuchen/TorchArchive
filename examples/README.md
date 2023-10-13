@@ -145,3 +145,14 @@ a single float16 allocation. It caps journal space using the destination
 sizes, checks that a damaged later shard leaves both slices unchanged, and
 retries with the verified original archive using one undo journal. It
 also fills disposable buffers in a single pass with a zero journal budget.
+
+## Gather remote embedding rows
+
+```sh
+python examples/gather_embedding_rows.py
+```
+
+This example uses a trusted row index to fetch requested embedding rows over
+loopback HTTP, including repeated indices. It measures the bounded range
+requests, checks exact PyTorch results, and retries after a deliberately
+changed page fails its digest check.

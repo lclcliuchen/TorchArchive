@@ -97,6 +97,9 @@ tensorizer gather-rows model.tza model.tzr embedding.weight chosen.tza 2051 9 20
 The CLI keeps encrypted input encrypted using the supplied `--key-file`.
 A bad selected page prevents the output archive from being published.
 
+The runnable example measures ranged reads and checks recovery after page
+corruption. [Gather remote embedding rows](../examples/gather_embedding_rows.py)
+
 ### Prefetch ranges in parallel
 
 Bulk loading, verification, and meta model hydration support opt-in range
