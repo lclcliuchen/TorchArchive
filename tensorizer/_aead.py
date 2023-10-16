@@ -5,12 +5,14 @@ import hmac
 import operator
 import os
 import struct
+from contextlib import contextmanager
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from ._prefetch import coalesce_ranges, sequential_ranges
 from .format import (
     ENCRYPTED_MAGIC,
     KEY_BYTES,
@@ -240,16 +242,52 @@ class EncryptedReader:
         self._position = offset
         return offset
 
-    def _read_block(self, index):
+    def _ciphertext_block(self, index):
+        width = min(BLOCK_BYTES, self._size - index * BLOCK_BYTES)
+        offset = HEADER.size + index * (BLOCK_BYTES + TAG_BYTES)
+        return offset, width + TAG_BYTES
+
+    def _ciphertext_ranges(self, plaintext_ranges):
+        next_block = 0
+        first_block = True
+        for start, stop in plaintext_ranges:
+            stop_block = (stop - 1) // BLOCK_BYTES + 1
+            for block in range(
+                max(next_block, start // BLOCK_BYTES), stop_block
+            ):
+                skip_cached = first_block and block == self._cache_index
+                first_block = False
+                if not skip_cached:
+                    offset, width = self._ciphertext_block(block)
+                    yield offset, offset + width
+            next_block = stop_block
+
+    @contextmanager
+    def _read_range_windows(self, plaintext_ranges):
+        """Reuse bounded ciphertext windows while authenticating each block."""
+        ranges = self._ciphertext_ranges(plaintext_ranges)
+        with sequential_ranges(
+            coalesce_ranges(ranges), self._file
+        ) as read_cipher:
+
+            def read(offset, length):
+                self.seek(offset)
+                return self._read(length, read_cipher)
+
+            yield read
+
+    def _read_block(self, index, read_cipher):
         if index != self._cache_index:
-            width = min(BLOCK_BYTES, self._size - index * BLOCK_BYTES)
-            offset = HEADER.size + index * (BLOCK_BYTES + TAG_BYTES)
-            data = self._read_exact(offset, width + TAG_BYTES)
+            offset, width = self._ciphertext_block(index)
+            data = read_cipher(offset, width)
             self._cache_block = self._keys.decrypt_block(index, data)
             self._cache_index = index
         return self._cache_block
 
     def read(self, size):
+        return self._read(size, self._read_exact)
+
+    def _read(self, size, read_cipher):
         self._check_open()
         size = operator.index(size)
         if size < 0:
@@ -263,7 +301,9 @@ class EncryptedReader:
             index, start = divmod(offset, BLOCK_BYTES)
             width = min(BLOCK_BYTES - start, stop - offset)
             output.extend(
-                memoryview(self._read_block(index))[start : start + width]
+                memoryview(self._read_block(index, read_cipher))[
+                    start : start + width
+                ]
             )
             offset += width
         self._position = stop

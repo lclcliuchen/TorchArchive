@@ -569,7 +569,7 @@ class TensorRowReader:
         file = self._archive._file
         order = indices.argsort()
         window = nullcontext(None)
-        if isinstance(file, RangeFile):
+        if isinstance(self._source, RangeFile):
             ranges = _sparse_byte_ranges(
                 indices,
                 order,
@@ -578,7 +578,10 @@ class TensorRowReader:
                 info.offset,
                 info.nbytes,
             )
-            window = sequential_ranges(coalesce_ranges(ranges), file)
+            if self._archive._encrypted:
+                window = file._read_range_windows(ranges)
+            else:
+                window = sequential_ranges(coalesce_ranges(ranges), file)
         with window as read_at:
             _copy_sparse_rows(
                 row_bytes,

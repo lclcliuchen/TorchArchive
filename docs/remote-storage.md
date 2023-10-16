@@ -74,8 +74,10 @@ and `TensorRowReader` for encrypted row access.
 `TensorRowReader.gather_rows(name, indices)` accepts a sized collection of
 integer indices, such as a list or a one-dimensional PyTorch integer tensor.
 It returns the rows in request order, including repeated indices. Each
-required page is read and authenticated once. For plaintext HTTP and S3
-archives, adjacent covered pages share requests of up to 1 MiB. The existing tensor
+required page is read and authenticated once. For HTTP and S3 archives,
+adjacent covered pages share requests of up to 1 MiB. Encrypted reads batch
+adjacent ciphertext frames and authenticate each frame and selected page.
+The existing tensor
 materialization limit applies to the decoded result. The selection also uses
 two compact integer index arrays to preserve output order.
 

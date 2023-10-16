@@ -447,3 +447,45 @@ def test_cli_encrypted_index_and_output_with_failure_preserving_old_slice(
         and "authentication failed" in capsys.readouterr().err
     )
     assert output.read_bytes() == before
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_sparse_encrypted_http_coalesces_complete_authentication_frames(
+    tmp_path, warm
+):
+    source, index = tmp_path / "weights.tze", tmp_path / "weights.rows"
+    value = torch.arange(5200 * 64).reshape(5200, 64)
+    name = "embedding"
+    selected = (5199, 3100, 20, 1090, 580, 20)
+    save_state_dict({name: value}, source, encryption_key=_KEY)
+    anchor = build_row_index(
+        source, index, encryption_key=_KEY, page_bytes=4096
+    )
+    header_size = _aead.HEADER.size
+    frame_size = _aead.BLOCK_BYTES + _aead.TAG_BYTES
+    with _endpoint(source, ()) as (endpoint, paths, objects, _, requests):
+        with ArchiveReader(
+            endpoint + paths[0], http=True, encryption_key=_KEY
+        ) as reader:
+            rows = TensorRowReader(
+                reader, index, expected_sha256=anchor, encryption_key=_KEY
+            )
+            if warm:
+                assert rows.read_rows(name, 20, 21).equal(value[20:21])
+            requests.clear()
+            assert rows.gather_rows(name, selected).equal(value[list(selected)])
+            assert [item[2] for item in requests] == [
+                f"bytes={header_size + frame_size * int(warm)}-{header_size + 3 * frame_size - 1}",
+                f"bytes={header_size + 6 * frame_size}-{header_size + 7 * frame_size - 1}",
+                f"bytes={header_size + 10 * frame_size}-{len(objects[paths[0]]) - _aead.FOOTER_BYTES - 1}",
+            ]
+            assert all(item[3] is not None for item in requests)
+
+            original = objects[paths[0]]
+            objects[paths[0]] = _changed(
+                original, header_size + 6 * frame_size + 10
+            )
+            with pytest.raises(IntegrityError, match="block authentication"):
+                rows.gather_rows(name, selected)
+            objects[paths[0]] = original
+            assert rows.gather_rows(name, selected).equal(value[list(selected)])
