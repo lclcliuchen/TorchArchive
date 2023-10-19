@@ -128,6 +128,11 @@ replacement to publish a new local archive while other readers are active.
 
 #### Stream one verified tensor at a time
 
+Sequential streams over encrypted HTTP and S3 archives group adjacent
+ciphertext frames into bounded requests. Each frame is authenticated and each
+tensor digest is checked before the tensor is yielded. Iteration follows the
+requested tensor order.
+
 Use `iter_tensors` when the consumer can process or release each tensor as it
 arrives. It yields `(name, tensor)` in the requested order, or in archive
 order when the selection is omitted. Each yielded tensor is already decoded

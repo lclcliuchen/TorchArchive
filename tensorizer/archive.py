@@ -1202,6 +1202,12 @@ class ArchiveReader(Mapping):
                         read_at = resources.enter_context(
                             sequential_ranges(ranges, file)
                         )
+                    elif self._encrypted and isinstance(
+                        self._raw_file, (HTTPRangeFile, S3RangeFile)
+                    ):
+                        read_at = resources.enter_context(
+                            file._read_range_windows(ranges)
+                        )
                     else:
                         read_at = partial(self._read_from, file)
                         if isinstance(

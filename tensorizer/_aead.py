@@ -248,19 +248,14 @@ class EncryptedReader:
         return offset, width + TAG_BYTES
 
     def _ciphertext_ranges(self, plaintext_ranges):
-        next_block = 0
-        first_block = True
+        previous = self._cache_index
         for start, stop in plaintext_ranges:
-            stop_block = (stop - 1) // BLOCK_BYTES + 1
-            for block in range(
-                max(next_block, start // BLOCK_BYTES), stop_block
-            ):
-                skip_cached = first_block and block == self._cache_index
-                first_block = False
-                if not skip_cached:
+            first, last = start // BLOCK_BYTES, (stop - 1) // BLOCK_BYTES
+            for block in range(first, last + 1):
+                if block != previous:
                     offset, width = self._ciphertext_block(block)
                     yield offset, offset + width
-            next_block = stop_block
+                    previous = block
 
     @contextmanager
     def _read_range_windows(self, plaintext_ranges):

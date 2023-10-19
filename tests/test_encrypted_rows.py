@@ -489,3 +489,71 @@ def test_sparse_encrypted_http_coalesces_complete_authentication_frames(
                 rows.gather_rows(name, selected)
             objects[paths[0]] = original
             assert rows.gather_rows(name, selected).equal(value[list(selected)])
+
+
+@pytest.mark.parametrize("stream_name", ["iter_tensors", "iter_numpy_arrays"])
+def test_encrypted_remote_stream_batches_frames_and_preserves_requested_order(
+    tmp_path, stream_name
+):
+    from tensorizer.format import HEADER
+
+    source = tmp_path / "batch.tze"
+    frame = _aead.BLOCK_BYTES
+    values = {
+        "first": torch.arange(frame - HEADER.size, dtype=torch.uint8),
+        "second": torch.arange(frame * 2, dtype=torch.uint8) + 1,
+        "third": torch.arange(frame, dtype=torch.uint8) + 11,
+        "unused": torch.zeros(frame, dtype=torch.uint8),
+    }
+    save_state_dict(values, source, encryption_key=_KEY)
+    header_size = _aead.HEADER.size
+    frame_size = frame + _aead.TAG_BYTES
+    with _endpoint(source, ()) as (origin, paths, _, _, requests):
+        with ArchiveReader(
+            origin + paths[0], http=True, encryption_key=_KEY
+        ) as archive:
+            requested = ("third", "first", "second")
+            stream = getattr(archive, stream_name)
+            requests.clear()
+            result = dict(stream(requested, prefetch_workers=1))
+            assert list(result) == list(requested)
+            for name, data in result.items():
+                assert torch.as_tensor(data).equal(values[name])
+            assert [item[2] for item in requests] == [
+                f"bytes={header_size + 3 * frame_size}-{header_size + 4 * frame_size - 1}",
+                f"bytes={header_size}-{header_size + 3 * frame_size - 1}",
+            ]
+            assert all(item[3] is not None for item in requests)
+
+
+def test_encrypted_stream_releases_merged_window_after_bad_late_frame(tmp_path):
+    from tensorizer.format import HEADER
+
+    source = tmp_path / "checkpoint.tze"
+    frame = _aead.BLOCK_BYTES
+    values = {
+        "first": torch.arange(frame - HEADER.size, dtype=torch.uint8),
+        "second": torch.arange(frame * 2, dtype=torch.uint8) + 2,
+    }
+    save_state_dict(values, source, encryption_key=_KEY)
+    with _endpoint(source, ()) as (origin, paths, objects, _, _):
+        with ArchiveReader(
+            origin + paths[0], http=True, encryption_key=_KEY
+        ) as archive:
+            previous = objects[paths[0]]
+            objects[paths[0]] = _changed(
+                previous, _physical_block_position(2 * frame, 11)
+            )
+            with closing(archive.iter_tensors(prefetch_workers=1)) as stream:
+                name, first = next(stream)
+                assert name == "first" and first.equal(values[name])
+                with pytest.raises(
+                    IntegrityError, match="block authentication"
+                ):
+                    next(stream)
+            assert not archive._tensor_streams
+            objects[paths[0]] = previous
+            result = dict(archive.iter_tensors(prefetch_workers=1))
+            assert all(
+                value.equal(values[name]) for name, value in result.items()
+            )
