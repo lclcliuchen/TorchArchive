@@ -698,7 +698,7 @@ class ArchiveReader(Mapping):
         self._encrypted = encryption_key is not None
         self._prefetch_workers = prefetch_workers
         self._prefetch_fork = None
-        self._active_prefetch = None
+        self._active_payload_read = None
         self._tensor_streams = set()
         try:
             if prefetch_workers > 1:
@@ -752,8 +752,8 @@ class ArchiveReader(Mapping):
 
     def _read_at(self, offset, length):
         with self._lock:
-            if self._active_prefetch is not None:
-                return self._active_prefetch.read(offset, length)
+            if self._active_payload_read is not None:
+                return self._active_payload_read(offset, length)
             return self._read_from(self._file, offset, length)
 
     @staticmethod
@@ -833,7 +833,7 @@ class ArchiveReader(Mapping):
 
     def _local_raw_reader(self, info, *, verify=True, native_order=False):
         if (
-            self._active_prefetch is None
+            self._active_payload_read is None
             and info.codec == "raw"
             and isinstance(
                 self._file, (io.FileIO, io.BufferedReader, io.BufferedRandom)
@@ -983,7 +983,7 @@ class ArchiveReader(Mapping):
         if isinstance(names, str):
             names = (names,)
         selected = self if names is None else names
-        if self._prefetch_fork is not None:
+        if self._prefetch_fork is not None or self._has_remote_ciphertext():
             self._visit_payloads(selected, self._verify_tensor)
         else:
             for name in selected:
@@ -1023,11 +1023,23 @@ class ArchiveReader(Mapping):
         if group:
             yield group, start, stop
 
-    def _visit_prefetched(self, names, visit):
+    def _has_remote_ciphertext(self):
+        return self._encrypted and isinstance(
+            self._raw_file, (HTTPRangeFile, S3RangeFile)
+        )
+
+    @contextlib.contextmanager
+    def _prefetch_window(self, ranges):
+        with RangePrefetch(
+            coalesce_ranges(ranges), self._prefetch_fork, self._prefetch_workers
+        ) as prefetch:
+            yield prefetch.read
+
+    def _visit_windowed_payloads(self, names, visit, window):
         with self._lock:
             if self._file.closed:
                 raise ValueError("Archive reader is closed")
-            if self._active_prefetch is not None:
+            if self._active_payload_read is not None:
                 # A bulk operation may verify a tied tensor in its own callback.
                 for name in names:
                     visit(name)
@@ -1038,21 +1050,22 @@ class ArchiveReader(Mapping):
                 for name in names
                 for bounds in self._stored_ranges(self.info(name), CHUNK_BYTES)
             )
-            with RangePrefetch(
-                coalesce_ranges(ranges),
-                self._prefetch_fork,
-                self._prefetch_workers,
-            ) as prefetch:
-                self._active_prefetch = prefetch
+            with window(ranges) as read_at:
+                self._active_payload_read = read_at
                 try:
                     for name in names:
                         visit(name)
                 finally:
-                    self._active_prefetch = None
+                    self._active_payload_read = None
 
     def _visit_payloads(self, names, visit):
         if self._prefetch_fork is not None:
-            self._visit_prefetched(names, visit)
+            self._visit_windowed_payloads(names, visit, self._prefetch_window)
+            return
+        if self._has_remote_ciphertext():
+            self._visit_windowed_payloads(
+                names, visit, self._file._read_range_windows
+            )
             return
         if not isinstance(self._file, RangeFile):
             for name in names:
@@ -1202,9 +1215,7 @@ class ArchiveReader(Mapping):
                         read_at = resources.enter_context(
                             sequential_ranges(ranges, file)
                         )
-                    elif self._encrypted and isinstance(
-                        self._raw_file, (HTTPRangeFile, S3RangeFile)
-                    ):
+                    elif self._has_remote_ciphertext():
                         read_at = resources.enter_context(
                             file._read_range_windows(ranges)
                         )

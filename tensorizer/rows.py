@@ -604,7 +604,7 @@ class TensorRowReader:
             file = archive._file
             if file.closed:
                 raise ValueError("Archive reader is closed")
-            if archive._active_prefetch is not None:
+            if archive._active_payload_read is not None:
                 raise ArchiveError(
                     "Tensor row access cannot run inside an active full-tensor prefetch"
                 )

@@ -13,6 +13,7 @@ from tensorizer import (
     IntegrityError,
     save_state_dict,
 )
+from tensorizer._ranges import MAX_RANGE_BYTES
 from tensorizer.cli import main
 from tensorizer.format import ENCRYPTED_MAGIC
 from tensorizer.rows import TensorRowReader, build_row_index
@@ -393,10 +394,10 @@ def test_real_loopback_encrypted_slice_uses_less_transfer_than_full_read(
             )
             assert selected_bytes < len(objects[paths[0]]) // 2
             assert full_bytes >= len(objects[paths[0]])
-            assert all(
-                row[4] <= _aead.BLOCK_BYTES + _aead.TAG_BYTES
-                for row in requests
-            )
+            frame_bytes = _aead.BLOCK_BYTES + _aead.TAG_BYTES
+            assert all(row[4] <= frame_bytes for row in requests[:already])
+            assert any(frame_bytes < row[4] for row in requests[already:])
+            assert all(row[4] <= MAX_RANGE_BYTES for row in requests[already:])
 
 
 def test_cli_encrypted_index_and_output_with_failure_preserving_old_slice(
@@ -557,3 +558,59 @@ def test_encrypted_stream_releases_merged_window_after_bad_late_frame(tmp_path):
             assert all(
                 value.equal(values[name]) for name, value in result.items()
             )
+
+
+@pytest.mark.parametrize("operation", ["load", "verify", "hydrate"])
+def test_encrypted_remote_model_workflows_coalesce_ciphertext(
+    tmp_path, operation
+):
+    from tensorizer.format import HEADER
+
+    class Checkpoint(torch.nn.Module):
+        def __init__(self, *, device="cpu"):
+            super().__init__()
+            frame = _aead.BLOCK_BYTES
+            self.register_buffer(
+                "first",
+                torch.arange(
+                    frame - HEADER.size, dtype=torch.uint8, device=device
+                ),
+            )
+            self.register_buffer(
+                "second",
+                torch.arange(frame * 2, dtype=torch.uint8, device=device),
+            )
+            self.register_buffer(
+                "third", torch.arange(frame, dtype=torch.uint8, device=device)
+            )
+
+    source = tmp_path / "model.tze"
+    expected = Checkpoint().state_dict()
+    save_state_dict(expected, source, encryption_key=_KEY)
+    header_size = _aead.HEADER.size
+    frame_size = _aead.BLOCK_BYTES + _aead.TAG_BYTES
+    with _endpoint(source, ()) as (origin, paths, _, _, requests):
+        with ArchiveReader(
+            origin + paths[0], http=True, encryption_key=_KEY
+        ) as archive:
+            requests.clear()
+            if operation == "load":
+                actual = archive.load_state_dict()
+            elif operation == "verify":
+                archive.verify()
+                actual = None
+            else:
+                target = Checkpoint(device="meta")
+                archive.hydrate_module(target)
+                actual = target.state_dict()
+            if actual is not None:
+                assert actual.keys() == expected.keys()
+                assert all(
+                    value.equal(expected[name])
+                    for name, value in actual.items()
+                )
+            assert [item[2] for item in requests] == [
+                f"bytes={header_size}-{header_size + 3 * frame_size - 1}",
+                f"bytes={header_size + 3 * frame_size}-{header_size + 4 * frame_size - 1}",
+            ]
+            assert archive._active_payload_read is None

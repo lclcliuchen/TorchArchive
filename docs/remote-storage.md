@@ -133,6 +133,9 @@ ciphertext frames into bounded requests. Each frame is authenticated and each
 tensor digest is checked before the tensor is yielded. Iteration follows the
 requested tensor order.
 
+The same bounded ciphertext windows apply to full state dictionary reads,
+archive verification, and model hydration with one decode worker.
+
 Use `iter_tensors` when the consumer can process or release each tensor as it
 arrives. It yields `(name, tensor)` in the requested order, or in archive
 order when the selection is omitted. Each yielded tensor is already decoded
