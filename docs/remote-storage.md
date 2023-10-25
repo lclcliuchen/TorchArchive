@@ -105,7 +105,8 @@ corruption. [Gather remote embedding rows](../examples/gather_embedding_rows.py)
 ### Prefetch ranges in parallel
 
 Bulk loading, verification, and meta model hydration support opt-in range
-prefetch for local, HTTP(S), and S3 archives. Pass `prefetch_workers` to
+prefetch for local, HTTP(S), S3, and Redis archives. Redis workers inherit the
+reader's checked generation and have independent cursors. Pass `prefetch_workers` to
 `ArchiveReader` or `load_state_dict`, or use `--prefetch-workers` with
 `verify` and `unpack`. The default of one uses sequential reads.
 

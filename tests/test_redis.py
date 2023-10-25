@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -23,6 +24,7 @@ from tensorizer import (
 from tensorizer._redis import (
     _BLOCK_BYTES,
     _PUBLISH,
+    _READ_BLOCKS,
     _location,
     open_redis_archive,
 )
@@ -296,3 +298,104 @@ def test_tls_uri_decodes_credentials_without_mixing_them_into_the_storage_key():
         "ssl": True,
         "decode_responses": False,
     }
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_redis_prefetch_workers_share_a_generation_on_independent_cursors(
+    client, tmp_path, monkeypatch, encrypted
+):
+    if encrypted:
+        pytest.importorskip("cryptography")
+    key = b"r" * 32 if encrypted else None
+    source = tmp_path / "checkpoint"
+    values = {
+        "large": torch.arange(_BLOCK_BYTES * 9 + 57, dtype=torch.uint8),
+        "tail": torch.arange(12, dtype=torch.int16),
+    }
+    save_state_dict(values, source, encryption_key=key)
+    publish_redis_archive(source, URI, redis_client=client, encryption_key=key)
+    evaluate = client.eval
+    barrier = threading.Barrier(2, timeout=3)
+    lock = threading.Lock()
+    manifests = []
+    threads = set()
+
+    def observe(script, *args):
+        if script != _READ_BLOCKS:
+            return evaluate(script, *args)
+        with lock:
+            manifests.append(args[2])
+            threads.add(threading.get_ident())
+            wait = len(manifests) <= 2
+        if wait:
+            barrier.wait()
+        return evaluate(script, *args)
+
+    with ArchiveReader(
+        URI,
+        redis=True,
+        redis_client=client,
+        encryption_key=key,
+        prefetch_workers=2,
+    ) as archive:
+        monkeypatch.setattr(client, "eval", observe)
+        output = archive.load_state_dict()
+        assert not archive._tensor_streams
+    assert len(threads) == 2 and len(set(manifests)) == 1
+    assert list(output) == list(values)
+    assert all(output[name].equal(value) for name, value in values.items())
+
+
+def test_redis_prefetch_cannot_adopt_the_replacement_generation(
+    client, tmp_path
+):
+    older, newer = tmp_path / "older.tza", tmp_path / "newer.tza"
+    save_state_dict(
+        {"first": torch.zeros(_BLOCK_BYTES * 5, dtype=torch.uint8)}, older
+    )
+    save_state_dict(
+        {"first": torch.ones(_BLOCK_BYTES * 5, dtype=torch.uint8)}, newer
+    )
+    publish_redis_archive(older, URI, redis_client=client)
+    with ArchiveReader(
+        URI, redis=True, redis_client=client, prefetch_workers=2
+    ) as pinned:
+        publish_redis_archive(newer, URI, redis_client=client, overwrite=True)
+        with pytest.raises(IntegrityError, match="changed"):
+            pinned.load_state_dict()
+        assert pinned._active_payload_read is None
+        with pytest.raises(IntegrityError, match="changed"):
+            dict(pinned.iter_tensors())
+        assert not pinned._tensor_streams
+    with ArchiveReader(
+        URI, redis=True, redis_client=client, prefetch_workers=2
+    ) as current:
+        assert torch.all(current.load_state_dict()["first"] == 1)
+
+
+def test_closing_prefetched_redis_stream_closes_owned_client_once(
+    client, tmp_path, monkeypatch
+):
+    from tensorizer import _redis
+
+    source = tmp_path / "weights.tza"
+    first = torch.arange(_BLOCK_BYTES * 4 + 32, dtype=torch.uint8)
+    save_state_dict({"first": first, "second": first.clone()}, source)
+    publish_redis_archive(source, URI, redis_client=client)
+    closes = []
+    monkeypatch.setattr(_redis, "_redis_client", lambda **_options: client)
+    monkeypatch.setattr(client, "close", lambda: closes.append(True))
+
+    with ArchiveReader(URI, redis=True, prefetch_workers=2) as archive:
+        stream = archive.iter_tensors()
+        try:
+            name, value = next(stream)
+            assert name == "first" and value.equal(first)
+            assert not closes and archive._tensor_streams
+            archive.close()
+            assert closes == [True] and not archive._tensor_streams
+            with pytest.raises(ValueError, match="closed"):
+                next(stream)
+        finally:
+            stream.close()
+    assert closes == [True]

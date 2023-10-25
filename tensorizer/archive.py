@@ -40,7 +40,11 @@ from ._prefetch import (
     sequential_ranges,
 )
 from ._ranges import MAX_RANGE_BYTES, RangeFile
-from ._redis import open_redis_archive, put_verified_redis_archive
+from ._redis import (
+    _RedisRangeFile,
+    open_redis_archive,
+    put_verified_redis_archive,
+)
 from ._s3 import S3RangeFile
 from ._tensor_out import read_into as _read_into
 from ._tensor_out import read_into_many as _read_into_many
@@ -649,10 +653,6 @@ class ArchiveReader(Mapping):
         prefetch_workers, max_index_bytes = _archive_read_limits(
             prefetch_workers, max_index_bytes
         )
-        if redis and prefetch_workers > 1:
-            raise ValueError(
-                "Prefetch supports local, HTTP, and S3 archive sources"
-            )
         self._max_tensor_bytes = _positive_integer(
             max_tensor_bytes, "Tensor byte limit"
         )
@@ -704,7 +704,9 @@ class ArchiveReader(Mapping):
             if prefetch_workers > 1:
                 self._prefetch_fork = (
                     file.fork
-                    if isinstance(file, (HTTPRangeFile, S3RangeFile))
+                    if isinstance(
+                        file, (HTTPRangeFile, S3RangeFile, _RedisRangeFile)
+                    )
                     else LocalSnapshot(file).fork
                 )
             if encryption_key is not None:
@@ -1084,7 +1086,7 @@ class ArchiveReader(Mapping):
         if self._prefetch_fork is not None:
             return self._prefetch_fork
         file = self._raw_file
-        if isinstance(file, (HTTPRangeFile, S3RangeFile)):
+        if isinstance(file, (HTTPRangeFile, S3RangeFile, _RedisRangeFile)):
             fork = file.fork
         elif hasattr(os, "pread") and isinstance(
             file, (io.FileIO, io.BufferedReader, io.BufferedRandom)
@@ -1199,7 +1201,7 @@ class ArchiveReader(Mapping):
                 if workers > 1:
                     if fork is None:
                         raise ArchiveError(
-                            "Tensor stream prefetch requires a local, HTTP, or S3 snapshot"
+                            "Tensor stream prefetch requires a local, HTTP, S3, or Redis snapshot"
                         )
                     prefetch = resources.enter_context(
                         RangePrefetch(ranges, fork, workers)

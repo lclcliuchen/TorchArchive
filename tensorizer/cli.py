@@ -407,7 +407,7 @@ def _prefetch_option(parser):
         type=int,
         default=1,
         metavar="COUNT",
-        help="number of local, HTTP, or S3 range readers (default: %(default)s)",
+        help="number of local, HTTP, S3, or Redis range readers (default: %(default)s)",
     )
 
 

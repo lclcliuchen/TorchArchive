@@ -177,6 +177,17 @@ class _RedisRangeFile(RangeFile):
             raise ArchiveError("Invalid Redis archive manifest")
         super().__init__(size)
 
+    def fork(self):
+        """Reuse the captured manifest on an independent read cursor."""
+        self._check_open()
+        reader = _RedisRangeFile.__new__(_RedisRangeFile)
+        RangeFile.__init__(reader, self._size)
+        reader._store = self._store
+        reader._key = self._key
+        reader._manifest = self._manifest
+        reader._close_store = False
+        return reader
+
     def _read_range(self, start, end):
         first, last = start // _BLOCK_BYTES, end // _BLOCK_BYTES
         fields = [f"b:{index}" for index in range(first, last + 1)]
