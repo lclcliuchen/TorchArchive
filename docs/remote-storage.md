@@ -319,3 +319,8 @@ integrity error and a new reader can open the updated archive. Encrypted
 archives remain encrypted in Redis. Supply `--key-file` to verify or read them.
 The Redis client needs the commands used by the bounded reads and publication
 scripts. [Redis scripting](https://redis.io/docs/latest/develop/programmability/eval-intro/)
+
+Each read checks the generation and the lengths of all referenced blocks in
+one Lua call. The reply contains only the requested subrange bytes. For
+larger reads, pass `--prefetch-workers 2` or use `prefetch_workers=2` with
+`ArchiveReader` to read bounded ranges on independent cursors.

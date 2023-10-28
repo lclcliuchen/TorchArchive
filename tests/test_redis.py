@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -399,3 +400,51 @@ def test_closing_prefetched_redis_stream_closes_owned_client_once(
         finally:
             stream.close()
     assert closes == [True]
+
+
+def test_redis_returns_only_requested_bytes_across_block_boundaries(
+    client, tmp_path, monkeypatch
+):
+    source = tmp_path / "range.tza"
+    values = torch.arange(_BLOCK_BYTES * 2 + 29, dtype=torch.uint8)
+    save_state_dict({"values": values}, source)
+    publish_redis_archive(source, URI, redis_client=client)
+    raw = source.read_bytes()
+    evaluate = client.eval
+    payload_lengths = []
+
+    def observe(script, *args):
+        result = evaluate(script, *args)
+        if script == _READ_BLOCKS:
+            payload_lengths.append([len(part) for part in result])
+        return result
+
+    monkeypatch.setattr(client, "eval", observe)
+    with closing(open_redis_archive(URI, client=client)) as stream:
+        stream.seek(_BLOCK_BYTES - 2)
+        assert stream.read(7) == raw[_BLOCK_BYTES - 2 : _BLOCK_BYTES + 5]
+        assert payload_lengths.pop() == [2, 5]
+        stream.seek(-11, os.SEEK_END)
+        assert stream.read(12) == raw[-11:]
+        assert payload_lengths.pop() == [11]
+
+
+def test_redis_subrange_still_rejects_a_truncated_source_block(
+    client, tmp_path
+):
+    source = tmp_path / "range.tza"
+    save_state_dict(
+        {"weights": torch.arange(_BLOCK_BYTES, dtype=torch.uint8)}, source
+    )
+    publish_redis_archive(source, URI, redis_client=client)
+    key, _ = _location(URI)
+    original = client.hget(key, "b:0")
+    with closing(open_redis_archive(URI, client=client)) as stream:
+        client.hset(key, "b:0", original[:-1])
+        with pytest.raises(
+            IntegrityError, match="Missing or truncated Redis archive block"
+        ):
+            stream.read(1)
+        assert stream.tell() == 0
+        client.hset(key, "b:0", original)
+        assert stream.read(1) == original[:1]

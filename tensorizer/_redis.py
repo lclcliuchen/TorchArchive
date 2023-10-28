@@ -29,7 +29,23 @@ _READ_BLOCKS = """
 if redis.call('HGET', KEYS[1], 'manifest') ~= ARGV[1] then
     return false
 end
-return redis.call('HMGET', KEYS[1], unpack(ARGV, 2))
+local block_bytes = tonumber(ARGV[2])
+local offset = tonumber(ARGV[3])
+local remaining = tonumber(ARGV[4])
+local last_block_bytes = tonumber(ARGV[5])
+local blocks = redis.call('HMGET', KEYS[1], unpack(ARGV, 6))
+local parts = {}
+for index, block in ipairs(blocks) do
+    local size = index == #blocks and last_block_bytes or block_bytes
+    if type(block) ~= 'string' or #block ~= size then
+        return {}
+    end
+    local width = math.min(remaining, size - offset)
+    parts[index] = string.sub(block, offset + 1, offset + width)
+    remaining = remaining - width
+    offset = 0
+end
+return parts
 """
 
 _PUBLISH = """
@@ -192,18 +208,31 @@ class _RedisRangeFile(RangeFile):
         first, last = start // _BLOCK_BYTES, end // _BLOCK_BYTES
         fields = [f"b:{index}" for index in range(first, last + 1)]
         values = self._store.call(
-            "eval", _READ_BLOCKS, 1, self._key, self._manifest, *fields
+            "eval",
+            _READ_BLOCKS,
+            1,
+            self._key,
+            self._manifest,
+            _BLOCK_BYTES,
+            start % _BLOCK_BYTES,
+            end - start + 1,
+            min(_BLOCK_BYTES, self._size - last * _BLOCK_BYTES),
+            *fields,
         )
         if values is None:
             raise IntegrityError("Redis archive changed since it was opened")
-        if not isinstance(values, list) or len(values) != len(fields):
+        if not isinstance(values, list):
             raise ArchiveError("Invalid Redis archive block response")
-        for index, block in enumerate(values, first):
-            length = min(_BLOCK_BYTES, self._size - index * _BLOCK_BYTES)
-            if type(block) is not bytes or len(block) != length:
-                raise IntegrityError("Missing or truncated Redis archive block")
-        offset = start - first * _BLOCK_BYTES
-        return b"".join(values)[offset : offset + end - start + 1]
+        if not values:
+            raise IntegrityError("Missing or truncated Redis archive block")
+        if len(values) != len(fields):
+            raise ArchiveError("Invalid Redis archive block response")
+        for index, data in enumerate(values, first):
+            begin = max(start, index * _BLOCK_BYTES)
+            stop = min(end + 1, (index + 1) * _BLOCK_BYTES)
+            if type(data) is not bytes or len(data) != stop - begin:
+                raise IntegrityError("Missing or truncated Redis archive range")
+        return b"".join(values)
 
     def close(self):
         if not self.closed:
