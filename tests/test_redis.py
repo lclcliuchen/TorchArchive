@@ -448,3 +448,82 @@ def test_redis_subrange_still_rejects_a_truncated_source_block(
         assert stream.tell() == 0
         client.hset(key, "b:0", original)
         assert stream.read(1) == original[:1]
+
+
+def test_sequential_redis_tensor_stream_groups_adjacent_selected_ranges(
+    client, tmp_path, monkeypatch
+):
+    source = tmp_path / "weights.tza"
+    values = {
+        "a": torch.arange(195, dtype=torch.float32),
+        "b": torch.arange(299, dtype=torch.int16),
+        "unused": torch.zeros(_BLOCK_BYTES * 2, dtype=torch.uint8),
+        "tail": torch.arange(9, dtype=torch.float16),
+    }
+    save_state_dict(values, source)
+    publish_redis_archive(source, URI, redis_client=client)
+    evaluate = client.eval
+    replies = []
+
+    def observe(script, *args):
+        result = evaluate(script, *args)
+        if script == _READ_BLOCKS:
+            replies.append(sum(len(part) for part in result))
+        return result
+
+    with ArchiveReader(URI, redis=True, redis_client=client) as archive:
+        monkeypatch.setattr(client, "eval", observe)
+        result = dict(
+            archive.iter_tensors(("a", "b", "tail"), prefetch_workers=1)
+        )
+        assert not archive._tensor_streams
+        streamed = replies.copy()
+        replies.clear()
+        archive.verify(("a", "b", "tail"))
+    assert list(result) == ["a", "b", "tail"]
+    assert all(result[name].equal(values[name]) for name in result)
+    assert (
+        streamed
+        == replies
+        == [
+            values["a"].nbytes + values["b"].nbytes,
+            values["tail"].nbytes,
+        ]
+    )
+
+
+def test_encrypted_redis_state_loads_merge_authenticated_ciphertext_frames(
+    client, tmp_path, monkeypatch
+):
+    framing = pytest.importorskip("tensorizer._aead")
+    from tensorizer.format import HEADER
+
+    source = tmp_path / "ciphertext.tze"
+    key = b"q" * 32
+    frame = framing.BLOCK_BYTES
+    values = {
+        "first": torch.arange(frame - HEADER.size, dtype=torch.uint8),
+        "second": torch.arange(frame * 3, dtype=torch.uint8),
+        "unselected": torch.zeros(frame, dtype=torch.uint8),
+    }
+    save_state_dict(values, source, encryption_key=key)
+    publish_redis_archive(source, URI, redis_client=client, encryption_key=key)
+    evaluate = client.eval
+    replies = []
+
+    def observe(script, *args):
+        result = evaluate(script, *args)
+        if script == _READ_BLOCKS:
+            replies.append(sum(len(part) for part in result))
+        return result
+
+    with ArchiveReader(
+        URI, redis=True, redis_client=client, encryption_key=key
+    ) as archive:
+        monkeypatch.setattr(client, "eval", observe)
+        result = archive.load_state_dict(("first", "second"))
+    assert all(result[name].equal(values[name]) for name in result)
+    assert replies == [
+        (frame + framing.TAG_BYTES) * 3,
+        frame + framing.TAG_BYTES,
+    ]

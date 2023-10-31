@@ -129,7 +129,7 @@ replacement to publish a new local archive while other readers are active.
 
 #### Stream one verified tensor at a time
 
-Sequential streams over encrypted HTTP and S3 archives group adjacent
+Sequential streams over encrypted HTTP, S3, and Redis archives group adjacent
 ciphertext frames into bounded requests. Each frame is authenticated and each
 tensor digest is checked before the tensor is yielded. Iteration follows the
 requested tensor order.
@@ -324,3 +324,5 @@ Each read checks the generation and the lengths of all referenced blocks in
 one Lua call. The reply contains only the requested subrange bytes. For
 larger reads, pass `--prefetch-workers 2` or use `prefetch_workers=2` with
 `ArchiveReader` to read bounded ranges on independent cursors.
+Sequential verification and tensor streams also group adjacent ranges while
+respecting the selected tensors and the reader's generation.

@@ -68,6 +68,7 @@ from .format import (
 
 CHUNK_BYTES = 1 << 20
 DEFAULT_MAX_TENSOR_BYTES = 8 << 30
+_REMOTE_RANGE_FILES = (HTTPRangeFile, S3RangeFile, _RedisRangeFile)
 
 
 def _encrypted_archive():
@@ -704,9 +705,7 @@ class ArchiveReader(Mapping):
             if prefetch_workers > 1:
                 self._prefetch_fork = (
                     file.fork
-                    if isinstance(
-                        file, (HTTPRangeFile, S3RangeFile, _RedisRangeFile)
-                    )
+                    if isinstance(file, _REMOTE_RANGE_FILES)
                     else LocalSnapshot(file).fork
                 )
             if encryption_key is not None:
@@ -985,7 +984,9 @@ class ArchiveReader(Mapping):
         if isinstance(names, str):
             names = (names,)
         selected = self if names is None else names
-        if self._prefetch_fork is not None or self._has_remote_ciphertext():
+        if self._prefetch_fork is not None or isinstance(
+            self._raw_file, _REMOTE_RANGE_FILES
+        ):
             self._visit_payloads(selected, self._verify_tensor)
         else:
             for name in selected:
@@ -1027,7 +1028,7 @@ class ArchiveReader(Mapping):
 
     def _has_remote_ciphertext(self):
         return self._encrypted and isinstance(
-            self._raw_file, (HTTPRangeFile, S3RangeFile)
+            self._raw_file, _REMOTE_RANGE_FILES
         )
 
     @contextlib.contextmanager
@@ -1086,7 +1087,7 @@ class ArchiveReader(Mapping):
         if self._prefetch_fork is not None:
             return self._prefetch_fork
         file = self._raw_file
-        if isinstance(file, (HTTPRangeFile, S3RangeFile, _RedisRangeFile)):
+        if isinstance(file, _REMOTE_RANGE_FILES):
             fork = file.fork
         elif hasattr(os, "pread") and isinstance(
             file, (io.FileIO, io.BufferedReader, io.BufferedRandom)
@@ -1213,7 +1214,7 @@ class ArchiveReader(Mapping):
                         if fork is None
                         else resources.enter_context(contextlib.closing(fork()))
                     )
-                    if isinstance(file, (HTTPRangeFile, S3RangeFile)):
+                    if isinstance(file, _REMOTE_RANGE_FILES):
                         read_at = resources.enter_context(
                             sequential_ranges(ranges, file)
                         )
