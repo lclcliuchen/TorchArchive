@@ -119,11 +119,12 @@ with ArchiveReader("https://storage.example/model.tza", http=True, prefetch_work
 tensorizer verify model.tza --prefetch-workers 3
 ```
 
-The reader keeps requested order and at most one 1 MiB logical range per
-worker, with a limit of eight workers. It verifies each tensor after decoding
-and authenticates encrypted blocks in a separate cache per worker. Worker
-connections stay pinned to the original object ETag and, for S3, any known
-version ID. Supplied S3 clients must be safe to use from multiple threads.
+The reader keeps requested order and at most one 1 MiB range per worker,
+with a limit of eight workers. For encrypted remote archives, workers fetch
+ciphertext ranges and the consuming reader authenticates frames with one
+block cache. It verifies tensor digests after decoding. Worker connections
+stay pinned to the original object ETag and, for S3, any known version ID.
+Supplied S3 clients must be safe to use from multiple threads.
 Local workers use POSIX positional reads on the original open file. Use atomic
 replacement to publish a new local archive while other readers are active.
 
@@ -152,7 +153,7 @@ with ArchiveReader("model.tza") as archive:
 ```
 
 The iterator materializes one tensor per step and shares the same range and
-worker limits as bulk loading. With one worker, unencrypted HTTP and S3
+worker limits as bulk loading. With one worker, unencrypted HTTP, S3, and Redis
 streams batch adjacent selected payloads in one range of up to 1 MiB.
 Gaps in the selection start a new request. With one worker, a local raw
 unencrypted stream fills each NumPy array or PyTorch tensor directly using

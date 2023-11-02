@@ -5,14 +5,14 @@ import hmac
 import operator
 import os
 import struct
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from ._prefetch import coalesce_ranges, sequential_ranges
+from ._prefetch import RangePrefetch, coalesce_ranges, sequential_ranges
 from .format import (
     ENCRYPTED_MAGIC,
     KEY_BYTES,
@@ -258,12 +258,19 @@ class EncryptedReader:
                     previous = block
 
     @contextmanager
-    def _read_range_windows(self, plaintext_ranges):
-        """Reuse bounded ciphertext windows while authenticating each block."""
-        ranges = self._ciphertext_ranges(plaintext_ranges)
-        with sequential_ranges(
-            coalesce_ranges(ranges), self._file
-        ) as read_cipher:
+    def _read_range_windows(self, plaintext_ranges, *, workers=1):
+        """Read bounded ciphertext windows and authenticate each block in order."""
+        ranges = coalesce_ranges(self._ciphertext_ranges(plaintext_ranges))
+        with ExitStack() as resources:
+            if workers == 1:
+                read_cipher = resources.enter_context(
+                    sequential_ranges(ranges, self._file)
+                )
+            else:
+                prefetch = resources.enter_context(
+                    RangePrefetch(ranges, self._file.fork, workers)
+                )
+                read_cipher = prefetch.read
 
             def read(offset, length):
                 self.seek(offset)

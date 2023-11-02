@@ -840,3 +840,56 @@ def test_native_sparse_http_page_windows_remain_under_the_range_limit(
         assert rows.gather_rows("value", range(600)).equal(value[:600])
         sizes = [end - start + 1 for start, end, *_ in endpoint.requests]
         assert sizes == [MAX_RANGE_BYTES, value[:600].nbytes - MAX_RANGE_BYTES]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_encrypted_parallel_prefetch_reads_each_ciphertext_window_once(
+    tmp_path, endpoint, stream
+):
+    framing = pytest.importorskip("tensorizer._aead")
+    key = b"q" * 32
+    source = tmp_path / "encrypted.tze"
+    expected = torch.arange(5 * framing.BLOCK_BYTES + 13, dtype=torch.uint8)
+    save_state_dict({"weight": expected}, source, encryption_key=key)
+    endpoint.archive = source.read_bytes()
+
+    def load(workers):
+        with ArchiveReader(
+            endpoint.url,
+            http=True,
+            encryption_key=key,
+            prefetch_workers=workers,
+        ) as reader:
+            endpoint.requests.clear()
+            if stream:
+                result = dict(reader.iter_tensors(prefetch_workers=workers))
+            else:
+                result = reader.load_state_dict()
+            assert result["weight"].equal(expected)
+            assert (
+                not reader._tensor_streams
+                and reader._active_payload_read is None
+            )
+            return sorted(endpoint.requests)
+
+    sequential = load(1)
+    assert len(sequential) == 2
+    barrier = threading.Barrier(2, timeout=3)
+
+    def simultaneous(status, headers, payload):
+        # Readers also fetch framing during open. Only the two payload windows
+        # should wait for another worker.
+        if len(payload) > framing.BLOCK_BYTES + framing.TAG_BYTES:
+            barrier.wait()
+        return status, headers, payload
+
+    endpoint.reply = simultaneous
+    parallel = load(2)
+    assert parallel == sequential
+    assert all(match == endpoint.etag for _, _, match, *_ in parallel)
+    size = framing.BLOCK_BYTES + framing.TAG_BYTES
+    assert parallel[0][:2] == (
+        framing.HEADER.size,
+        framing.HEADER.size + 3 * size - 1,
+    )
+    assert parallel[1][0] == parallel[0][1] + 1

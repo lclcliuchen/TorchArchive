@@ -1033,6 +1033,12 @@ class ArchiveReader(Mapping):
 
     @contextlib.contextmanager
     def _prefetch_window(self, ranges):
+        if self._has_remote_ciphertext():
+            with self._file._read_range_windows(
+                ranges, workers=self._prefetch_workers
+            ) as read_at:
+                yield read_at
+            return
         with RangePrefetch(
             coalesce_ranges(ranges), self._prefetch_fork, self._prefetch_workers
         ) as prefetch:
@@ -1204,10 +1210,18 @@ class ArchiveReader(Mapping):
                         raise ArchiveError(
                             "Tensor stream prefetch requires a local, HTTP, S3, or Redis snapshot"
                         )
-                    prefetch = resources.enter_context(
-                        RangePrefetch(ranges, fork, workers)
-                    )
-                    read_at = prefetch.read
+                    if self._has_remote_ciphertext():
+                        file = resources.enter_context(
+                            contextlib.closing(fork())
+                        )
+                        read_at = resources.enter_context(
+                            file._read_range_windows(ranges, workers=workers)
+                        )
+                    else:
+                        prefetch = resources.enter_context(
+                            RangePrefetch(ranges, fork, workers)
+                        )
+                        read_at = prefetch.read
                 else:
                     file = (
                         self._file
