@@ -60,9 +60,9 @@ from .format import (
     ArchiveError,
     IntegrityError,
     TensorInfo,
+    _read_index,
     check_name,
     encode_index,
-    read_index,
     tensor_nbytes,
 )
 
@@ -90,6 +90,20 @@ def _positive_integer(value, label):
     if value <= 0:
         raise ValueError(f"{label} must be a positive integer")
     return value
+
+
+def _index_digest(value):
+    if value is None:
+        return None
+    if (
+        not isinstance(value, str)
+        or len(value) != 64
+        or any(digit not in "0123456789abcdefABCDEF" for digit in value)
+    ):
+        raise ValueError(
+            "Expected archive index SHA-256 must be a 64-digit hexadecimal string"
+        )
+    return bytes.fromhex(value)
 
 
 def _archive_read_limits(prefetch_workers, max_index_bytes):
@@ -642,6 +656,7 @@ class ArchiveReader(Mapping):
         encryption_key=None,
         prefetch_workers=1,
         max_index_bytes=MAX_INDEX_BYTES,
+        expected_index_sha256=None,
     ):
         if sum((bool(http), bool(s3), bool(redis))) > 1:
             raise ValueError(
@@ -654,6 +669,7 @@ class ArchiveReader(Mapping):
         prefetch_workers, max_index_bytes = _archive_read_limits(
             prefetch_workers, max_index_bytes
         )
+        expected_digest = _index_digest(expected_index_sha256)
         self._max_tensor_bytes = _positive_integer(
             max_tensor_bytes, "Tensor byte limit"
         )
@@ -668,7 +684,11 @@ class ArchiveReader(Mapping):
         else:
             file = Path(path).open("rb")
         self._initialize(
-            file, encryption_key, prefetch_workers, max_index_bytes
+            file,
+            encryption_key,
+            prefetch_workers,
+            max_index_bytes,
+            expected_digest,
         )
 
     @classmethod
@@ -678,20 +698,31 @@ class ArchiveReader(Mapping):
         encryption_key,
         *,
         max_index_bytes=MAX_INDEX_BYTES,
+        expected_index_sha256=None,
         prefetch_workers=1,
     ):
         prefetch_workers, max_index_bytes = _archive_read_limits(
             prefetch_workers, max_index_bytes
         )
+        expected_digest = _index_digest(expected_index_sha256)
         reader = cls.__new__(cls)
         reader._max_tensor_bytes = DEFAULT_MAX_TENSOR_BYTES
         reader._initialize(
-            file, encryption_key, prefetch_workers, max_index_bytes
+            file,
+            encryption_key,
+            prefetch_workers,
+            max_index_bytes,
+            expected_digest,
         )
         return reader
 
     def _initialize(
-        self, file, encryption_key, prefetch_workers, max_index_bytes
+        self,
+        file,
+        encryption_key,
+        prefetch_workers,
+        max_index_bytes,
+        expected_digest,
     ):
         self._raw_file = file
         self._file = file
@@ -716,8 +747,10 @@ class ArchiveReader(Mapping):
                     self._prefetch_fork = partial(
                         self._file.fork, self._prefetch_fork
                     )
-            self._entries, self._metadata = read_index(
-                self._file, max_index_bytes=max_index_bytes
+            self._entries, self._metadata, self._index_sha256 = _read_index(
+                self._file,
+                max_index_bytes=max_index_bytes,
+                expected_digest=expected_digest,
             )
         except BaseException:
             self._file.close()
@@ -734,6 +767,11 @@ class ArchiveReader(Mapping):
 
     def __getitem__(self, name):
         return self.read(name)
+
+    @property
+    def index_sha256(self):
+        """The SHA-256 of this archive's checked serialized index."""
+        return self._index_sha256
 
     @property
     def state_metadata(self):
@@ -1401,6 +1439,7 @@ def load_state_dict(
     timeout=DEFAULT_HTTP_TIMEOUT,
     encryption_key=None,
     prefetch_workers=1,
+    expected_index_sha256=None,
 ):
     """Load all tensors from an archive onto CPU."""
     with ArchiveReader(
@@ -1414,6 +1453,7 @@ def load_state_dict(
         timeout=timeout,
         encryption_key=encryption_key,
         prefetch_workers=prefetch_workers,
+        expected_index_sha256=expected_index_sha256,
     ) as reader:
         return reader.load_state_dict(max_selection_bytes=max_selection_bytes)
 

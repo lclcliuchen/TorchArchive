@@ -232,6 +232,11 @@ def decode_index(index, offset):
 
 
 def read_index(file, *, max_index_bytes=MAX_INDEX_BYTES):
+    entries, metadata, _ = _read_index(file, max_index_bytes=max_index_bytes)
+    return entries, metadata
+
+
+def _read_index(file, *, max_index_bytes, expected_digest=None):
     file.seek(0, 2)
     size = file.tell()
     if size < HEADER.size + FOOTER.size:
@@ -267,8 +272,11 @@ def read_index(file, *, max_index_bytes=MAX_INDEX_BYTES):
         raise ArchiveError(
             f"Archive index exceeds the configured {max_index_bytes}-byte limit"
         )
+    if expected_digest is not None and digest != expected_digest:
+        raise IntegrityError("Archive index does not match its trusted SHA-256")
     file.seek(offset)
     index = file.read(length)
     if len(index) != length or hashlib.sha256(index).digest() != digest:
         raise IntegrityError("Archive index SHA-256 verification failed")
-    return decode_index(index, offset)
+    entries, metadata = decode_index(index, offset)
+    return entries, metadata, digest.hex()

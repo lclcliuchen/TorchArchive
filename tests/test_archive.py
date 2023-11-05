@@ -549,3 +549,41 @@ def test_state_dict_selection_limit_supports_exact_bytes_and_empty_tensors(
     restored = load_state_dict(path, max_selection_bytes=94)
     assert restored["second"].equal(second)
     assert list(restored) == ["first", "second", "empty"]
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_native_index_fingerprint_binds_the_exact_archive_revision(
+    tmp_path, encrypted
+):
+    if encrypted:
+        pytest.importorskip("cryptography")
+    key = b"d" * 32 if encrypted else None
+    current, older = tmp_path / "new-model", tmp_path / "older-model"
+    values = {"weights": torch.arange(14, dtype=torch.float32)}
+    save_state_dict(values, current, encryption_key=key)
+    save_state_dict(
+        {"weights": values["weights"] + 1}, older, encryption_key=key
+    )
+
+    with ArchiveReader(current, encryption_key=key) as opened:
+        index_sha256 = opened.index_sha256
+    if not encrypted:
+        _, offset, nbytes, footer_digest = FOOTER.unpack_from(
+            current.read_bytes(), current.stat().st_size - FOOTER.size
+        )
+        assert (
+            hashlib.sha256(
+                current.read_bytes()[offset : offset + nbytes]
+            ).digest()
+            == footer_digest
+        )
+        assert index_sha256 == footer_digest.hex()
+
+    result = load_state_dict(
+        current, encryption_key=key, expected_index_sha256=index_sha256.upper()
+    )
+    assert result["weights"].equal(values["weights"])
+    with pytest.raises(IntegrityError, match="trusted SHA-256"):
+        ArchiveReader(
+            older, encryption_key=key, expected_index_sha256=index_sha256
+        )

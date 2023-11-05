@@ -893,3 +893,31 @@ def test_encrypted_parallel_prefetch_reads_each_ciphertext_window_once(
         framing.HEADER.size + 3 * size - 1,
     )
     assert parallel[1][0] == parallel[0][1] + 1
+
+
+def test_unexpected_native_index_digest_rejects_before_http_index_body_read(
+    tmp_path, endpoint
+):
+    current, older = tmp_path / "new.tza", tmp_path / "prior.tza"
+    save_state_dict({"weights": torch.arange(16)}, current)
+    save_state_dict({"weights": torch.arange(16) + 1}, older)
+    with ArchiveReader(current) as local:
+        anchor = local.index_sha256
+    endpoint.archive = older.read_bytes()
+    with pytest.raises(ValueError, match="64-digit hexadecimal"):
+        ArchiveReader(endpoint.url, http=True, expected_index_sha256="invalid")
+    assert endpoint.requests == []
+    with pytest.raises(IntegrityError, match="trusted SHA-256"):
+        ArchiveReader(endpoint.url, http=True, expected_index_sha256=anchor)
+    assert [request[:2] for request in endpoint.requests] == [
+        (0, 0),
+        (0, HEADER.size - 1),
+        (len(endpoint.archive) - FOOTER.size, len(endpoint.archive) - 1),
+    ]
+
+    endpoint.archive = current.read_bytes()
+    with ArchiveReader(
+        endpoint.url, http=True, expected_index_sha256=anchor
+    ) as remote:
+        assert remote.index_sha256 == anchor
+        assert remote.read("weights").equal(torch.arange(16))
