@@ -70,6 +70,7 @@ def _reader(args, *, output=None):
         timeout=args.timeout,
         encryption_key=_key_file(args.key_file, output=output),
         prefetch_workers=getattr(args, "prefetch_workers", 1),
+        expected_index_sha256=getattr(args, "expected_index_sha256", None),
     )
 
 
@@ -175,6 +176,9 @@ def _replicate_archive_to_s3(args):
 
 def _list(args):
     with _reader(args) as reader:
+        if args.index_digest:
+            print(reader.index_sha256)
+            return
         if args.json:
             print(json.dumps([asdict(reader.info(name)) for name in reader]))
             return
@@ -1434,8 +1438,14 @@ def main(argv=None):
         "list", help="inspect the index without reading tensors"
     )
     _archive_input(listing)
-    listing.add_argument(
+    list_format = listing.add_mutually_exclusive_group()
+    list_format.add_argument(
         "--json", action="store_true", help="emit the index entries as JSON"
+    )
+    list_format.add_argument(
+        "--index-digest",
+        action="store_true",
+        help="print the serialized index SHA-256",
     )
     listing.set_defaults(run=_list)
 
@@ -1460,6 +1470,12 @@ def main(argv=None):
         help="reject selections that exceed this total decoded tensor byte limit",
     )
     unpack.set_defaults(run=_unpack)
+
+    for command in (listing, verify, unpack):
+        command.add_argument(
+            "--expected-index-sha256",
+            help="require this trusted SHA-256 digest of the native archive index",
+        )
 
     torch_import = commands.add_parser(
         "import-torch-checkpoint",

@@ -16,6 +16,24 @@ obtained trusted digest if you need to authenticate a plaintext archive.
 | Index | UTF-8 JSON with `entries` and optional module metadata in `state_metadata` |
 | Footer | 8-byte magic `TZIDX2\r\n`, little-endian 64-bit index offset and length, then a 32-byte index digest |
 
+### Pin a trusted index digest
+
+Record the serialized index digest from a trusted copy of the archive and
+supply it to the reader opening the selected revision. The index fixes the
+tensor names, order, shapes, codecs, byte ranges, and expected payload digests.
+
+```sh
+INDEX_SHA256=$(tensorizer list model.tza --index-digest)
+tensorizer verify https://storage.example/model.tza weight --http \
+  --expected-index-sha256 "$INDEX_SHA256"
+```
+
+In Python, `ArchiveReader.index_sha256` exposes the checked index digest.
+The `expected_index_sha256` argument is available on `ArchiveReader` and
+`load_state_dict`. A mismatch stops the read before the reader fetches the
+index body or reads a tensor payload. Encrypted transports can fetch adjacent
+bytes carried by an authenticated frame while opening the archive.
+
 ### Encrypted framing
 
 Encrypted archives start with the 8-byte magic `TZE1\r\n\x1a\n` and a 32-byte random

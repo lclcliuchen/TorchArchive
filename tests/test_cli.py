@@ -145,3 +145,47 @@ def test_cli_unpack_selection_budget_preserves_prior_output_on_failure(
     selected = torch.load(destination, map_location="cpu", weights_only=True)
     assert list(selected) == ["first"]
     assert selected["first"].equal(values["first"])
+
+
+def test_cli_index_pin_checks_existing_output_and_preserves_listing(
+    tmp_path, capsys
+):
+    archive, previous, output = (
+        tmp_path / name for name in ("model.tza", "previous.tza", "weights.pt")
+    )
+    expected = torch.arange(10, dtype=torch.float32)
+    save_state_dict({"weight": expected}, archive)
+    save_state_dict({"weight": expected + 1}, previous)
+    main(["list", str(archive), "--index-digest"])
+    anchor = capsys.readouterr().out.strip()
+    assert len(anchor) == 64
+    with ArchiveReader(archive) as native:
+        assert native.index_sha256 == anchor
+    main(["list", str(archive), "--json", "--expected-index-sha256", anchor])
+    assert json.loads(capsys.readouterr().out)[0]["name"] == "weight"
+    main(["verify", str(archive), "weight", "--expected-index-sha256", anchor])
+
+    output.write_bytes(b"existing export")
+    with pytest.raises(SystemExit, match="1"):
+        main(
+            [
+                "unpack",
+                str(previous),
+                str(output),
+                "--expected-index-sha256",
+                anchor,
+            ]
+        )
+    assert output.read_bytes() == b"existing export"
+    assert "trusted SHA-256" in capsys.readouterr().err
+    main(
+        [
+            "unpack",
+            str(archive),
+            str(output),
+            "weight",
+            "--expected-index-sha256",
+            anchor,
+        ]
+    )
+    assert torch.load(output, weights_only=True)["weight"].equal(expected)
