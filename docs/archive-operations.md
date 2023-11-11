@@ -113,8 +113,10 @@ is encrypted, supply an output encryption key or explicitly authorize
 plaintext output.
 
 For repeated conversions, save the selections in a version 1 JSON plan.
-Source paths are relative to the plan directory. A native shard source can
-also specify `manifest_sha256` for the exact manifest file.
+Source paths are relative to the plan directory. Use `index_sha256` on a
+native archive source to pin its serialized index, or `manifest_sha256` on a
+sharded source to pin its manifest. All configured source pins are checked
+before composition reads tensor payloads or publishes an output.
 
 ```json
 {

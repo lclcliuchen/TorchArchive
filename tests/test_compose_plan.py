@@ -101,3 +101,34 @@ def test_cli_bad_plan_leaves_previous_archive_intact(tmp_path, capsys, kind):
     assert message in capsys.readouterr().err
     assert previous.read_bytes() == original
     assert not list(tmp_path.glob(".tensorizer-compose-*"))
+
+
+def test_compose_plan_uses_native_index_pin_before_copying_sources(
+    tmp_path, capsys, monkeypatch
+):
+    from tensorizer import ShardedArchiveReader
+
+    plan, data = _plan(tmp_path)
+    source = tmp_path / data["sources"]["base"]["path"]
+    with ArchiveReader(source) as archive:
+        data["sources"]["base"]["index_sha256"] = archive.index_sha256
+    plan.write_text(json.dumps(data))
+    out = tmp_path / "result.tza"
+    args = ["compose-archive", str(plan), str(out)]
+    main(args)
+    with ArchiveReader(out) as archive:
+        assert archive.read("weight").equal(
+            torch.arange(4, dtype=torch.float32)
+        )
+
+    previous = out.read_bytes()
+    save_state_dict({"parameter": torch.ones(4)}, source)
+
+    def refuse_payload(*args, **kwargs):
+        pytest.fail("Composition payloads must wait for all source pins")
+
+    monkeypatch.setattr(ShardedArchiveReader, "_open", refuse_payload)
+    with pytest.raises(SystemExit, match="1"):
+        main(args)
+    assert "trusted SHA-256" in capsys.readouterr().err
+    assert out.read_bytes() == previous

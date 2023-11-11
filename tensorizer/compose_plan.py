@@ -65,9 +65,12 @@ def _selections(document):
             raise ArchiveError(
                 f"Invalid format for composition source {label!r}"
             )
-        fields = {"format", "path"}
-        if source["format"] == "shards":
-            fields |= {"manifest_sha256"}
+        fingerprint = (
+            "index_sha256"
+            if source["format"] == "archive"
+            else "manifest_sha256"
+        )
+        fields = {"format", "path", fingerprint}
         if not {"format", "path"} <= source.keys() <= fields or not isinstance(
             source["path"], str
         ):
@@ -143,7 +146,11 @@ def compose_from_plan(
             if description["format"] == "archive":
                 file, _ = _regular_file(path)
                 inputs.enter_context(file)
-                reader = ArchiveReader._from_stream(file, key)
+                reader = ArchiveReader._from_stream(
+                    file,
+                    key,
+                    expected_index_sha256=description.get("index_sha256"),
+                )
             else:
                 reader = ShardedArchiveReader(
                     path,
