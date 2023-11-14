@@ -85,6 +85,15 @@ Omit `names` to copy every tensor in index order. An explicit selection determin
 the output order and verifies only selected payloads. The destination must be
 separate from the source.
 
+For a remote repack, supply a digest obtained from a trusted local copy.
+The reader checks the source index and streams selected payloads through
+bounded ranges into the destination archive.
+
+```sh
+tensorizer repack https://storage.example/model.tza selected.tza weight bias \
+  --http --expected-index-sha256 "$INDEX_SHA256" --compression zlib
+```
+
 ### Compose a checkpoint and rename tensor keys
 
 Use `compose_archive` to copy selected tensors from open native archives or

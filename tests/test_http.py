@@ -921,3 +921,50 @@ def test_unexpected_native_index_digest_rejects_before_http_index_body_read(
     ) as remote:
         assert remote.index_sha256 == anchor
         assert remote.read("weights").equal(torch.arange(16))
+
+
+def test_pinned_remote_repack_groups_selected_ranges_and_preserves_prior_output(
+    tmp_path, endpoint, capsys
+):
+    source, output = tmp_path / "source.tza", tmp_path / "selected.tza"
+    values = {
+        "weight": torch.arange(370, dtype=torch.float32),
+        "bias": torch.arange(55, dtype=torch.float32),
+        "unused": torch.zeros(MAX_RANGE_BYTES, dtype=torch.uint8),
+    }
+    save_state_dict(values, source)
+    with ArchiveReader(source) as archive:
+        anchor = archive.index_sha256
+        payload_start = archive.info("weight").offset
+        payload_end = archive.info("unused").offset
+    endpoint.archive = source.read_bytes()
+    output.write_bytes(b"existing")
+    args = [
+        "repack",
+        endpoint.url,
+        str(output),
+        "weight",
+        "bias",
+        "--http",
+        "--compression",
+        "zlib",
+        "--expected-index-sha256",
+    ]
+    with pytest.raises(SystemExit, match="1"):
+        main([*args, "0" * 64])
+    assert "trusted SHA-256" in capsys.readouterr().err
+    assert output.read_bytes() == b"existing"
+    assert len(endpoint.requests) == 3
+
+    endpoint.requests.clear()
+    main([*args, anchor])
+    payload_reads = [
+        (start, stop + 1)
+        for start, stop, *_ in endpoint.requests
+        if payload_start <= start < payload_end
+    ]
+    assert payload_reads == [(payload_start, payload_end)]
+    with ArchiveReader(output) as archive:
+        assert list(archive) == ["weight", "bias"]
+        assert archive.info("weight").codec == "zlib"
+        assert all(archive.read(name).equal(values[name]) for name in archive)

@@ -1473,6 +1473,7 @@ def repack_archive(
     source_encryption_key=None,
     destination_encryption_key=None,
     plaintext_output=False,
+    expected_index_sha256=None,
 ):
     """Copy tensors through bounded I/O and retain source encryption by default."""
     if plaintext_output:
@@ -1497,6 +1498,7 @@ def repack_archive(
             redis_client=redis_client,
             timeout=timeout,
             encryption_key=source_encryption_key,
+            expected_index_sha256=expected_index_sha256,
         ) as reader,
         ArchiveWriter(
             destination,
@@ -1505,17 +1507,23 @@ def repack_archive(
             encryption_key=destination_encryption_key,
         ) as writer,
     ):
-        for name in reader if names is None else names:
+
+        def repack(name):
             info = reader.info(name)
             writer._check_entry(name)
-            writer._append(
-                name,
-                info.dtype,
-                info.shape,
-                info.nbytes,
-                reader.iter_bytes(name, verify=False),
-                expected_sha256=info.sha256,
-            )
+            with contextlib.closing(
+                reader.iter_bytes(name, verify=False)
+            ) as chunks:
+                writer._append(
+                    name,
+                    info.dtype,
+                    info.shape,
+                    info.nbytes,
+                    chunks,
+                    expected_sha256=info.sha256,
+                )
+
+        reader._visit_payloads(reader if names is None else names, repack)
 
 
 def publish_redis_archive(

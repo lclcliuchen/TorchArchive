@@ -369,6 +369,7 @@ def _repack(args):
             args.output_key_file, output=args.destination
         ),
         plaintext_output=args.plaintext_output,
+        expected_index_sha256=args.expected_index_sha256,
     )
 
 
@@ -1574,6 +1575,10 @@ def main(argv=None):
     repack.add_argument("destination", type=Path)
     repack.add_argument("names", nargs="*")
     repack.add_argument("--compression", choices=CODECS, default="raw")
+    repack.add_argument(
+        "--expected-index-sha256",
+        help="require this trusted SHA-256 digest of the native source index",
+    )
     encryption_output = repack.add_mutually_exclusive_group()
     encryption_output.add_argument(
         "--output-key-file", type=Path, help="key file for the repacked archive"
