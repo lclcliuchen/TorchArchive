@@ -570,6 +570,8 @@ def _split(args):
     }
 
     if args.source_shards:
+        if args.expected_index_sha256 is not None:
+            raise ValueError("A source index SHA-256 requires a native archive")
         if args.redis:
             raise ValueError("Redis cannot open a shard manifest")
         reader = _shard_reader(args.source, args, source_key)
@@ -585,12 +587,14 @@ def _split(args):
             s3=args.s3,
             redis=args.redis,
             timeout=args.timeout,
+            expected_index_sha256=args.expected_index_sha256,
         )
     else:
         split_archive(
             args.source,
             args.manifest,
             source_encryption_key=source_key,
+            expected_index_sha256=args.expected_index_sha256,
             **options,
         )
         return
@@ -1355,6 +1359,10 @@ def main(argv=None):
         help="uncompressed bytes per shard",
     )
     split.add_argument("--compression", choices=CODECS, default="raw")
+    split.add_argument(
+        "--expected-index-sha256",
+        help="trusted SHA-256 of the native source archive index",
+    )
     split.add_argument(
         "--source-shards", action="store_true", help="read a shard manifest"
     )

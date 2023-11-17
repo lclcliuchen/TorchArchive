@@ -30,6 +30,7 @@ from .archive import (
     ArchiveWriter,
     _archive_read_limits,
     _encrypted_archive,
+    _index_digest,
     _positive_integer,
     _restore_targets,
     _restore_values,
@@ -944,8 +945,17 @@ def _write_shard(path, archive, inputs, compression, key, cancel):
     with ArchiveWriter(
         path, compression=compression, encryption_key=key
     ) as writer:
-        for info in inputs:
-            _copy_tensor(writer, archive, info, cancel)
+        _cancel_if_requested(cancel)
+        if isinstance(archive, ArchiveReader):
+            records = {info.name: info for info in inputs}
+
+            def append(name):
+                _copy_tensor(writer, archive, records[name], cancel)
+
+            archive._visit_payloads(records, append)
+        else:
+            for info in inputs:
+                _copy_tensor(writer, archive, info, cancel)
     file, metadata = _regular_file(path)
     with file:
         digest = _file_digest(file, metadata, cancel)
@@ -1066,7 +1076,7 @@ class _SequentialShardSource:
 
 
 @contextmanager
-def _split_source(source, manifest, source_key, cancel):
+def _split_source(source, manifest, source_key, cancel, expected_index_sha256):
     from .delta_overlay import DeltaArchiveReader
 
     if isinstance(
@@ -1076,6 +1086,10 @@ def _split_source(source, manifest, source_key, cancel):
             raise ValueError(
                 "An open source already has its source encryption key"
             )
+        if expected_index_sha256 is not None and not isinstance(
+            source, ArchiveReader
+        ):
+            raise ValueError("A source index SHA-256 requires a native archive")
         if isinstance(source, DeltaArchiveReader):
             with source._access():
                 yield source, source, source._encrypted
@@ -1091,10 +1105,22 @@ def _split_source(source, manifest, source_key, cancel):
             with source._lock:
                 if source._file.closed:
                     raise ValueError("Archive reader is closed")
+                if expected_index_sha256 is not None and (
+                    source.index_sha256
+                    != _index_digest(expected_index_sha256).hex()
+                ):
+                    raise IntegrityError(
+                        "Archive index does not match its trusted SHA-256"
+                    )
                 yield source, source, source._encrypted
     else:
         file, metadata = _regular_file(source)
-        with file, ArchiveReader._from_stream(file, source_key) as archive:
+        with (
+            file,
+            ArchiveReader._from_stream(
+                file, source_key, expected_index_sha256=expected_index_sha256
+            ) as archive,
+        ):
             yield archive, archive, False
             _assert_unchanged(
                 file, metadata, "Source archive changed during split"
@@ -1109,6 +1135,7 @@ def split_archive(
     names=None,
     compression="raw",
     source_encryption_key=None,
+    expected_index_sha256=None,
     destination_encryption_key=None,
     plaintext_output=False,
     cancel=None,
@@ -1130,7 +1157,13 @@ def split_archive(
 
     directory = staged = directory_identity = None
     try:
-        with _split_source(source, manifest, source_encryption_key, cancel) as (
+        with _split_source(
+            source,
+            manifest,
+            source_encryption_key,
+            cancel,
+            expected_index_sha256,
+        ) as (
             archive,
             payloads,
             needs_output_policy,

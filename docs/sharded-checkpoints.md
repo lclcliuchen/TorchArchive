@@ -26,6 +26,9 @@ tensorizer verify-shards model.tzm weight bias
 ```
 
 Both commands accept selected tensor names as positional arguments.
+`split-archive --expected-index-sha256` pins a native source before any
+shard is staged. Adjacent ranges within each output shard can share a
+bounded request when the source is remote.
 `split-archive --key-file` opens an encrypted source and
 `--output-key-file` sets a new destination key. Use `--plaintext-output` to
 explicitly decrypt the output, and `verify-shards --key-file` to check an

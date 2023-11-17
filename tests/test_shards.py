@@ -607,3 +607,31 @@ def test_shard_revision_cache_evicts_old_entries():
     assert cache.contains("first", (1, 2, 3))
     assert not cache.contains("third", (7, 8, 0))
     assert cache.contains("third", (7, 8, 9))
+
+
+def test_split_native_index_pin_checks_local_path_and_borrowed_reader(
+    tmp_path, small_archive
+):
+    source, expected = small_archive
+    with ArchiveReader(source) as opened:
+        digest = opened.index_sha256
+        for number, selection in enumerate((source, opened)):
+            output = tmp_path / f"model-{number}.tzm"
+            before = set(tmp_path.iterdir())
+            with pytest.raises(IntegrityError, match="trusted SHA-256"):
+                split_archive(
+                    selection,
+                    output,
+                    max_shard_bytes=20,
+                    expected_index_sha256="0" * 64,
+                )
+            assert set(tmp_path.iterdir()) == before
+            split_archive(
+                selection,
+                output,
+                max_shard_bytes=20,
+                expected_index_sha256=digest,
+            )
+            with ShardedArchiveReader(output) as shards:
+                assert shards.load_state_dict()["left"].equal(expected["left"])
+        assert not opened._file.closed

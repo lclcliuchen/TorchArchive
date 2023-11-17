@@ -968,3 +968,59 @@ def test_pinned_remote_repack_groups_selected_ranges_and_preserves_prior_output(
         assert list(archive) == ["weight", "bias"]
         assert archive.info("weight").codec == "zlib"
         assert all(archive.read(name).equal(values[name]) for name in archive)
+
+
+def test_remote_split_uses_native_index_pin_and_batches_each_output_shard(
+    tmp_path, endpoint, capsys
+):
+    from tensorizer import ShardedArchiveReader
+
+    source, manifest = tmp_path / "source.tza", tmp_path / "output.tzm"
+    values = {
+        "a": torch.zeros(19, dtype=torch.float32),
+        "b": torch.ones(19, dtype=torch.float32),
+        "ignored": torch.zeros(MAX_RANGE_BYTES, dtype=torch.uint8),
+        "c": torch.full((19,), 2.0),
+        "d": torch.full((19,), 3.0),
+    }
+    save_state_dict(values, source)
+    with ArchiveReader(source) as archive:
+        expected = archive.index_sha256
+        requested = [
+            (
+                archive.info(left).offset,
+                archive.info(right).offset + values[right].nbytes,
+            )
+            for left, right in (("a", "b"), ("c", "d"))
+        ]
+        payload_end = archive.info("d").offset + values["d"].nbytes
+    endpoint.archive = source.read_bytes()
+    args = [
+        "split-archive",
+        endpoint.url,
+        str(manifest),
+        "a",
+        "b",
+        "c",
+        "d",
+        "--http",
+        "--max-shard-bytes",
+        str(2 * values["a"].nbytes),
+        "--expected-index-sha256",
+    ]
+    with pytest.raises(SystemExit, match="1"):
+        main([*args, "0" * 64])
+    assert "trusted SHA-256" in capsys.readouterr().err
+    assert not manifest.exists() and len(endpoint.requests) == 3
+
+    endpoint.requests.clear()
+    main([*args, expected])
+    assert [
+        (start, end + 1)
+        for start, end, *_ in endpoint.requests
+        if HEADER.size <= start < payload_end
+    ] == requested
+    with ShardedArchiveReader(manifest) as archive:
+        assert len(archive.shard_files) == 2
+        assert list(archive) == ["a", "b", "c", "d"]
+        assert all(archive.read(name).equal(values[name]) for name in archive)
