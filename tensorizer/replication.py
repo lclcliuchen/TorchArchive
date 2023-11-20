@@ -79,6 +79,33 @@ class _Catalog:
             )
 
 
+class _DestinationBlocks:
+    """Locate an incumbent block using its verified prior manifest."""
+
+    def __init__(self, catalog):
+        import numpy as np
+
+        self.catalog = catalog
+        self.hashes = np.frombuffer(catalog.hashes, dtype=f"S{_DIGEST_BYTES}")
+        self.order = self.hashes.argsort()
+
+    def offset(self, width, digest):
+        position = self.hashes.searchsorted(bytes(digest), sorter=self.order)
+        if position == len(self.order):
+            return None
+        index = int(self.order[position])
+        digest_offset = index * _DIGEST_BYTES
+        if (
+            self.catalog.hashes[digest_offset : digest_offset + _DIGEST_BYTES]
+            != digest
+        ):
+            return None
+        offset = index * self.catalog.chunk_bytes
+        if min(self.catalog.chunk_bytes, self.catalog.size - offset) != width:
+            return None
+        return offset
+
+
 def _cancel_if_requested(cancel):
     if cancel is not None and cancel.is_set():
         raise ArchiveReplicationCancelled("Archive replication was cancelled")
@@ -190,6 +217,19 @@ def _read_catalog(path, expected_sha256):
         memoryview(data)[_CATALOG_HEADER.size : -_DIGEST_BYTES],
         data[-_DIGEST_BYTES:],
     )
+
+
+def _destination_catalog(manifest, expected, destination, stage):
+    if (manifest is None) != (expected is None):
+        raise ValueError(
+            "Provide a previous destination manifest and its trusted SHA-256"
+        )
+    if manifest is None:
+        return None
+    manifest = Path(manifest)
+    _separate_paths(manifest, destination)
+    _separate_paths(manifest, stage)
+    return _read_catalog(manifest, expected)
 
 
 def _stage_name(destination):
@@ -363,23 +403,49 @@ def _reusable_block(file, size, offset, width, expected):
     return None
 
 
-def _classify_blocks(catalog, stage, staging_size, incumbent, cancel):
+def _classify_blocks(
+    catalog, stage, staging_size, incumbent, cancel, *, destination_catalog=None
+):
     previous, previous_stat = incumbent
     previous_size = 0 if previous_stat is None else previous_stat.st_size
+    _cancel_if_requested(cancel)
+    locations = (
+        _DestinationBlocks(destination_catalog)
+        if previous is not None and destination_catalog is not None
+        else None
+    )
     for block in catalog.blocks():
         _cancel_if_requested(cancel)
         if _reusable_block(stage, staging_size, *block) is not None:
             yield "stage", block, None
-        else:
+            continue
+        offset, width, digest = block
+        old_offset = (
+            None if locations is None else locations.offset(width, digest)
+        )
+        prior_offset = offset if old_offset is None else old_offset
+        prior = _reusable_block(
+            previous, previous_size, prior_offset, width, digest
+        )
+        if prior is None and prior_offset != offset:
             prior = _reusable_block(previous, previous_size, *block)
-            yield "missing" if prior is None else "destination", block, prior
+        yield "missing" if prior is None else "destination", block, prior
 
 
 def _remote_batch_limit(catalog):
     return MAX_RANGE_BYTES // catalog.chunk_bytes
 
 
-def _repair_stage(stage, catalog, source, cancel, *, remote, incumbent):
+def _repair_stage(
+    stage,
+    catalog,
+    source,
+    cancel,
+    *,
+    remote,
+    incumbent,
+    destination_catalog=None,
+):
     existing_size = os.fstat(stage.fileno()).st_size
     reused = since_sync = 0
     stream = None
@@ -396,7 +462,12 @@ def _repair_stage(stage, catalog, source, cancel, *, remote, incumbent):
 
     with ExitStack() as resources:
         progress = _classify_blocks(
-            catalog, stage, existing_size, incumbent, cancel
+            catalog,
+            stage,
+            existing_size,
+            incumbent,
+            cancel,
+            destination_catalog=destination_catalog,
         )
         for kind, run in groupby(progress, key=lambda item: item[0]):
             if kind != "missing":
@@ -466,6 +537,8 @@ def plan_archive_replica(
     *,
     expected_manifest_sha256,
     reuse_destination=False,
+    destination_manifest=None,
+    expected_destination_manifest_sha256=None,
     cancel=None,
 ):
     """Inspect verified local progress without creating or publishing files."""
@@ -482,6 +555,13 @@ def plan_archive_replica(
     _separate_paths(manifest, stage_path)
     _separate_paths(destination, stage_path)
     catalog = _read_catalog(manifest, expected_manifest_sha256)
+    destination_catalog = _destination_catalog(
+        destination_manifest,
+        expected_destination_manifest_sha256,
+        destination,
+        stage_path,
+    )
+    reuse_destination = reuse_destination or destination_catalog is not None
 
     with ExitStack() as handles:
         directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -503,6 +583,7 @@ def plan_archive_replica(
             0 if stage_stat is None else stage_stat.st_size,
             incumbent,
             cancel,
+            destination_catalog=destination_catalog,
         )
         for kind, run in groupby(progress, key=lambda item: item[0]):
             count = 0
@@ -552,6 +633,8 @@ def replicate_archive(
     timeout=DEFAULT_RANGE_TIMEOUT,
     cancel=None,
     reuse_destination=False,
+    destination_manifest=None,
+    expected_destination_manifest_sha256=None,
 ):
     """Verify, resume, and atomically publish an exact native archive replica."""
     _validate_cancel(cancel)
@@ -568,6 +651,13 @@ def replicate_archive(
         _separate_paths(source, destination)
         _separate_paths(source, stage_path)
     catalog = _read_catalog(manifest, expected_manifest_sha256)
+    destination_catalog = _destination_catalog(
+        destination_manifest,
+        expected_destination_manifest_sha256,
+        destination,
+        stage_path,
+    )
+    reuse_destination = reuse_destination or destination_catalog is not None
     with _open_stage(destination, name) as (stage, directory):
         try:
             with _open_incumbent(
@@ -580,6 +670,7 @@ def replicate_archive(
                     cancel,
                     remote=http or s3,
                     incumbent=incumbent,
+                    destination_catalog=destination_catalog,
                 )
             if reuse_destination:
                 previous_stat = incumbent[1]

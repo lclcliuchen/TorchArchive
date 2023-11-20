@@ -670,8 +670,8 @@ def test_replica_plan_does_not_report_progress_from_a_changing_file(
     _write_stage(stage, source.read_bytes()[:_CHUNK])
     classify = replication._classify_blocks
 
-    def disturb(*args):
-        yield from classify(*args)
+    def disturb(*args, **kwargs):
+        yield from classify(*args, **kwargs)
         with stage.open("ab") as file:
             file.write(b"more")
 
@@ -682,3 +682,94 @@ def test_replica_plan_does_not_report_progress_from_a_changing_file(
     ):
         plan_archive_replica(output, catalog, expected_manifest_sha256=pin)
     assert output.read_bytes() == previous
+
+
+@pytest.mark.parametrize("damaged_prior", [False, True])
+def test_replica_reuses_relocated_blocks_from_a_trusted_previous_manifest(
+    tmp_path, damaged_prior
+):
+    from tensorizer.format import HEADER
+
+    old, current, previous_manifest, manifest = (
+        tmp_path / name
+        for name in (
+            "published",
+            "current",
+            "previous.replica",
+            "current.replica",
+        )
+    )
+    pad = torch.full((_CHUNK - HEADER.size,), 53, dtype=torch.uint8)
+    values = {
+        name: torch.cat(
+            (
+                torch.full((_CHUNK,), start, dtype=torch.uint8),
+                torch.full((_CHUNK,), start + 1, dtype=torch.uint8),
+            )
+        )
+        for name, start in (("one", 1), ("two", 17), ("three", 25))
+    }
+    save_state_dict({"pad": pad, **values}, old)
+    save_state_dict(
+        {
+            "pad": pad,
+            **{name: values[name] for name in ("three", "one", "two")},
+        },
+        current,
+    )
+    before = build_replica_manifest(old, previous_manifest, chunk_bytes=_CHUNK)
+    fingerprint = build_replica_manifest(current, manifest, chunk_bytes=_CHUNK)
+    if damaged_prior:
+        with old.open("r+b") as file:
+            file.seek(_CHUNK)
+            file.write(b"\x00")
+    incumbent = old.read_bytes()
+    old_plan = plan_archive_replica(
+        old,
+        manifest,
+        expected_manifest_sha256=fingerprint,
+        reuse_destination=True,
+    )
+    options = {
+        "expected_manifest_sha256": fingerprint,
+        "destination_manifest": previous_manifest,
+        "expected_destination_manifest_sha256": before,
+    }
+    plan = plan_archive_replica(old, manifest, **options)
+    existing_bytes = (7 - int(damaged_prior)) * _CHUNK
+    assert old_plan.destination_bytes == _CHUNK
+    assert plan.destination_bytes == existing_bytes
+    assert plan.remaining_bytes == current.stat().st_size - existing_bytes
+    assert old.read_bytes() == incumbent and not _stage(old).exists()
+
+    with _endpoint(current, ()) as (origin, paths, _, _, requests):
+        result = replicate_archive(
+            origin + paths[0], old, manifest, http=True, **options
+        )
+        bodies = [row[4] for row in requests if row[4] > 1]
+        assert sum(bodies) == plan.remaining_bytes
+        assert len(bodies) == plan.remote_payload_requests
+    assert result.transferred_bytes == plan.remaining_bytes
+    assert result.reused_bytes == plan.destination_bytes
+    assert old.read_bytes() == current.read_bytes()
+    assert result.sha256 == hashlib.sha256(current.read_bytes()).hexdigest()
+
+
+def test_relocated_replica_rejects_untrusted_prior_catalog_before_staging(
+    tmp_path,
+):
+    source, catalog, destination, fingerprint, _ = _fixture(tmp_path)
+    previous = tmp_path / "previous.replica"
+    build_replica_manifest(destination, previous, chunk_bytes=_CHUNK)
+    original = destination.read_bytes()
+    with pytest.raises(IntegrityError, match="Replica manifest SHA-256"):
+        replicate_archive(
+            source,
+            destination,
+            catalog,
+            expected_manifest_sha256=fingerprint,
+            destination_manifest=previous,
+            expected_destination_manifest_sha256="0" * 64,
+        )
+    assert destination.read_bytes() == original
+    assert not _stage(destination).exists()
