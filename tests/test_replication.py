@@ -773,3 +773,41 @@ def test_relocated_replica_rejects_untrusted_prior_catalog_before_staging(
         )
     assert destination.read_bytes() == original
     assert not _stage(destination).exists()
+
+
+def test_replica_cli_plan_matches_copy_with_a_previous_manifest(
+    tmp_path, capsys
+):
+    from tensorizer.format import HEADER
+
+    source, output, previous, current = (
+        tmp_path / name
+        for name in ("new.tza", "copy.tza", "previous.replica", "new.replica")
+    )
+    pad = torch.full((_CHUNK - HEADER.size,), 53, dtype=torch.uint8)
+    first = torch.full((_CHUNK,), 9, dtype=torch.uint8)
+    second = torch.full((_CHUNK,), 13, dtype=torch.uint8)
+    save_state_dict({"pad": pad, "one": first, "two": second}, output)
+    save_state_dict({"pad": pad, "two": second, "one": first}, source)
+    before = build_replica_manifest(output, previous, chunk_bytes=_CHUNK)
+    now = build_replica_manifest(source, current, chunk_bytes=_CHUNK)
+    options = [
+        str(output),
+        str(current),
+        "--manifest-sha256",
+        now,
+        "--destination-manifest",
+        str(previous),
+        "--destination-manifest-sha256",
+        before,
+    ]
+    original = output.read_bytes()
+    main(["plan-archive-replica", *options])
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["destination_bytes"] == 3 * _CHUNK
+    assert output.read_bytes() == original
+
+    main(["replicate-archive", str(source), *options])
+    result = json.loads(capsys.readouterr().out)
+    assert plan["remaining_bytes"] == result["transferred_bytes"]
+    assert output.read_bytes() == source.read_bytes()

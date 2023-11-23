@@ -136,6 +136,8 @@ def _plan_archive_replica(args):
         args.manifest,
         expected_manifest_sha256=args.manifest_sha256,
         reuse_destination=args.reuse_destination,
+        destination_manifest=args.destination_manifest,
+        expected_destination_manifest_sha256=args.destination_manifest_sha256,
     )
     print(json.dumps(asdict(result)))
 
@@ -152,6 +154,8 @@ def _replicate_archive(args):
         s3=args.s3,
         timeout=args.timeout,
         reuse_destination=args.reuse_destination,
+        destination_manifest=args.destination_manifest,
+        expected_destination_manifest_sha256=args.destination_manifest_sha256,
     )
     print(json.dumps(asdict(result)))
 
@@ -1050,6 +1054,17 @@ def main(argv=None):
         help="copy matching blocks from the current destination before fetching",
     )
     replica.set_defaults(run=_replicate_archive)
+
+    for command in (replica, replica_plan):
+        command.add_argument(
+            "--destination-manifest",
+            type=Path,
+            help="trusted manifest for the current destination archive",
+        )
+        command.add_argument(
+            "--destination-manifest-sha256",
+            help="required SHA-256 of the supplied destination manifest",
+        )
 
     s3_replica = commands.add_parser(
         "replicate-archive-to-s3",

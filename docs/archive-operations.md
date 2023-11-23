@@ -43,6 +43,21 @@ tensorizer plan-archive-replica model-copy.tza model.replica \
   --manifest-sha256 "$REPLICA_MANIFEST_SHA256" --reuse-destination
 ```
 
+Keep the previous destination catalog when tensor reordering can shift
+unchanged payloads to different offsets. Give its trusted digest and path to
+the planner and copier. Each reused byte range is still checked against the
+new catalog before writing. Changed, unaligned, or incomplete ranges are
+fetched from the source as needed.
+
+```sh
+tensorizer plan-archive-replica model-copy.tza new.replica \
+  --manifest-sha256 "$NEW_MANIFEST_SHA256" \
+  --destination-manifest prior.replica --destination-manifest-sha256 "$PRIOR_MANIFEST_SHA256"
+tensorizer replicate-archive https://mirror.example/model.tza model-copy.tza new.replica \
+  --http --manifest-sha256 "$NEW_MANIFEST_SHA256" \
+  --destination-manifest prior.replica --destination-manifest-sha256 "$PRIOR_MANIFEST_SHA256"
+```
+
 The catalog uses 1 MiB blocks by default. `--chunk-bytes` accepts 4096 through
 1048576 bytes. `.tze` replicas preserve the exact authenticated ciphertext and
 can be copied without the encryption key. Use the key with `ArchiveReader`
