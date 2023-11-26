@@ -7,6 +7,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 from ._ranges import (
     DEFAULT_RANGE_TIMEOUT,
     RangeFile,
+    _TransientRangeError,
     check_timeout,
     content_range,
     strong_etag,
@@ -91,6 +92,34 @@ def _open_s3_client(timeout, client, *, attempts=3, write=False):
     return client, BotoCoreError, ClientError
 
 
+def _s3_range_error(error):
+    from botocore.exceptions import (
+        ConnectionClosedError,
+        ConnectTimeoutError,
+        EndpointConnectionError,
+        IncompleteReadError,
+        ReadTimeoutError,
+        ResponseStreamingError,
+    )
+
+    return (
+        _TransientRangeError
+        if isinstance(
+            error,
+            (
+                ConnectTimeoutError,
+                ConnectionClosedError,
+                EndpointConnectionError,
+                IncompleteReadError,
+                ReadTimeoutError,
+                ResponseStreamingError,
+                TimeoutError,
+            ),
+        )
+        else ArchiveError
+    )
+
+
 class S3RangeFile(RangeFile):
     """A read-only cursor over conditionally fetched S3 object ranges."""
 
@@ -136,11 +165,15 @@ class S3RangeFile(RangeFile):
                     "S3 archive changed since it was opened"
                 ) from None
             detail = f" (HTTP {status})" if type(status) is int else ""
-            raise ArchiveError(
-                f"S3 {operation} request failed{detail}"
-            ) from None
+            kind = (
+                _TransientRangeError
+                if status in (502, 503, 504)
+                else ArchiveError
+            )
+            raise kind(f"S3 {operation} request failed{detail}") from None
         except self._sdk_error as error:
-            raise ArchiveError(
+            kind = _s3_range_error(error)
+            raise kind(
                 f"S3 {operation} request failed ({type(error).__name__})"
             ) from None
 
@@ -192,11 +225,15 @@ class S3RangeFile(RangeFile):
             try:
                 data = body.read(size + 1)
             except (OSError, self._sdk_error) as error:
-                raise ArchiveError(
+                kind = _s3_range_error(error)
+                raise kind(
                     f"S3 range body could not be read ({type(error).__name__})"
                 ) from None
             if len(data) != size:
-                raise ArchiveError(
+                kind = (
+                    _TransientRangeError if len(data) < size else ArchiveError
+                )
+                raise kind(
                     "S3 range body length does not match the requested byte range"
                 )
             return data

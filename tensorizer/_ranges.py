@@ -16,6 +16,10 @@ _CONTENT_RANGE = re.compile(
 _STRONG_ETAG = re.compile(r'"[\x21\x23-\x7e\x80-\xff]*"')
 
 
+class _TransientRangeError(ArchiveError):
+    """A remote range was interrupted before its bytes could be checked."""
+
+
 def check_timeout(timeout, source):
     if (
         isinstance(timeout, bool)

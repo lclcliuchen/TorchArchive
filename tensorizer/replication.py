@@ -12,7 +12,11 @@ from itertools import groupby, islice
 from pathlib import Path
 
 from ._http import HTTPRangeFile
-from ._ranges import DEFAULT_RANGE_TIMEOUT, MAX_RANGE_BYTES
+from ._ranges import (
+    DEFAULT_RANGE_TIMEOUT,
+    MAX_RANGE_BYTES,
+    _TransientRangeError,
+)
 from ._s3 import S3RangeFile
 from .archive import _AtomicFile, _positive_integer, _separate_paths, _write
 from .format import (
@@ -298,14 +302,30 @@ def _open_stage(destination, name):
         os.close(directory)
 
 
+def _retry_remote_range(read, max_retries, cancel):
+    for attempt in range(max_retries + 1):
+        _cancel_if_requested(cancel)
+        try:
+            return read()
+        except _TransientRangeError:
+            if attempt == max_retries:
+                raise
+
+
 @contextmanager
-def _open_source(source, http, s3, s3_client, timeout):
+def _open_source(
+    source, http, s3, s3_client, timeout, *, max_retries=0, cancel=None
+):
     if http or s3:
-        remote = (
-            HTTPRangeFile(source, timeout=timeout)
-            if http
-            else S3RangeFile(source, timeout=timeout, client=s3_client)
-        )
+
+        def open_remote():
+            return (
+                HTTPRangeFile(source, timeout=timeout)
+                if http
+                else S3RangeFile(source, timeout=timeout, client=s3_client)
+            )
+
+        remote = _retry_remote_range(open_remote, max_retries, cancel)
         with closing(remote):
             yield remote
     else:
@@ -445,6 +465,7 @@ def _repair_stage(
     remote,
     incumbent,
     destination_catalog=None,
+    max_retries=0,
 ):
     existing_size = os.fstat(stage.fileno()).st_size
     reused = since_sync = 0
@@ -485,7 +506,10 @@ def _repair_stage(
                 length = sum(width for _, width, _ in group)
                 if stream.tell() != first:
                     stream.seek(first)
-                with memoryview(_read_exact(stream, length)) as data:
+                response = _retry_remote_range(
+                    lambda: _read_exact(stream, length), max_retries, cancel
+                )
+                with memoryview(response) as data:
                     for offset, width, digest in group:
                         _cancel_if_requested(cancel)
                         position = offset - first
@@ -632,12 +656,15 @@ def replicate_archive(
     s3_client=None,
     timeout=DEFAULT_RANGE_TIMEOUT,
     cancel=None,
+    max_retries=0,
     reuse_destination=False,
     destination_manifest=None,
     expected_destination_manifest_sha256=None,
 ):
     """Verify, resume, and atomically publish an exact native archive replica."""
     _validate_cancel(cancel)
+    if type(max_retries) is not int or max_retries < 0:
+        raise ValueError("max_retries must be a nonnegative integer")
     if type(reuse_destination) is not bool:
         raise TypeError("reuse_destination must be a boolean")
     source = _source_location(source, http, s3, s3_client)
@@ -666,11 +693,20 @@ def replicate_archive(
                 reused = _repair_stage(
                     stage,
                     catalog,
-                    _open_source(source, http, s3, s3_client, timeout),
+                    _open_source(
+                        source,
+                        http,
+                        s3,
+                        s3_client,
+                        timeout,
+                        max_retries=max_retries,
+                        cancel=cancel,
+                    ),
                     cancel,
                     remote=http or s3,
                     incumbent=incumbent,
                     destination_catalog=destination_catalog,
+                    max_retries=max_retries,
                 )
             if reuse_destination:
                 previous_stat = incumbent[1]

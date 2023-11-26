@@ -7,7 +7,13 @@ from urllib.parse import urlsplit, urlunsplit
 
 from ._ranges import DEFAULT_RANGE_TIMEOUT as DEFAULT_HTTP_TIMEOUT
 from ._ranges import MAX_RANGE_BYTES as MAX_RANGE_BYTES
-from ._ranges import RangeFile, check_timeout, content_range, strong_etag
+from ._ranges import (
+    RangeFile,
+    _TransientRangeError,
+    check_timeout,
+    content_range,
+    strong_etag,
+)
 from .format import ArchiveError, IntegrityError
 
 _CONTENT_LENGTH = re.compile(r"[0-9]{1,19}")
@@ -61,7 +67,8 @@ def _read_body(response, size):
         )
     payload = response.read(size + 1)
     if len(payload) != size:
-        raise ArchiveError(
+        error = _TransientRangeError if len(payload) < size else ArchiveError
+        raise error(
             "HTTP range body length does not match the requested byte range"
         )
     return payload
@@ -101,7 +108,12 @@ class HTTPRangeFile(RangeFile):
                         "HTTP archive changed since it was opened"
                     )
                 if response.status != 206:
-                    raise ArchiveError(
+                    error = (
+                        _TransientRangeError
+                        if response.status in (502, 503, 504)
+                        else ArchiveError
+                    )
+                    raise error(
                         f"HTTP archive endpoint returned status {response.status}; expected 206"
                     )
                 total = content_range(
@@ -120,7 +132,19 @@ class HTTPRangeFile(RangeFile):
         except BaseException as error:
             self._connection.close()
             if isinstance(error, (OSError, http.client.HTTPException)):
-                raise ArchiveError(
+                kind = (
+                    _TransientRangeError
+                    if isinstance(
+                        error,
+                        (
+                            ConnectionError,
+                            TimeoutError,
+                            http.client.IncompleteRead,
+                        ),
+                    )
+                    else ArchiveError
+                )
+                raise kind(
                     f"HTTP range request failed ({type(error).__name__})"
                 ) from error
             raise

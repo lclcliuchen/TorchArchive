@@ -811,3 +811,152 @@ def test_replica_cli_plan_matches_copy_with_a_previous_manifest(
     result = json.loads(capsys.readouterr().out)
     assert plan["remaining_bytes"] == result["transferred_bytes"]
     assert output.read_bytes() == source.read_bytes()
+
+
+@pytest.mark.parametrize("revision_changes", [False, True])
+def test_http_replica_retries_interrupted_range_on_same_snapshot(
+    tmp_path, revision_changes
+):
+    from contextlib import contextmanager
+
+    from tensorizer._ranges import MAX_RANGE_BYTES
+    from test_http import endpoint
+
+    source, catalog, destination = (
+        tmp_path / name
+        for name in ("archive.tza", "archive.replica", "copy.tza")
+    )
+    save_state_dict(
+        {"weight": torch.arange(2 * MAX_RANGE_BYTES + 7, dtype=torch.uint8)},
+        source,
+    )
+    anchor = build_replica_manifest(source, catalog, chunk_bytes=_CHUNK)
+    destination.write_bytes(b"existing archive")
+    original = source.read_bytes()
+    with contextmanager(endpoint.__wrapped__)(tmp_path) as server:
+        server.archive = original
+        interrupted = []
+
+        def reply(status, headers, payload):
+            span = dict(headers)["Content-Range"]
+            if span.startswith(f"bytes {MAX_RANGE_BYTES}-") and not interrupted:
+                interrupted.append(_stage(destination).stat().st_size)
+                if revision_changes:
+                    server.etag = '"replacement"'
+                return status, [*headers, ("Connection", "close")], payload[:-8]
+            return status, headers, payload
+
+        server.reply = reply
+        kwargs = {
+            "expected_manifest_sha256": anchor,
+            "max_retries": 2,
+            "http": True,
+        }
+        if revision_changes:
+            with pytest.raises(IntegrityError, match="changed"):
+                replicate_archive(server.url, destination, catalog, **kwargs)
+            assert destination.read_bytes() == b"existing archive"
+            assert _stage(destination).stat().st_size == MAX_RANGE_BYTES
+        else:
+            result = replicate_archive(
+                server.url, destination, catalog, **kwargs
+            )
+            assert result.transferred_bytes == len(original)
+            assert destination.read_bytes() == original
+            assert not _stage(destination).exists()
+
+        assert interrupted == [MAX_RANGE_BYTES]
+        attempts = [
+            (start, stop, match) for start, stop, match, *_ in server.requests
+        ]
+        assert attempts[2] == attempts[3]
+        assert (
+            len([item for item in attempts if item[0] == MAX_RANGE_BYTES]) == 2
+        )
+
+
+def test_replica_retries_short_s3_body_on_the_recorded_version(
+    tmp_path, monkeypatch
+):
+    boto3 = pytest.importorskip("boto3")
+    from botocore.config import Config
+
+    from tensorizer._ranges import MAX_RANGE_BYTES
+
+    source = tmp_path / "current.tza"
+    catalog = tmp_path / "manifest"
+    destination = tmp_path / "verified.tza"
+    save_state_dict(
+        {"weight": torch.zeros(MAX_RANGE_BYTES + 75, dtype=torch.uint8)}, source
+    )
+    fingerprint = build_replica_manifest(source, catalog, chunk_bytes=_CHUNK)
+    with _endpoint(source, (), s3=True) as (origin, paths, _, faults, requests):
+        client = boto3.client(
+            "s3",
+            endpoint_url=origin,
+            region_name="us-east-1",
+            aws_access_key_id="fixture",
+            aws_secret_access_key="synthetic-test-only",
+            config=Config(
+                proxies={},
+                s3={"addressing_style": "path"},
+                retries={"total_max_attempts": 1},
+            ),
+        )
+        request = client.get_object
+        short = []
+
+        def cut_once(**options):
+            if (
+                options["Range"].startswith(f"bytes={MAX_RANGE_BYTES}-")
+                and not short
+            ):
+                short.append(options["VersionId"])
+                faults[paths[0]] = "truncate"
+                try:
+                    return request(**options)
+                finally:
+                    del faults[paths[0]]
+            return request(**options)
+
+        monkeypatch.setattr(client, "get_object", cut_once)
+        with closing(client):
+            result = replicate_archive(
+                "s3://" + paths[0].lstrip("/") + "?versionId=version-0",
+                destination,
+                catalog,
+                s3=True,
+                s3_client=client,
+                expected_manifest_sha256=fingerprint,
+                max_retries=1,
+            )
+    assert result.sha256 == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert destination.read_bytes() == source.read_bytes()
+    assert short == ["version-0"]
+    tail = [
+        entry
+        for entry in requests
+        if entry[2] and entry[2].startswith(f"bytes={MAX_RANGE_BYTES}-")
+    ]
+    assert len(tail) == 2 and tail[0][4] + 1 == tail[1][4]
+    assert all(entry[-1] == "versionId=version-0" for entry in tail)
+
+
+def test_replica_retry_budget_does_not_retry_a_complete_bad_payload(tmp_path):
+    source, catalog, destination, fingerprint, _ = _fixture(tmp_path)
+    previous = destination.read_bytes()
+    with _endpoint(source, ()) as (origin, paths, data, _, requests):
+        changed = bytearray(data[paths[0]])
+        changed[_CHUNK + 17] ^= 1
+        data[paths[0]] = bytes(changed)
+        with pytest.raises(IntegrityError, match="block at byte"):
+            replicate_archive(
+                origin + paths[0],
+                destination,
+                catalog,
+                expected_manifest_sha256=fingerprint,
+                max_retries=2,
+                http=True,
+            )
+        assert len([request for request in requests if request[4] > 1]) == 1
+    assert destination.read_bytes() == previous
