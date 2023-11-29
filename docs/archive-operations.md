@@ -22,7 +22,14 @@ interruption to revalidate retained blocks and fetch missing or damaged ones.
 Valid blocks after a damaged block are reused as well. Adjacent missing
 HTTP or S3 blocks share a range of up to 1 MiB. Each block must match its
 catalog digest before it is written, so an error on a later block keeps
-earlier verified progress. The command reports reused and transferred bytes.
+earlier verified progress. The command reports reused bytes and source bytes
+that were successfully read and retained in the replica.
+Use `--max-retries` to retry an interrupted HTTP or S3 request within the
+same copy command. Retries of an opened source keep its recorded object
+identity. The retry budget applies to each request. Digest mismatches and
+generation changes end the operation, and completed staged blocks remain
+available on the next run.
+
 The staging file becomes the destination once a complete readback matches
 the trusted SHA-256. Earlier failures keep the previous destination in place.
 

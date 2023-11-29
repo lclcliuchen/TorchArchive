@@ -153,6 +153,7 @@ def _replicate_archive(args):
         http=args.http,
         s3=args.s3,
         timeout=args.timeout,
+        max_retries=args.max_retries,
         reuse_destination=args.reuse_destination,
         destination_manifest=args.destination_manifest,
         expected_destination_manifest_sha256=args.destination_manifest_sha256,
@@ -1048,6 +1049,13 @@ def main(argv=None):
     transport.add_argument("--http", action="store_true")
     transport.add_argument("--s3", action="store_true")
     _timeout_option(replica)
+
+    replica.add_argument(
+        "--max-retries",
+        type=int,
+        default=0,
+        help="retry budget for each interrupted remote request (default: %(default)s)",
+    )
     replica.add_argument(
         "--reuse-destination",
         action="store_true",

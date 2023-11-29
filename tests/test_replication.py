@@ -960,3 +960,38 @@ def test_replica_retry_budget_does_not_retry_a_complete_bad_payload(tmp_path):
             )
         assert len([request for request in requests if request[4] > 1]) == 1
     assert destination.read_bytes() == previous
+
+
+def test_replica_cli_retries_an_initial_gateway_error(tmp_path, capsys):
+    from contextlib import contextmanager
+
+    from test_http import endpoint
+
+    source, catalog, destination, fingerprint, _ = _fixture(tmp_path)
+    original = source.read_bytes()
+    with contextmanager(endpoint.__wrapped__)(tmp_path) as server:
+        server.archive = original
+
+        def first_gateway_error(status, headers, body):
+            if len(server.requests) == 1:
+                return 503, [("Content-Length", "0")], b""
+            return status, headers, body
+
+        server.reply = first_gateway_error
+        main(
+            [
+                "replicate-archive",
+                server.url,
+                str(destination),
+                str(catalog),
+                "--http",
+                "--manifest-sha256",
+                fingerprint,
+                "--max-retries",
+                "1",
+            ]
+        )
+        assert [item[:2] for item in server.requests[:2]] == [(0, 0), (0, 0)]
+    result = json.loads(capsys.readouterr().out)
+    assert result["sha256"] == hashlib.sha256(original).hexdigest()
+    assert destination.read_bytes() == original
