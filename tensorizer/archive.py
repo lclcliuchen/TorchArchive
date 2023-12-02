@@ -202,18 +202,40 @@ def _logical_cpu_chunks(tensor, dtype, *, block_bytes=CHUNK_BYTES):
         yield from _little_endian_chunks(resolved, lane)
 
 
-def _fill_cpu_bytes(raw, chunks, lane):
+def _copy_payload_bytes(raw, chunks):
     with memoryview(raw) as target:
         offset = 0
         for chunk in chunks:
             target[offset : offset + len(chunk)] = chunk
             offset += len(chunk)
+
+
+def _fill_cpu_bytes(raw, chunks, lane):
+    _copy_payload_bytes(raw, chunks)
     _native_byte_order(raw, lane)
 
 
 def _native_byte_order(raw, lane):
     if sys.byteorder != "little" and lane > 1:
         raw.view(f"u{lane}").byteswap(inplace=True)
+
+
+def _numpy_format(info, *, allow_opaque):
+    import numpy as np
+
+    width, lane = DTYPES[info.dtype]
+    try:
+        dtype = np.dtype(info.dtype)
+    except TypeError:
+        dtype = None
+    if dtype is not None and dtype.itemsize == width and dtype.kind in "biufc":
+        return dtype, lane
+    if not allow_opaque:
+        raise ArchiveError(
+            f"Tensor {info.name!r} dtype {info.dtype!r} requires allow_opaque"
+        )
+    # Opaque NumPy items retain the archive's little-endian bytes.
+    return np.dtype(f"V{width}"), 1
 
 
 def _read_raw_output(file, info, target, *, verify, native_order=False):
@@ -959,6 +981,50 @@ class ArchiveReader(Mapping):
                 allow_raw=True,
             )
 
+    def read_numpy_into(self, name, destination, *, allow_opaque=False):
+        """Read and verify into a writable C-contiguous NumPy array or memmap.
+
+        The destination must be exclusively writable and independent of the
+        archive. On a payload failure, discard or refill the destination.
+        """
+        import numpy as np
+
+        if not isinstance(allow_opaque, bool):
+            raise TypeError("allow_opaque must be a boolean")
+        if not isinstance(destination, np.ndarray):
+            raise TypeError("Tensor destination must be a NumPy array")
+        array = np.asarray(destination)
+        if not array.flags.writeable or not array.flags.c_contiguous:
+            raise ArchiveError(
+                "NumPy destination must be writable and C-contiguous"
+            )
+        info = self.info(name)
+        dtype, lane = _numpy_format(info, allow_opaque=allow_opaque)
+        if array.shape != info.shape or array.dtype.newbyteorder("=") != dtype:
+            raise ArchiveError(
+                f"NumPy destination shape or dtype differs from {name!r}"
+            )
+        raw = array.reshape(-1).view(np.uint8)
+
+        def fill(name):
+            with contextlib.closing(self.iter_bytes(name)) as chunks:
+                _copy_payload_bytes(raw, chunks)
+
+        with self._lock:
+            if self._file.closed:
+                raise ValueError("Archive reader is closed")
+            read_raw = self._local_raw_reader(info)
+            if read_raw is not None:
+                read_raw(raw)
+            else:
+                self._visit_payloads((name,), fill)
+            order = array.dtype.byteorder
+            if lane > 1 and (
+                order == ">" or (order == "=" and sys.byteorder == "big")
+            ):
+                raw.view(f"u{lane}").byteswap(inplace=True)
+        return destination
+
     def _read_tensor(self, name, chunks, *, read_raw=None):
         info = self.info(name)
         self._check_materialization_limit(info)
@@ -987,22 +1053,7 @@ class ArchiveReader(Mapping):
 
         info = self.info(name)
         self._check_materialization_limit(info)
-        width, lane = DTYPES[info.dtype]
-        try:
-            dtype = np.dtype(info.dtype)
-        except TypeError:
-            dtype = None
-        if (
-            dtype is None
-            or dtype.itemsize != width
-            or dtype.kind not in "biufc"
-        ):
-            if not allow_opaque:
-                raise ArchiveError(
-                    f"Tensor {name!r} dtype {info.dtype!r} requires allow_opaque"
-                )
-            # Opaque NumPy items retain the archive's little-endian bytes.
-            dtype, lane = np.dtype(f"V{width}"), 1
+        dtype, lane = _numpy_format(info, allow_opaque=allow_opaque)
         try:
             array = np.empty(info.shape, dtype=dtype)
         except (MemoryError, ValueError, OverflowError) as error:

@@ -1,0 +1,142 @@
+import numpy as np
+import pytest
+import torch
+
+from tensorizer import (
+    ArchiveError,
+    ArchiveReader,
+    IntegrityError,
+    save_state_dict,
+)
+from tensorizer.archive import CHUNK_BYTES
+from test_http import endpoint as _http_endpoint
+from test_raw_readinto import _TrackedFile
+
+endpoint = _http_endpoint
+
+
+def test_raw_numpy_read_uses_a_caller_memmap_without_allocating_full_output(
+    tmp_path, monkeypatch
+):
+    source, target = tmp_path / "source.tza", tmp_path / "array.npy"
+    size = CHUNK_BYTES + 129
+    expected = torch.arange(size, dtype=torch.uint8).numpy()
+    save_state_dict({"weight": torch.from_numpy(expected)}, source)
+    mapped = np.lib.format.open_memmap(
+        target, mode="w+", dtype=expected.dtype, shape=(size + 2,)
+    )
+    mapped.fill(47)
+    output = mapped[1:-1]
+
+    def reject_allocation(*args, **kwargs):
+        pytest.fail("Reading into a mapped array must not allocate the output")
+
+    with ArchiveReader._from_stream(_TrackedFile(source), None) as reader:
+        with monkeypatch.context() as guard:
+            guard.setattr(torch, "empty", reject_allocation)
+            guard.setattr(torch, "from_numpy", reject_allocation)
+            guard.setattr(np, "empty", reject_allocation)
+            guard.setattr(reader, "iter_bytes", reject_allocation)
+            assert reader.read_numpy_into("weight", output) is output
+        assert max(reader._file.readinto_sizes) == CHUNK_BYTES
+        assert len(reader._file.readinto_sizes) > 2
+    mapped.flush()
+    reopened = np.load(target, mmap_mode="r", allow_pickle=False)
+    assert reopened[[0, -1]].tolist() == [47, 47]
+    np.testing.assert_array_equal(reopened[1:-1], expected)
+
+
+@pytest.mark.parametrize("compression", ["raw", "zlib"])
+def test_numpy_buffer_decoding_preserves_explicit_byte_order_and_opaque_items(
+    tmp_path, compression
+):
+    source = tmp_path / "source.tza"
+    complex_value = torch.tensor(-7 + 2j, dtype=torch.complex64)
+    int_values = torch.tensor([[1, -2], [300, -700]], dtype=torch.int16)
+    opaque = torch.tensor([-4, 5], dtype=torch.bfloat16)
+    save_state_dict(
+        {
+            "complex": complex_value,
+            "ints": int_values,
+            "opaque": opaque,
+            "empty": torch.empty(0, 3),
+        },
+        source,
+        compression=compression,
+    )
+    with ArchiveReader(source, max_tensor_bytes=1) as reader:
+        with pytest.raises(ArchiveError, match="materialization limit"):
+            reader.read("complex")
+        for name, expected, dtype in (
+            ("complex", complex_value.numpy(), ">c8"),
+            ("ints", int_values.numpy(), ">i2"),
+            ("ints", int_values.numpy(), "<i2"),
+        ):
+            out = np.empty(expected.shape, dtype=dtype)
+            assert reader.read_numpy_into(name, out) is out
+            assert out.dtype == np.dtype(dtype)
+            assert out.tobytes() == expected.astype(dtype).tobytes()
+        out = np.zeros((2,), dtype="V2")
+        with pytest.raises(ArchiveError, match="requires allow_opaque"):
+            reader.read_numpy_into("opaque", out)
+        assert out.tobytes() == bytes(4)
+        assert reader.read_numpy_into("opaque", out, allow_opaque=True) is out
+        assert out.tobytes() == b"".join(reader.iter_bytes("opaque"))
+        empty = np.empty((0, 3), dtype=">f4")
+        assert reader.read_numpy_into("empty", empty) is empty
+
+
+def test_invalid_output_and_unselected_tensor_do_not_fetch_remote_payload(
+    tmp_path, endpoint
+):
+    path = tmp_path / "archive.tza"
+    expected = torch.arange(20, dtype=torch.int16).reshape(4, 5)
+    save_state_dict(
+        {"weight": expected, "skipped": expected + 20},
+        path,
+        compression="zlib",
+    )
+    endpoint.archive = path.read_bytes()
+    with ArchiveReader(endpoint.url, http=True) as reader:
+        info = reader.info("weight")
+        output = np.full((4, 5), -1, dtype=np.int16)
+        output.setflags(write=False)
+        endpoint.requests.clear()
+        for invalid in (np.empty((5, 4), dtype=np.int16), output.astype("u2")):
+            with pytest.raises(ArchiveError, match="shape or dtype"):
+                reader.read_numpy_into("weight", invalid)
+        for invalid in (output, np.empty((5, 4), dtype=np.int16).T):
+            with pytest.raises(ArchiveError, match="writable and C-contiguous"):
+                reader.read_numpy_into("weight", invalid)
+        with pytest.raises(TypeError, match="NumPy array"):
+            reader.read_numpy_into("weight", memoryview(output))
+        assert not endpoint.requests
+        output.setflags(write=True)
+        reader.read_numpy_into("weight", output)
+        assert [item[:3] for item in endpoint.requests] == [
+            (info.offset, info.offset + info.stored_nbytes - 1, endpoint.etag)
+        ]
+    np.testing.assert_array_equal(output, expected.numpy())
+
+
+def test_numpy_buffer_raises_on_late_digest_failure_and_allows_refill(
+    tmp_path, endpoint
+):
+    path = tmp_path / "archive.tza"
+    expected = torch.arange(CHUNK_BYTES + 31, dtype=torch.uint8)
+    save_state_dict({"weight": expected}, path)
+    original = path.read_bytes()
+    endpoint.archive = original
+    output = np.full(expected.shape, 200, dtype=np.uint8)
+    with ArchiveReader(endpoint.url, http=True) as reader:
+        info = reader.info("weight")
+        changed = bytearray(original)
+        changed[info.offset + info.nbytes - 1] ^= 1
+        endpoint.archive = changed
+        with pytest.raises(IntegrityError, match="weight.*SHA-256"):
+            reader.read_numpy_into("weight", output)
+        np.testing.assert_array_equal(output[:-1], expected.numpy()[:-1])
+        assert output[-1] == expected.numpy()[-1] ^ 1
+        endpoint.archive = original
+        assert reader.read_numpy_into("weight", output) is output
+    np.testing.assert_array_equal(output, expected.numpy())
