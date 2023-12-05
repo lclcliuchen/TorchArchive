@@ -1025,6 +1025,77 @@ class ArchiveReader(Mapping):
                 raw.view(f"u{lane}").byteswap(inplace=True)
         return destination
 
+    def export_numpy_array(
+        self, name, destination, *, allow_opaque=False, plaintext_output=False
+    ):
+        """Stream a verified tensor into an atomically published NumPy file."""
+        import numpy as np
+
+        if not isinstance(allow_opaque, bool):
+            raise TypeError("allow_opaque must be a boolean")
+        if not isinstance(plaintext_output, bool):
+            raise TypeError("plaintext_output must be a boolean")
+        if self._encrypted and not plaintext_output:
+            raise ArchiveError(
+                "Exporting an encrypted archive requires plaintext_output=True"
+            )
+        destination = Path(destination)
+        local = self._raw_file
+
+        def check_destination():
+            if isinstance(
+                local, (io.FileIO, io.BufferedReader, io.BufferedRandom)
+            ):
+                with contextlib.suppress(
+                    FileNotFoundError, io.UnsupportedOperation
+                ):
+                    if os.path.samestat(
+                        os.fstat(local.fileno()), destination.stat()
+                    ):
+                        raise ValueError(
+                            "Input and output must be separate files"
+                        )
+
+        info = self.info(name)
+        dtype, _ = _numpy_format(info, allow_opaque=allow_opaque)
+        try:
+            np.broadcast_to(np.empty((), dtype=dtype), info.shape)
+        except (ValueError, OverflowError) as error:
+            raise ArchiveError(
+                f"Tensor {name!r} shape cannot be represented by NumPy"
+            ) from error
+        header = io.BytesIO()
+        np.lib.format.write_array_header_1_0(
+            header,
+            {
+                "descr": np.lib.format.dtype_to_descr(dtype.newbyteorder("<")),
+                "fortran_order": False,
+                "shape": info.shape,
+            },
+        )
+        encoded = header.getvalue()
+        if len(encoded) + info.nbytes > MAX_OFFSET:
+            raise ArchiveError(
+                "NumPy output exceeds the signed file length limit"
+            )
+
+        with self._lock:
+            if self._file.closed:
+                raise ValueError("Archive reader is closed")
+            check_destination()
+            with _AtomicFile(destination) as output:
+                _write(output.file, encoded)
+
+                def write_payload(name):
+                    with contextlib.closing(self.iter_bytes(name)) as chunks:
+                        for chunk in chunks:
+                            _write(output.file, chunk)
+
+                self._visit_payloads((name,), write_payload)
+                check_destination()
+                output.commit()
+        return destination
+
     def _read_tensor(self, name, chunks, *, read_raw=None):
         info = self.info(name)
         self._check_materialization_limit(info)
