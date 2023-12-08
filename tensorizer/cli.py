@@ -213,6 +213,18 @@ def _unpack(args):
         output.commit()
 
 
+def _export_numpy(args):
+    if not (args.http or args.s3 or args.redis):
+        _separate_paths(Path(args.archive), args.destination)
+    with _reader(args, output=args.destination) as reader:
+        reader.export_numpy_array(
+            args.name,
+            args.destination,
+            allow_opaque=args.allow_opaque,
+            plaintext_output=args.plaintext_output,
+        )
+
+
 def _import_torch_checkpoint(args):
     from .torch_checkpoint import import_torch_checkpoint
 
@@ -1503,7 +1515,26 @@ def main(argv=None):
     )
     unpack.set_defaults(run=_unpack)
 
-    for command in (listing, verify, unpack):
+    export_numpy = commands.add_parser(
+        "export-numpy", help="stream a verified tensor into a NumPy .npy file"
+    )
+    _archive_input(export_numpy)
+    _prefetch_option(export_numpy)
+    export_numpy.add_argument("destination", type=Path)
+    export_numpy.add_argument("name")
+    export_numpy.add_argument(
+        "--allow-opaque",
+        action="store_true",
+        help="write NumPy void items for dtypes without a NumPy representation",
+    )
+    export_numpy.add_argument(
+        "--plaintext-output",
+        action="store_true",
+        help="allow decrypted data to be exported to a NumPy file",
+    )
+    export_numpy.set_defaults(run=_export_numpy)
+
+    for command in (listing, verify, unpack, export_numpy):
         command.add_argument(
             "--expected-index-sha256",
             help="require this trusted SHA-256 digest of the native archive index",

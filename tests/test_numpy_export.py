@@ -11,6 +11,7 @@ from tensorizer import (
     save_state_dict,
 )
 from tensorizer.archive import CHUNK_BYTES
+from tensorizer.cli import main
 from test_http import endpoint as _http_endpoint
 
 endpoint = _http_endpoint
@@ -127,3 +128,48 @@ def test_numpy_export_requires_plaintext_and_opaque_opt_in(tmp_path):
         reader.export_numpy_array("empty", target, plaintext_output=True)
         empty = np.load(target, mmap_mode="r", allow_pickle=False)
         assert empty.shape == (3, 0) and empty.dtype == np.dtype("<f4")
+
+
+def test_cli_exports_an_explicit_plaintext_array_from_a_pinned_archive(
+    tmp_path, endpoint, capsys
+):
+    pytest.importorskip("cryptography")
+    source, target, key_path = (
+        tmp_path / "archive.tza",
+        tmp_path / "weight.npy",
+        tmp_path / "key.bin",
+    )
+    key = bytes(range(32))
+    key_path.write_bytes(key)
+    save_state_dict(
+        {"weight": torch.tensor([1, -2], dtype=torch.bfloat16)},
+        source,
+        encryption_key=key,
+    )
+    endpoint.archive = source.read_bytes()
+    with ArchiveReader(source, encryption_key=key) as reader:
+        digest = reader.index_sha256
+        expected = b"".join(reader.iter_bytes("weight"))
+    command = [
+        "export-numpy",
+        endpoint.url,
+        str(target),
+        "weight",
+        "--http",
+        "--key-file",
+        str(key_path),
+        "--allow-opaque",
+        "--expected-index-sha256",
+    ]
+    np.save(target, np.array([2.5]))
+    incumbent = target.read_bytes()
+    with pytest.raises(SystemExit, match="1"):
+        main([*command, digest])
+    assert "requires plaintext_output=True" in capsys.readouterr().err
+    with pytest.raises(SystemExit, match="1"):
+        main([*command, "1" * 64, "--plaintext-output"])
+    assert "index does not match its trusted SHA-256" in capsys.readouterr().err
+    assert target.read_bytes() == incumbent
+    main([*command, digest, "--plaintext-output"])
+    output = np.load(target, mmap_mode="r", allow_pickle=False)
+    assert output.dtype == np.dtype("V2") and output.tobytes() == expected
