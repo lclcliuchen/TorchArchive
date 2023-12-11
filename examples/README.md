@@ -156,3 +156,15 @@ This example uses a trusted row index to fetch requested embedding rows over
 loopback HTTP, including repeated indices. It measures the bounded range
 requests, checks exact PyTorch results, and retries after a deliberately
 changed page fails its digest check.
+
+## Fill and publish memory-mapped NumPy arrays
+
+```sh
+python examples/mapped_numpy_export.py
+```
+
+The script fills a 2 MiB slice of a NumPy memory map with the reader's
+whole-tensor limit set to 1 MiB. It refills the same slice after a digest
+failure and checks that the surrounding rows retain their original values.
+It also exports a standalone `.npy` file, attempts to replace it with a
+damaged input, and opens the preserved array with NumPy's standard reader.
