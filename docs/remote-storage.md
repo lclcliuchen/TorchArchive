@@ -195,6 +195,35 @@ pass `allow_opaque=True`. The resulting fixed-width void array preserves the
 logical shape and little-endian bytes. The original dtype remains available
 as `archive.info(name).dtype`.
 
+Use `read_numpy_into` to reuse a writable C-contiguous array or memory map.
+It requires the indexed shape and dtype, accepts either byte order for
+numeric arrays, and fills existing storage even when the tensor exceeds
+the reader's materialization limit. The call verifies the payload before
+returning. On a read failure, discard or refill the output because writes
+may have started. Keep the destination separate from the source archive and
+reserve exclusive access to its storage while the read runs.
+
+```python
+import numpy as np
+from tensorizer import ArchiveReader
+
+with ArchiveReader("model.tza") as archive:
+    info = archive.info("encoder.weight")
+    target = np.lib.format.open_memmap(
+        "scratch.npy", mode="w+", dtype=info.dtype, shape=info.shape
+    )
+    archive.read_numpy_into("encoder.weight", target)
+    target.flush()
+```
+
+For a file that readers can open only after verification, use
+`archive.export_numpy_array("encoder.weight", "weight.npy")`. It streams the
+data into a staged file and atomically replaces the destination after the
+selected SHA-256 check. `np.load("weight.npy", mmap_mode="r", allow_pickle=False)`
+then opens the array. Encrypted inputs require `plaintext_output=True` to
+write a decrypted file. The [mapped NumPy example](../examples/mapped_numpy_export.py)
+shows when to refill a scratch map and when to publish an array atomically.
+
 ## Read an archive directly from S3
 
 Install `tensorizer[s3]` and configure credentials and a region for the AWS

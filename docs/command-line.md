@@ -26,6 +26,17 @@ replacing the output file.
 tensorizer unpack model.tza weights.pt weight bias --max-selection-bytes 25165824
 ```
 
+Use `export-numpy` to write a single named tensor to a standard `.npy` file.
+The command verifies the selected data in bounded chunks and replaces the
+destination only after the payload passes verification. It accepts a trusted
+index hash and the same remote source options as `list`. Add `--allow-opaque`
+to store NumPy void items for formats such as bfloat16. For an encrypted
+source, provide `--key-file` and explicitly request `--plaintext-output`.
+
+```sh
+tensorizer export-numpy model.tza weight.npy weight
+```
+
 When writing PyTorch CPU tensors, Tensorizer reads strided views in logical
 row-major order and uses contiguous conversion blocks of up to 1 MiB. This
 covers transposed and channels-last tensors, repeated views, and conjugated
