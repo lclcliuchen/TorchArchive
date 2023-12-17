@@ -30,6 +30,7 @@ from .module_verification import (
     ModuleVerification,
     verify_module,
 )
+from .numpy_io import import_numpy_array
 from .raw import pack_raw_archive
 from .remote_shards import RemoteShardedArchiveReader
 from .replication import (
@@ -130,6 +131,7 @@ __all__ = [
     "export_torch_checkpoint",
     "extract_delta",
     "extract_torch_checkpoint",
+    "import_numpy_array",
     "import_safetensors",
     "import_safetensors_index",
     "import_torch_checkpoint",
