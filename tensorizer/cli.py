@@ -225,6 +225,20 @@ def _export_numpy(args):
         )
 
 
+def _import_numpy(args):
+    from .numpy_io import import_numpy_array
+
+    import_numpy_array(
+        args.source,
+        args.destination,
+        args.name,
+        compression=args.compression,
+        encryption_key=_key_file(args.key_file, output=args.destination),
+        opaque_dtype=args.opaque_dtype,
+        expected_sha256=args.expected_sha256,
+    )
+
+
 def _import_torch_checkpoint(args):
     from .torch_checkpoint import import_torch_checkpoint
 
@@ -1533,6 +1547,23 @@ def main(argv=None):
         help="allow decrypted data to be exported to a NumPy file",
     )
     export_numpy.set_defaults(run=_export_numpy)
+
+    import_numpy = commands.add_parser(
+        "import-numpy", help="stream a NumPy .npy array into a native archive"
+    )
+    import_numpy.add_argument("source", type=Path)
+    import_numpy.add_argument("destination", type=Path)
+    import_numpy.add_argument("name")
+    import_numpy.add_argument("--compression", choices=CODECS, default="raw")
+    import_numpy.add_argument(
+        "--opaque-dtype", help="native dtype of void items"
+    )
+    import_numpy.add_argument(
+        "--expected-sha256",
+        help="expected SHA-256 of the little-endian payload",
+    )
+    _key_option(import_numpy)
+    import_numpy.set_defaults(run=_import_numpy)
 
     for command in (listing, verify, unpack, export_numpy):
         command.add_argument(

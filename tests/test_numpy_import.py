@@ -13,6 +13,7 @@ from tensorizer import (
     save_state_dict,
 )
 from tensorizer.archive import CHUNK_BYTES
+from tensorizer.cli import main
 
 
 def test_numpy_import_converts_big_endian_complex_lanes_in_bounded_chunks(
@@ -170,3 +171,40 @@ def test_numpy_import_round_trips_opaque_scalar_and_empty_shapes(tmp_path):
         assert reader.info("empty").dtype == "float64"
         assert reader.info("empty").codec == "raw"
         reader.verify()
+
+
+def test_cli_import_numpy_normalizes_endian_and_protects_the_archive(
+    tmp_path, capsys
+):
+    pytest.importorskip("cryptography")
+    source, target, key_path = (
+        tmp_path / "array.npy",
+        tmp_path / "archive.tza",
+        tmp_path / "key.bin",
+    )
+    expected = np.arange(5, dtype="<i2") - 3
+    np.save(source, expected.astype(">i2"))
+    access_key = bytes(range(32))
+    key_path.write_bytes(access_key)
+    target.write_bytes(b"previous output")
+    base = [
+        "import-numpy",
+        str(source),
+        str(target),
+        "values",
+        "--compression",
+        "zlib",
+        "--key-file",
+        str(key_path),
+        "--expected-sha256",
+    ]
+    with pytest.raises(SystemExit, match="1"):
+        main([*base, "0" * 64])
+    assert "SHA-256 verification failed" in capsys.readouterr().err
+    assert target.read_bytes() == b"previous output"
+    canonical = expected.astype("<i2").tobytes()
+    main([*base, hashlib.sha256(canonical).hexdigest()])
+    with ArchiveReader(target, encryption_key=access_key) as reader:
+        assert reader.info("values").codec == "zlib"
+        assert b"".join(reader.iter_bytes("values")) == canonical
+        np.testing.assert_array_equal(reader["values"].numpy(), expected)
