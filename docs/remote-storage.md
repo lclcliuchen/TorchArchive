@@ -224,6 +224,18 @@ then opens the array. Encrypted inputs require `plaintext_output=True` to
 write a decrypted file. The [mapped NumPy example](../examples/mapped_numpy_export.py)
 shows when to refill a scratch map and when to publish an array atomically.
 
+To import an array back into an archive, call `import_numpy_array` with the
+file path, archive path and destination tensor name. It reads `.npy` format
+1.0 and 2.0 with C-order layout and plain numeric dtypes. Use `opaque_dtype`
+for void items whose original native dtype is known. `expected_sha256`
+checks a trusted digest of the normalized little-endian payload.
+
+```python
+from tensorizer import import_numpy_array
+
+import_numpy_array("weight.npy", "restored.tza", "encoder.weight")
+```
+
 ## Read an archive directly from S3
 
 Install `tensorizer[s3]` and configure credentials and a region for the AWS

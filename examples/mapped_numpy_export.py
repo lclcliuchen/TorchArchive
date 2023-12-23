@@ -12,6 +12,7 @@ from tensorizer import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
+    import_numpy_array,
     save_state_dict,
 )
 
@@ -28,6 +29,7 @@ def main():
         damaged = directory / "damaged.tza"
         scratch = directory / "arena.npy"
         published = directory / "weight.npy"
+        imported = directory / "restored.tza"
         save_state_dict({"weight": expected}, source)
         shutil.copyfile(source, damaged)
 
@@ -79,6 +81,14 @@ def main():
                 )
         restored = np.load(published, mmap_mode="r", allow_pickle=False)
         np.testing.assert_array_equal(restored, expected.numpy())
+        import_numpy_array(
+            published, imported, "weight", expected_sha256=info.sha256
+        )
+        with ArchiveReader(imported) as reader:
+            assert reader.info("weight").sha256 == info.sha256
+            torch.testing.assert_close(
+                reader["weight"], expected, atol=0, rtol=0
+            )
         print(
             json.dumps(
                 {
@@ -88,6 +98,7 @@ def main():
                     "mapped_arena_bytes": arena.nbytes,
                     "mapped_buffer_refilled_after_digest_failure": True,
                     "published_array_preserved_on_failed_export": True,
+                    "reimported_tensor_matches_archive": True,
                     "neighboring_rows_preserved": True,
                     "math_threads": torch.get_num_threads(),
                 },

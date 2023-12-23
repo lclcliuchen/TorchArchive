@@ -168,3 +168,5 @@ whole-tensor limit set to 1 MiB. It refills the same slice after a digest
 failure and checks that the surrounding rows retain their original values.
 It also exports a standalone `.npy` file, attempts to replace it with a
 damaged input, and opens the preserved array with NumPy's standard reader.
+The exported array is imported into a new archive using the original tensor
+digest, and its values are compared exactly.

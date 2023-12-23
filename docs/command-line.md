@@ -37,6 +37,18 @@ source, provide `--key-file` and explicitly request `--plaintext-output`.
 tensorizer export-numpy model.tza weight.npy weight
 ```
 
+Use `import-numpy` to bring a C-order `.npy` file back into a native archive.
+The importer normalizes numeric byte order, validates the file size against
+its header, and reads the payload in bounded blocks. It accepts NumPy 1.0 and
+2.0 file headers with plain numeric dtypes. To recover an exported array of
+void items, specify its native dtype, such as `--opaque-dtype bfloat16`.
+Use `--expected-sha256` with a trusted digest of the canonical little-endian
+tensor bytes, or `--key-file` to encrypt the new archive.
+
+```sh
+tensorizer import-numpy weight.npy restored.tza weight --compression zlib
+```
+
 When writing PyTorch CPU tensors, Tensorizer reads strided views in logical
 row-major order and uses contiguous conversion blocks of up to 1 MiB. This
 covers transposed and channels-last tensors, repeated views, and conjugated
