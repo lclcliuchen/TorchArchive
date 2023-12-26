@@ -1,3 +1,6 @@
+import hashlib
+from contextlib import ExitStack, closing
+
 import numpy as np
 import pytest
 import torch
@@ -6,11 +9,14 @@ from tensorizer import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
+    RemoteShardedArchiveReader,
+    ShardedArchiveReader,
     save_state_dict,
 )
 from tensorizer.archive import CHUNK_BYTES
 from test_http import endpoint as _http_endpoint
 from test_raw_readinto import _TrackedFile
+from test_remote_shards import _endpoint, _fixture
 
 endpoint = _http_endpoint
 
@@ -140,3 +146,109 @@ def test_numpy_buffer_raises_on_late_digest_failure_and_allows_refill(
         endpoint.archive = original
         assert reader.read_numpy_into("weight", output) is output
     np.testing.assert_array_equal(output, expected.numpy())
+
+
+def test_local_sharded_numpy_reuses_a_map_and_ignores_unselected_shards(
+    tmp_path,
+):
+    manifest, shards, state = _fixture(tmp_path)
+    values = state["big"].numpy()
+    mapped = np.lib.format.open_memmap(
+        tmp_path / "weights.npy",
+        mode="w+",
+        dtype=values.dtype,
+        shape=values.shape,
+    )
+    shards[-1].write_bytes(b"damaged unused shard")
+    with ShardedArchiveReader(manifest, max_tensor_bytes=1) as reader:
+        with pytest.raises(ArchiveError, match="shape or dtype"):
+            reader.read_numpy_into("right", np.empty((0,), dtype=np.int16))
+        assert reader.read_numpy_into("big", mapped) is mapped
+        with pytest.raises(IntegrityError, match="size or SHA-256"):
+            reader.read_numpy_into("right", np.empty((10,), dtype=np.int16))
+        assert not reader._open_archives
+    np.testing.assert_array_equal(mapped, values)
+
+
+@pytest.mark.parametrize("s3", [False, True])
+def test_range_shard_numpy_validates_output_before_fetching_and_checks_digest(
+    tmp_path, s3
+):
+    manifest, shards, state = _fixture(tmp_path)
+    pin = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    with ArchiveReader(shards[0]) as archive:
+        tensor = archive.info("left")
+    span = f"bytes={tensor.offset}-{tensor.offset + tensor.nbytes - 1}"
+    with (
+        _endpoint(manifest, shards, s3=s3) as (
+            origin,
+            paths,
+            data,
+            faults,
+            requests,
+        ),
+        ExitStack() as resources,
+    ):
+        if s3:
+            boto3 = pytest.importorskip("boto3")
+            from botocore.config import Config
+
+            client = resources.enter_context(
+                closing(
+                    boto3.client(
+                        "s3",
+                        endpoint_url=origin,
+                        region_name="us-east-1",
+                        aws_access_key_id="test",
+                        aws_secret_access_key="test",
+                        config=Config(s3={"addressing_style": "path"}),
+                    )
+                )
+            )
+            uri = (
+                "s3://private-bucket/checkpoints/model.tzm?versionId=version-0"
+            )
+            options = {"s3": True, "s3_client": client}
+        else:
+            uri = origin + paths[0]
+            options = {"http": True}
+
+        with RemoteShardedArchiveReader(
+            uri,
+            range_only=True,
+            expected_manifest_sha256=pin,
+            max_tensor_bytes=1,
+            **options,
+        ) as reader:
+            requests.clear()
+            with pytest.raises(ArchiveError, match="shape or dtype"):
+                reader.read_numpy_into("left", np.empty(32, dtype="i4"))
+            assert not requests
+            output = np.empty(32, dtype=">f4")
+            assert reader.read_numpy_into("left", output) is output
+            assert {item[1] for item in requests} == {paths[1]}
+            (payload,) = [item for item in requests if item[2] == span]
+            assert payload[3] and payload[4] == output.nbytes
+            if s3:
+                assert payload[5] == "versionId=version-1"
+            np.testing.assert_array_equal(output, state["left"].numpy())
+            assert not reader._range_archives
+
+            good = data[paths[1]]
+            damaged = bytearray(good)
+            damaged[tensor.offset + tensor.nbytes - 1] ^= 1
+            data[paths[1]] = damaged
+            with pytest.raises(IntegrityError, match="left.*SHA-256"):
+                reader.read_numpy_into("left", output)
+            assert not reader._range_archives
+            data[paths[1]] = good
+            assert reader.read_numpy_into("left", output) is output
+            faults[paths[1]] = "revision"
+            output.fill(-9)
+            with pytest.raises(IntegrityError, match="changed"):
+                reader.read_numpy_into("left", output)
+            assert (output == -9).all()
+            assert not reader._range_archives
+            faults.clear()
+            reader.read_numpy_into("left", output)
+        np.testing.assert_array_equal(output, state["left"].numpy())

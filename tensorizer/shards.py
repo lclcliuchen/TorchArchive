@@ -31,6 +31,7 @@ from .archive import (
     _archive_read_limits,
     _encrypted_archive,
     _index_digest,
+    _numpy_destination,
     _positive_integer,
     _restore_targets,
     _restore_values,
@@ -604,6 +605,20 @@ class ShardedArchiveReader(Mapping):
         """Materialize one verified tensor on CPU."""
         with self._open(self.info(name).shard) as archive:
             return archive.read(name)
+
+    def read_numpy_into(self, name, destination, *, allow_opaque=False):
+        """Verify a selected sharded tensor and fill an existing NumPy array.
+
+        The destination must be independent and exclusively writable. Discard
+        or refill the output after a payload failure.
+        """
+        info = self.info(name)
+        raw, swap_lane = _numpy_destination(
+            info, destination, allow_opaque=allow_opaque
+        )
+        with self._open(info.shard) as archive:
+            archive._read_numpy_data(archive.info(name), raw, swap_lane)
+        return destination
 
     def read_into(
         self,

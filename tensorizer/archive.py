@@ -238,6 +238,28 @@ def _numpy_format(info, *, allow_opaque):
     return np.dtype(f"V{width}"), 1
 
 
+def _numpy_destination(info, destination, *, allow_opaque):
+    import numpy as np
+
+    if not isinstance(allow_opaque, bool):
+        raise TypeError("allow_opaque must be a boolean")
+    if not isinstance(destination, np.ndarray):
+        raise TypeError("Tensor destination must be a NumPy array")
+    array = np.asarray(destination)
+    if not array.flags.writeable or not array.flags.c_contiguous:
+        raise ArchiveError(
+            "NumPy destination must be writable and C-contiguous"
+        )
+    dtype, lane = _numpy_format(info, allow_opaque=allow_opaque)
+    if array.shape != info.shape or array.dtype.newbyteorder("=") != dtype:
+        raise ArchiveError(
+            f"NumPy destination shape or dtype differs from {info.name!r}"
+        )
+    order = array.dtype.byteorder
+    swap = order == ">" or (order == "=" and sys.byteorder == "big")
+    return array.reshape(-1).view(np.uint8), lane if swap else 1
+
+
 def _read_raw_output(file, info, target, *, verify, native_order=False):
     digest = hashlib.sha256() if verify else None
     file.seek(info.offset)
@@ -987,25 +1009,14 @@ class ArchiveReader(Mapping):
         The destination must be exclusively writable and independent of the
         archive. On a payload failure, discard or refill the destination.
         """
-        import numpy as np
-
-        if not isinstance(allow_opaque, bool):
-            raise TypeError("allow_opaque must be a boolean")
-        if not isinstance(destination, np.ndarray):
-            raise TypeError("Tensor destination must be a NumPy array")
-        array = np.asarray(destination)
-        if not array.flags.writeable or not array.flags.c_contiguous:
-            raise ArchiveError(
-                "NumPy destination must be writable and C-contiguous"
-            )
         info = self.info(name)
-        dtype, lane = _numpy_format(info, allow_opaque=allow_opaque)
-        if array.shape != info.shape or array.dtype.newbyteorder("=") != dtype:
-            raise ArchiveError(
-                f"NumPy destination shape or dtype differs from {name!r}"
-            )
-        raw = array.reshape(-1).view(np.uint8)
+        raw, swap_lane = _numpy_destination(
+            info, destination, allow_opaque=allow_opaque
+        )
+        self._read_numpy_data(info, raw, swap_lane)
+        return destination
 
+    def _read_numpy_data(self, info, raw, swap_lane):
         def fill(name):
             with contextlib.closing(self.iter_bytes(name)) as chunks:
                 _copy_payload_bytes(raw, chunks)
@@ -1017,13 +1028,9 @@ class ArchiveReader(Mapping):
             if read_raw is not None:
                 read_raw(raw)
             else:
-                self._visit_payloads((name,), fill)
-            order = array.dtype.byteorder
-            if lane > 1 and (
-                order == ">" or (order == "=" and sys.byteorder == "big")
-            ):
-                raw.view(f"u{lane}").byteswap(inplace=True)
-        return destination
+                self._visit_payloads((info.name,), fill)
+            if swap_lane > 1:
+                raw.view(f"u{swap_lane}").byteswap(inplace=True)
 
     def export_numpy_array(
         self, name, destination, *, allow_opaque=False, plaintext_output=False
