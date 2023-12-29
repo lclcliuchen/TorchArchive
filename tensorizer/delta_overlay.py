@@ -263,6 +263,13 @@ class DeltaArchiveReader(Mapping):
         with self._access():
             return self._sources[name].read(name)
 
+    def read_numpy_into(self, name, destination, *, allow_opaque=False):
+        """Read verified final-state bytes into a writable NumPy destination."""
+        with self._access():
+            return self._sources[name].read_numpy_into(
+                name, destination, allow_opaque=allow_opaque
+            )
+
     def read_into(
         self,
         name,

@@ -599,6 +599,63 @@ def test_remote_delta_numpy_stream_fetches_only_selected_payload_ranges(
             )
 
 
+def test_remote_delta_numpy_buffer_uses_only_its_selected_layer(tmp_path):
+    import numpy as np
+
+    base, delta, _, target = _checkpoint(tmp_path / "inputs", large=True)
+    with _endpoint(base, (delta,)) as (origin, paths, data, _, requests):
+        with DeltaArchiveReader(
+            *(origin + path for path in paths), max_tensor_bytes=1
+        ) as overlay:
+            changed = np.empty(2, dtype=">f4")
+            inherited = np.empty(5, dtype="<i2")
+            requests.clear()
+            with pytest.raises(ArchiveError, match="shape or dtype"):
+                overlay.read_numpy_into("change", inherited)
+            with pytest.raises(KeyError, match="removed"):
+                overlay.read_numpy_into("removed", inherited)
+            assert not requests
+
+            assert overlay.read_numpy_into("change", changed) is changed
+            assert overlay.read_numpy_into("same", inherited) is inherited
+            assert [(item[1], item[4]) for item in requests] == [
+                (paths[1], changed.nbytes),
+                (paths[0], inherited.nbytes),
+            ]
+            np.testing.assert_array_equal(changed, target["change"].numpy())
+            np.testing.assert_array_equal(inherited, target["same"].numpy())
+
+            original = data[paths[1]]
+            damaged = bytearray(original)
+            info = overlay.info("change")
+            damaged[info.offset + info.nbytes - 1] ^= 1
+            data[paths[1]] = damaged
+            with pytest.raises(IntegrityError, match="change.*SHA-256"):
+                overlay.read_numpy_into("change", changed)
+            data[paths[1]] = original
+            overlay.read_numpy_into("change", changed)
+            np.testing.assert_array_equal(changed, target["change"].numpy())
+
+
+def test_local_delta_numpy_buffer_checks_revision_before_replacing_values(
+    tmp_path,
+):
+    import numpy as np
+
+    base, delta, _, target = _checkpoint(tmp_path / "inputs")
+    with DeltaArchiveReader(base, delta) as overlay:
+        mapped = np.lib.format.open_memmap(
+            tmp_path / "values.npy", mode="w+", dtype=np.int16, shape=(5,)
+        )
+        overlay.read_numpy_into("same", mapped)
+        np.testing.assert_array_equal(mapped, target["same"].numpy())
+        _damage(base, "large")
+        mapped.fill(-51)
+        with pytest.raises(IntegrityError, match="changed"):
+            overlay.read_numpy_into("same", mapped)
+        assert (mapped == -51).all()
+
+
 def test_delta_read_into_reuses_shared_arena_and_checks_journal_budget(
     tmp_path,
 ):
