@@ -252,3 +252,70 @@ def test_range_shard_numpy_validates_output_before_fetching_and_checks_digest(
             faults.clear()
             reader.read_numpy_into("left", output)
         np.testing.assert_array_equal(output, state["left"].numpy())
+
+
+def test_numpy_batch_loads_disjoint_mapped_views_in_one_http_range(
+    tmp_path, endpoint
+):
+    source, mapped_path = tmp_path / "weights.tza", tmp_path / "values.npy"
+    values = {
+        "first": torch.arange(64, dtype=torch.float32),
+        "second": torch.arange(64, dtype=torch.float32) + 100,
+        "third": torch.arange(64, dtype=torch.float32) + 200,
+        "unused": torch.arange(8192, dtype=torch.float32),
+    }
+    save_state_dict(values, source)
+    endpoint.archive = source.read_bytes()
+    mapping = np.lib.format.open_memmap(
+        mapped_path, mode="w+", dtype=">f4", shape=(194,)
+    )
+    mapping.fill(-1)
+    outputs = {
+        "third": mapping[129:193],
+        "first": mapping[1:65],
+        "second": mapping[65:129],
+    }
+    with ArchiveReader(endpoint.url, http=True, max_tensor_bytes=1) as reader:
+        endpoint.requests.clear()
+        assert reader.read_numpy_into_many({}) == {}
+        with pytest.raises(ArchiveError, match="overlap"):
+            reader.read_numpy_into_many(
+                {"first": outputs["first"], "second": mapping[2:66]}
+            )
+        with pytest.raises(ArchiveError, match="shape or dtype"):
+            reader.read_numpy_into_many(
+                {"first": outputs["first"], "third": mapping[:2]}
+            )
+        assert not endpoint.requests
+        assert (mapping == -1).all()
+        assert reader.read_numpy_into_many(outputs) is outputs
+        first, last = reader.info("first"), reader.info("third")
+        assert [item[:3] for item in endpoint.requests] == [
+            (first.offset, last.offset + last.stored_nbytes - 1, endpoint.etag)
+        ]
+    assert mapping[0] == mapping[-1] == -1
+    for name, output in outputs.items():
+        np.testing.assert_array_equal(output, values[name].numpy())
+
+
+def test_numpy_batch_checks_each_digest_and_can_refill_a_disposable_arena(
+    tmp_path, endpoint
+):
+    path = tmp_path / "weights.tza"
+    tensors = {"good": torch.arange(12), "last": torch.arange(12) + 100}
+    save_state_dict(tensors, path)
+    original = path.read_bytes()
+    endpoint.archive = original
+    arena = np.full((2, 12), -7, dtype=np.int64)
+    outputs = {"last": arena[1], "good": arena[0]}
+    with ArchiveReader(endpoint.url, http=True) as reader:
+        last = reader.info("last")
+        corrupted = bytearray(original)
+        corrupted[last.offset + last.nbytes - 1] ^= 1
+        endpoint.archive = corrupted
+        with pytest.raises(IntegrityError, match="last.*SHA-256"):
+            reader.read_numpy_into_many(outputs)
+        np.testing.assert_array_equal(arena[0], tensors["good"].numpy())
+        endpoint.archive = original
+        reader.read_numpy_into_many(outputs)
+    np.testing.assert_array_equal(arena[1], tensors["last"].numpy())

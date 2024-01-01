@@ -14,7 +14,7 @@ import zlib
 from collections import OrderedDict
 from collections.abc import Mapping
 from functools import partial
-from itertools import groupby
+from itertools import groupby, pairwise
 from pathlib import Path
 
 import torch
@@ -258,6 +258,30 @@ def _numpy_destination(info, destination, *, allow_opaque):
     order = array.dtype.byteorder
     swap = order == ">" or (order == "=" and sys.byteorder == "big")
     return array.reshape(-1).view(np.uint8), lane if swap else 1
+
+
+def _numpy_destinations(reader, destinations, *, allow_opaque):
+    if not isinstance(destinations, Mapping):
+        raise TypeError("Tensor destinations must map names to NumPy arrays")
+    if not isinstance(allow_opaque, bool):
+        raise TypeError("allow_opaque must be a boolean")
+    targets, spans = {}, []
+    for name, destination in destinations.items():
+        info = reader.info(name)
+        raw, lane = _numpy_destination(
+            info, destination, allow_opaque=allow_opaque
+        )
+        targets[name] = (raw, lane)
+        if raw.nbytes:
+            start = raw.ctypes.data
+            spans.append((start, start + raw.nbytes, name))
+    spans.sort()
+    for (_, end, left), (start, _, right) in pairwise(spans):
+        if start < end:
+            raise ArchiveError(
+                f"NumPy destinations {left!r} and {right!r} overlap"
+            )
+    return targets
 
 
 def _read_raw_output(file, info, target, *, verify, native_order=False):
@@ -1031,6 +1055,25 @@ class ArchiveReader(Mapping):
                 self._visit_payloads((info.name,), fill)
             if swap_lane > 1:
                 raw.view(f"u{swap_lane}").byteswap(inplace=True)
+
+    def read_numpy_into_many(self, destinations, *, allow_opaque=False):
+        """Verify named tensors into disjoint writable NumPy arrays or maps.
+
+        Discard or refill destinations after any payload failure in the batch.
+        """
+        with self._lock:
+            if self._file.closed:
+                raise ValueError("Archive reader is closed")
+            targets = _numpy_destinations(
+                self, destinations, allow_opaque=allow_opaque
+            )
+
+            def fill(name):
+                self._read_numpy_data(self.info(name), *targets[name])
+
+            ordered = sorted(targets, key=lambda name: self.info(name).offset)
+            self._visit_payloads(ordered, fill)
+        return destinations
 
     def export_numpy_array(
         self, name, destination, *, allow_opaque=False, plaintext_output=False
