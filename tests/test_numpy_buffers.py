@@ -319,3 +319,51 @@ def test_numpy_batch_checks_each_digest_and_can_refill_a_disposable_arena(
         endpoint.archive = original
         reader.read_numpy_into_many(outputs)
     np.testing.assert_array_equal(arena[1], tensors["last"].numpy())
+
+
+def test_sharded_numpy_batch_groups_one_pinned_open_per_selected_shard(
+    tmp_path,
+):
+    manifest, shards, state = _fixture(tmp_path)
+    pin = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    destinations = {
+        name: np.full(state[name].shape, -3, dtype=state[name].numpy().dtype)
+        for name in ("scalar", "right", "left")
+    }
+    with ArchiveReader(shards[0]) as archive:
+        left = archive.info("left")
+        scalar = archive.info("scalar")
+        span = f"bytes={left.offset}-{scalar.offset + scalar.stored_nbytes - 1}"
+    with _endpoint(manifest, shards) as (origin, paths, _, _, requests):
+        with RemoteShardedArchiveReader(
+            origin + paths[0],
+            http=True,
+            range_only=True,
+            expected_manifest_sha256=pin,
+            max_tensor_bytes=1,
+        ) as reader:
+            requests.clear()
+            with pytest.raises(ArchiveError, match="shape or dtype"):
+                reader.read_numpy_into_many(
+                    {**destinations, "big": np.empty(1)}
+                )
+            assert not requests
+            assert reader.read_numpy_into_many(destinations) is destinations
+            assert {item[1] for item in requests} == {paths[1], paths[3]}
+            for selected_shard in (paths[1], paths[3]):
+                assert (
+                    len(
+                        [
+                            item
+                            for item in requests
+                            if item[1] == selected_shard and item[3] is None
+                        ]
+                    )
+                    == 1
+                )
+            assert [item[4] for item in requests if item[2] == span] == [
+                left.nbytes + scalar.nbytes
+            ]
+            assert not reader._range_archives
+    for name, destination in destinations.items():
+        np.testing.assert_array_equal(destination, state[name].numpy())

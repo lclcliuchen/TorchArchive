@@ -32,6 +32,7 @@ from .archive import (
     _encrypted_archive,
     _index_digest,
     _numpy_destination,
+    _numpy_destinations,
     _positive_integer,
     _restore_targets,
     _restore_values,
@@ -619,6 +620,22 @@ class ShardedArchiveReader(Mapping):
         with self._open(info.shard) as archive:
             archive._read_numpy_data(archive.info(name), raw, swap_lane)
         return destination
+
+    def read_numpy_into_many(self, destinations, *, allow_opaque=False):
+        """Verify admitted shards and fill disjoint caller-owned NumPy arrays."""
+        with self._lock:
+            if self._closed:
+                raise ValueError("Sharded archive reader is closed")
+            targets = _numpy_destinations(
+                self, destinations, allow_opaque=allow_opaque
+            )
+
+            def fill(archive, name):
+                archive._read_numpy_data(archive.info(name), *targets[name])
+
+            ordered = tuple(name for name in self if name in targets)
+            self._visit_module_payloads(ordered, fill)
+        return destinations
 
     def read_into(
         self,
