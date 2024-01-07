@@ -25,6 +25,8 @@ from .archive import (
     CHUNK_BYTES,
     DEFAULT_MAX_TENSOR_BYTES,
     ArchiveWriter,
+    _copy_payload_bytes,
+    _numpy_destinations,
     _positive_integer,
 )
 from .format import (
@@ -507,6 +509,36 @@ class RemoteSafetensorsIndexReader(Mapping):
     def read(self, name):
         """Materialize one tensor without fetching other tensor payloads."""
         return self.load_state_dict((name,))[name]
+
+    def read_numpy_into(self, name, destination, *, allow_opaque=False):
+        """Stream a pinned tensor into a writable C-contiguous NumPy array."""
+        self.read_numpy_into_many(
+            {name: destination}, allow_opaque=allow_opaque
+        )
+        return destination
+
+    def read_numpy_into_many(self, destinations, *, allow_opaque=False):
+        """Fill disjoint NumPy arrays and check any trusted per-tensor digests.
+
+        All payload reads use the chosen shard revision. Discard or refill the
+        destinations after a payload failure.
+        """
+        with self._lock:
+            if self._resources is None:
+                raise ValueError("Remote Safetensors index reader is closed")
+            targets = _numpy_destinations(
+                self, destinations, allow_opaque=allow_opaque
+            )
+
+            def fill(source, name):
+                raw, swap_lane = targets[name]
+                with closing(source.iter_bytes(name)) as chunks:
+                    _copy_payload_bytes(raw, chunks)
+                if swap_lane > 1:
+                    raw.view(f"u{swap_lane}").byteswap(inplace=True)
+
+            self._visit_tensor_payloads(targets, fill)
+        return destinations
 
     def read_into(
         self,

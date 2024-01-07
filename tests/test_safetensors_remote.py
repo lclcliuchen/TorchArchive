@@ -2,11 +2,13 @@ import hashlib
 import json
 import re
 import struct
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import parse_qs, unquote, urlsplit
 
+import numpy as np
 import pytest
 import torch
 
@@ -986,3 +988,118 @@ def test_batch_safetensors_restores_only_selected_pinned_bytes(
     finally:
         if client is not None:
             client.close()
+
+
+@pytest.mark.parametrize("s3", [False, True])
+def test_numpy_buffers_read_only_selected_safetensors_extents(
+    storage_server, official_checkpoint, tmp_path, s3
+):
+    values, _, anchor = official_checkpoint
+    wire = {}
+    for name, piece in (
+        ("weight", FIRST),
+        ("bias", FIRST),
+        ("auxiliary", SECOND),
+    ):
+        data = storage_server.objects[piece].data
+        start, stop = _extent(data, name)
+        wire[name] = data[start:stop]
+    digests = {
+        name: hashlib.sha256(raw).hexdigest() for name, raw in wire.items()
+    }
+    mapped = np.lib.format.open_memmap(
+        tmp_path / "state.npy", mode="w+", dtype=">f4", shape=(18,)
+    )
+    mapped.fill(-5)
+    opaque = np.empty(values["auxiliary"].shape, dtype="V2")
+    destinations = {
+        "weight": mapped[1:13].reshape(4, 3),
+        "auxiliary": opaque,
+        "bias": mapped[13:17],
+    }
+    with ExitStack() as resources:
+        if s3:
+            boto3 = pytest.importorskip("boto3")
+            from botocore.config import Config
+
+            client = resources.enter_context(
+                closing(
+                    boto3.client(
+                        "s3",
+                        region_name="us-east-1",
+                        aws_access_key_id="fixture-only",
+                        aws_secret_access_key="fixture-only",
+                        endpoint_url=storage_server.url,
+                        config=Config(
+                            s3={"addressing_style": "path"}, proxies={}
+                        ),
+                    )
+                )
+            )
+            location = f"s3://fixture-bucket/checkpoint/{INDEX_NAME}?versionId=manifest-v1"
+            transport = {"s3": True, "s3_client": client}
+        else:
+            location = storage_server.index
+            transport = {"http": True}
+
+        with RemoteSafetensorsIndexReader(
+            location,
+            expected_index_sha256=anchor,
+            tensor_sha256=digests,
+            max_tensor_bytes=1,
+            max_selection_bytes=1,
+            **transport,
+        ) as reader:
+            for name in destinations:
+                reader.info(name)
+            storage_server.requests.clear()
+            with pytest.raises(ArchiveError, match="overlap"):
+                reader.read_numpy_into_many(
+                    {**destinations, "bias": mapped[5:9]}, allow_opaque=True
+                )
+            with pytest.raises(ArchiveError, match="requires allow_opaque"):
+                reader.read_numpy_into("auxiliary", opaque)
+            assert not storage_server.requests
+            assert (
+                reader.read_numpy_into_many(destinations, allow_opaque=True)
+                is destinations
+            )
+
+            for member, selected in (
+                (FIRST, ("weight", "bias")),
+                (SECOND, ("auxiliary",)),
+            ):
+                obj = storage_server.objects[member]
+                extents = [_extent(obj.data, name) for name in selected]
+                start, stop = min(low for low, _ in extents), max(
+                    high for _, high in extents
+                )
+                (request,) = [
+                    item
+                    for item in _parts(storage_server, member)
+                    if item[0] >= start
+                ]
+                assert request[:2] == (start, stop - 1)
+                assert request[3] == obj.etag
+                if s3:
+                    assert parse_qs(request[2]) == {"versionId": [obj.version]}
+            assert not _parts(storage_server, THIRD)
+
+            obj = storage_server.objects[SECOND]
+            original = obj.data
+            corrupted = bytearray(original)
+            offset, _ = _extent(original, "auxiliary")
+            corrupted[offset] ^= 1
+            obj.data = corrupted
+            with pytest.raises(IntegrityError, match="auxiliary.*SHA-256"):
+                reader.read_numpy_into("auxiliary", opaque, allow_opaque=True)
+            obj.data = original
+            assert (
+                reader.read_numpy_into("auxiliary", opaque, allow_opaque=True)
+                is opaque
+            )
+
+    assert mapped[0] == mapped[-1] == -5
+    assert opaque.tobytes() == wire["auxiliary"]
+    for name in ("weight", "bias"):
+        np.testing.assert_array_equal(destinations[name], values[name].numpy())
