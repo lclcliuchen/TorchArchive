@@ -21,6 +21,7 @@ from .archive import (
     ArchiveReader,
     ArchiveWriter,
     _archive_read_limits,
+    _numpy_destinations,
     _positive_integer,
     _restore_targets,
     _restore_values,
@@ -270,6 +271,21 @@ class DeltaArchiveReader(Mapping):
                 name, destination, allow_opaque=allow_opaque
             )
 
+    def read_numpy_into_many(self, destinations, *, allow_opaque=False):
+        """Verify final-state tensor groups into disjoint writable NumPy arrays."""
+        with self._lock:
+            if self._closed:
+                raise ValueError("Delta overlay reader is closed")
+            targets = _numpy_destinations(
+                self, destinations, allow_opaque=allow_opaque
+            )
+
+            def fill(source, name):
+                source._read_numpy_data(source.info(name), *targets[name])
+
+            self._visit_ordered(targets, fill)
+        return destinations
+
     def read_into(
         self,
         name,
@@ -306,17 +322,6 @@ class DeltaArchiveReader(Mapping):
         stage_payloads=True,
     ):
         """Stage final-state payloads across delta layers before filling buffers."""
-
-        def visit_payloads(names, visit):
-            groups = {}
-            for name in names:
-                groups.setdefault(id(self._sources[name]), []).append(name)
-            ordered = chain.from_iterable(
-                sorted(group, key=lambda name: self.info(name).offset)
-                for group in groups.values()
-            )
-            self._visit(ordered, visit)
-
         with self._lock:
             if self._closed:
                 raise ValueError("Delta overlay reader is closed")
@@ -329,7 +334,7 @@ class DeltaArchiveReader(Mapping):
                 journal_dir=journal_dir,
                 max_journal_bytes=max_journal_bytes,
                 stage_payloads=stage_payloads,
-                visit_payloads=visit_payloads,
+                visit_payloads=self._visit_ordered,
                 allow_raw=True,
             )
 
@@ -393,6 +398,16 @@ class DeltaArchiveReader(Mapping):
                 source._visit_module_payloads(
                     group, visit, decode_workers=decode_workers
                 )
+
+    def _visit_ordered(self, names, visit):
+        groups = {}
+        for name in names:
+            groups.setdefault(id(self._sources[name]), []).append(name)
+        ordered = chain.from_iterable(
+            sorted(group, key=lambda name: self.info(name).offset)
+            for group in groups.values()
+        )
+        self._visit(ordered, visit)
 
     def verify(self, names=None):
         """Verify the target's selected payloads from their original sources."""

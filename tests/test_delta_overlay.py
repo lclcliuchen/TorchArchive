@@ -656,6 +656,26 @@ def test_local_delta_numpy_buffer_checks_revision_before_replacing_values(
         assert (mapped == -51).all()
 
 
+def test_delta_numpy_batch_coalesces_final_payload_ranges_by_source(tmp_path):
+    import numpy as np
+
+    base, delta, _, target = _checkpoint(tmp_path / "inputs", large=True)
+    chosen = ("added", "same", "change")
+    outputs = {name: np.empty_like(target[name].numpy()) for name in chosen}
+    with _endpoint(base, (delta,)) as (origin, paths, _, _, requests):
+        with DeltaArchiveReader(
+            *(origin + path for path in paths), max_tensor_bytes=1
+        ) as reader:
+            requests.clear()
+            assert reader.read_numpy_into_many(outputs) is outputs
+            assert [(item[1], item[4]) for item in requests] == [
+                (paths[1], outputs["added"].nbytes + outputs["change"].nbytes),
+                (paths[0], outputs["same"].nbytes),
+            ]
+    for name in chosen:
+        np.testing.assert_array_equal(outputs[name], target[name].numpy())
+
+
 def test_delta_read_into_reuses_shared_arena_and_checks_journal_budget(
     tmp_path,
 ):
