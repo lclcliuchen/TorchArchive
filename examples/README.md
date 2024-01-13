@@ -164,8 +164,8 @@ python examples/mapped_numpy_export.py
 ```
 
 The script fills a 2 MiB slice of a NumPy memory map with the reader's
-whole-tensor limit set to 1 MiB. It refills the same slice after a digest
-failure and checks that the surrounding rows retain their original values.
+whole-tensor limit set to 1 MiB. It refills the same slice and a separate array
+as a batch after a digest failure and checks the surrounding rows.
 It also exports a standalone `.npy` file, attempts to replace it with a
 damaged input, and opens the preserved array with NumPy's standard reader.
 The exported array is imported into a new archive using the original tensor

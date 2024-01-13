@@ -216,6 +216,15 @@ with ArchiveReader("model.tza") as archive:
     target.flush()
 ```
 
+Pass a mapping of tensor names to existing arrays with `read_numpy_into_many`.
+The batch checks each destination before reading payloads and combines adjacent
+ranges when possible. Destination views must use disjoint storage. Discard or
+refill every destination after a payload failure. Local and remote native shard
+readers group a batch by shard and delta readers group it by source layer.
+`RemoteSafetensorsIndexReader` pins the selected object revisions and checks
+per-tensor digests when supplied. Native range-only shard readers can read the
+selected tensors without downloading entire shards.
+
 For a file that readers can open only after verification, use
 `archive.export_numpy_array("encoder.weight", "weight.npy")`. It streams the
 data into a staged file and atomically replaces the destination after the

@@ -20,6 +20,7 @@ from tensorizer import (
 def main():
     torch.set_num_threads(1)
     expected = torch.arange(1 << 19, dtype=torch.int32).reshape(512, 1024)
+    bias = torch.arange(8, dtype=torch.int32)
     materialization_limit = 1 << 20
     assert expected.nbytes > materialization_limit
 
@@ -30,7 +31,7 @@ def main():
         scratch = directory / "arena.npy"
         published = directory / "weight.npy"
         imported = directory / "restored.tza"
-        save_state_dict({"weight": expected}, source)
+        save_state_dict({"weight": expected, "bias": bias}, source)
         shutil.copyfile(source, damaged)
 
         with ArchiveReader(source) as reader, damaged.open("r+b") as file:
@@ -46,6 +47,7 @@ def main():
         )
         arena[0] = arena[-1] = -1
         output = arena[1:-1]
+        bias_output = np.full(bias.shape, -1, dtype=np.int32)
         with ArchiveReader(damaged) as reader:
             try:
                 reader.read_numpy_into("weight", output)
@@ -64,10 +66,12 @@ def main():
             else:
                 raise AssertionError("Materialized tensor exceeded the limit")
 
-            assert reader.read_numpy_into("weight", output) is output
+            batch = {"bias": bias_output, "weight": output}
+            assert reader.read_numpy_into_many(batch) is batch
             reader.export_numpy_array("weight", published)
         arena.flush()
         np.testing.assert_array_equal(output, expected.numpy())
+        np.testing.assert_array_equal(bias_output, bias.numpy())
         assert (arena[0] == -1).all() and (arena[-1] == -1).all()
 
         with ArchiveReader(damaged) as reader:
@@ -93,6 +97,7 @@ def main():
             json.dumps(
                 {
                     "tensor_bytes": expected.nbytes,
+                    "batch_destination_bytes": expected.nbytes + bias.nbytes,
                     "materialization_limit_bytes": materialization_limit,
                     "array_file_bytes": published.stat().st_size,
                     "mapped_arena_bytes": arena.nbytes,
