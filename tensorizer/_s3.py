@@ -141,6 +141,8 @@ class S3RangeFile(RangeFile):
                 "VersionId"
             )
             self._check_version(metadata)
+            if self._version is not None:
+                self._parameters["VersionId"] = self._version
         except BaseException:
             if self._owns_client:
                 self._client.close()
@@ -244,8 +246,6 @@ class S3RangeFile(RangeFile):
         fork = S3RangeFile.__new__(S3RangeFile)
         RangeFile.__init__(fork, self._size)
         fork._parameters = self._parameters.copy()
-        if self._version is not None:
-            fork._parameters["VersionId"] = self._version
         fork._sdk_error = self._sdk_error
         fork._client_error = self._client_error
         fork._owns_client = False

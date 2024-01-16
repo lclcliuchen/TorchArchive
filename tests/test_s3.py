@@ -146,6 +146,50 @@ def test_sdk_reads_versioned_archive_without_materializing_unselected_tensor(
             assert 0 <= start <= end and end - start + 1 <= MAX_RANGE_BYTES
 
 
+@pytest.mark.parametrize("workers", [1, 2])
+def test_sdk_pins_discovered_version_before_fetching_archive_index(
+    tmp_path, workers
+):
+    from test_s3_shards import _loopback as versioned_loopback
+
+    path = f"/{_BUCKET}/{_KEY}"
+    older, newer = tmp_path / "older.tza", tmp_path / "newer.tza"
+    previous = torch.arange(15, dtype=torch.float32)
+    current = previous + 100
+    save_state_dict({"weight": previous}, older)
+    save_state_dict({"weight": current}, newer)
+    before, after = older.read_bytes(), newer.read_bytes()
+    with versioned_loopback() as (server, client):
+        old_version, old_etag = server.object(path).store(before)
+        rotations = []
+
+        def replace_after_head(key, method, obj):
+            if key == path and method == "HEAD" and not rotations:
+                rotations.append(obj.store(after))
+
+        server.after = replace_after_head
+        with ArchiveReader(
+            _URI, s3=True, s3_client=client, prefetch_workers=workers
+        ) as reader:
+            reader.verify("weight")
+            assert reader["weight"].equal(previous)
+        ((new_version, new_etag),) = rotations
+        assert server.events[0] == (path, "HEAD", old_version)
+        assert server.events[1:] and all(
+            row[:3] == (path, "GET", old_version) and row[-1] == old_etag
+            for row in server.events[1:]
+        )
+
+        server.events.clear()
+        with ArchiveReader(_URI, s3=True, s3_client=client) as reader:
+            assert reader["weight"].equal(current)
+        assert server.events[0] == (path, "HEAD", new_version)
+        assert all(
+            row[2] == new_version and row[-1] == new_etag
+            for row in server.events[1:]
+        )
+
+
 def test_cli_can_repack_s3_to_a_local_verified_archive(
     tmp_path, make_endpoint, monkeypatch, capsys
 ):
@@ -288,6 +332,7 @@ def test_new_object_version_with_same_etag_cannot_change_the_snapshot():
                 "Key": _KEY,
                 "IfMatch": _ETAG,
                 "Range": "bytes=0-2",
+                "VersionId": "original",
             },
         )
         source = S3RangeFile(_URI, client=client)
