@@ -8,15 +8,12 @@ import stat
 import struct
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
+from functools import partial
 from itertools import groupby, islice
 from pathlib import Path
 
 from ._http import HTTPRangeFile
-from ._ranges import (
-    DEFAULT_RANGE_TIMEOUT,
-    MAX_RANGE_BYTES,
-    _TransientRangeError,
-)
+from ._ranges import DEFAULT_RANGE_TIMEOUT, MAX_RANGE_BYTES, _retry_range
 from ._s3 import S3RangeFile
 from .archive import _AtomicFile, _positive_integer, _separate_paths, _write
 from .format import (
@@ -303,13 +300,9 @@ def _open_stage(destination, name):
 
 
 def _retry_remote_range(read, max_retries, cancel):
-    for attempt in range(max_retries + 1):
-        _cancel_if_requested(cancel)
-        try:
-            return read()
-        except _TransientRangeError:
-            if attempt == max_retries:
-                raise
+    return _retry_range(
+        read, max_retries, before_attempt=partial(_cancel_if_requested, cancel)
+    )
 
 
 @contextmanager

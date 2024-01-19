@@ -190,6 +190,52 @@ def test_sdk_pins_discovered_version_before_fetching_archive_index(
         )
 
 
+@pytest.mark.parametrize("workers", [1, 2])
+def test_archive_retries_short_s3_response_on_the_discovered_version(
+    tmp_path, monkeypatch, workers
+):
+    from test_remote_shards import _endpoint
+
+    source = tmp_path / "model.tza"
+    expected = torch.arange(37, dtype=torch.int16)
+    save_state_dict({"weight": expected}, source)
+    with ArchiveReader(source) as local:
+        offset = local.info("weight").offset
+    span = f"bytes={offset}-{offset + expected.nbytes - 1}"
+    with _endpoint(source, (), s3=True) as (origin, paths, _, faults, requests):
+        client = _client(origin)
+        get_object = client.get_object
+        interrupted = []
+
+        def truncate_once(**options):
+            if options["Range"] != span or interrupted:
+                return get_object(**options)
+            interrupted.append(options["VersionId"])
+            faults[paths[0]] = "truncate"
+            try:
+                return get_object(**options)
+            finally:
+                del faults[paths[0]]
+
+        monkeypatch.setattr(client, "get_object", truncate_once)
+        try:
+            with ArchiveReader(
+                "s3://" + paths[0].lstrip("/"),
+                s3=True,
+                s3_client=client,
+                prefetch_workers=workers,
+                max_range_retries=1,
+            ) as archive:
+                assert archive.load_state_dict()["weight"].equal(expected)
+        finally:
+            client.close()
+    assert interrupted == ["version-0"]
+    first, retry = [row for row in requests if row[2] == span]
+    assert first[4] + 1 == retry[4] == expected.nbytes
+    assert first[3] == retry[3]
+    assert first[5] == retry[5] == "versionId=version-0"
+
+
 def test_cli_can_repack_s3_to_a_local_verified_archive(
     tmp_path, make_endpoint, monkeypatch, capsys
 ):

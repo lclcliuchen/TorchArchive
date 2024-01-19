@@ -9,6 +9,8 @@ from ._ranges import DEFAULT_RANGE_TIMEOUT as DEFAULT_HTTP_TIMEOUT
 from ._ranges import MAX_RANGE_BYTES as MAX_RANGE_BYTES
 from ._ranges import (
     RangeFile,
+    _check_range_retries,
+    _retry_range,
     _TransientRangeError,
     check_timeout,
     content_range,
@@ -77,7 +79,8 @@ def _read_body(response, size):
 class HTTPRangeFile(RangeFile):
     """The bounded seek/read interface used by the archive index and payload reader."""
 
-    def __init__(self, url, *, timeout=DEFAULT_HTTP_TIMEOUT):
+    def __init__(self, url, *, timeout=DEFAULT_HTTP_TIMEOUT, max_retries=0):
+        max_retries = _check_range_retries(max_retries)
         parsed, self._target = _endpoint(url)
         check_timeout(timeout, "HTTP")
         connection = (
@@ -90,8 +93,10 @@ class HTTPRangeFile(RangeFile):
         )
         self._connection = self._connect()
         self._etag = None
-        size, self._etag, _ = self._fetch(0, 0)
-        super().__init__(size)
+        size, self._etag, _ = _retry_range(
+            lambda: self._fetch(0, 0), max_retries
+        )
+        super().__init__(size, max_retries=max_retries)
 
     def _fetch(self, start, end):
         headers = {
@@ -156,7 +161,7 @@ class HTTPRangeFile(RangeFile):
         """Open a separate cursor and connection pinned to the original object."""
         self._check_open()
         fork = HTTPRangeFile.__new__(HTTPRangeFile)
-        RangeFile.__init__(fork, self._size)
+        RangeFile.__init__(fork, self._size, max_retries=self._max_retries)
         fork._target = self._target
         fork._etag = self._etag
         fork._connect = self._connect

@@ -20,6 +20,23 @@ class _TransientRangeError(ArchiveError):
     """A remote range was interrupted before its bytes could be checked."""
 
 
+def _check_range_retries(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("Range retries must be a nonnegative integer")
+    return value
+
+
+def _retry_range(read, retries, *, before_attempt=None):
+    for attempt in range(retries + 1):
+        if before_attempt is not None:
+            before_attempt()
+        try:
+            return read()
+        except _TransientRangeError:
+            if attempt == retries:
+                raise
+
+
 def check_timeout(timeout, source):
     if (
         isinstance(timeout, bool)
@@ -54,8 +71,9 @@ def strong_etag(value, source):
 class RangeFile:
     """A seek cursor over an immutable-length remote object."""
 
-    def __init__(self, size):
+    def __init__(self, size, *, max_retries=0):
         self._size = size
+        self._max_retries = max_retries
         self._position = 0
         self._window = None
         self.closed = False
@@ -99,7 +117,7 @@ class RangeFile:
                 self._position = stop
                 return buffered[start - offset : stop - offset]
         data = b"".join(
-            self._read_range(offset, min(offset + MAX_RANGE_BYTES, stop) - 1)
+            self._fetch_range(offset, min(offset + MAX_RANGE_BYTES, stop) - 1)
             for offset in range(start, stop, MAX_RANGE_BYTES)
         )
         self._position = stop
@@ -115,7 +133,7 @@ class RangeFile:
         ):
             raise ValueError("Remote read window is outside the bounded range")
         previous = self._window
-        self._window = (start, self._read_range(start, stop - 1))
+        self._window = (start, self._fetch_range(start, stop - 1))
         try:
             yield
         finally:
@@ -123,6 +141,13 @@ class RangeFile:
 
     def _read_range(self, start, end):
         raise NotImplementedError
+
+    def _fetch_range(self, start, end):
+        if not self._max_retries:
+            return self._read_range(start, end)
+        return _retry_range(
+            lambda: self._read_range(start, end), self._max_retries
+        )
 
     def close(self):
         self._window = None

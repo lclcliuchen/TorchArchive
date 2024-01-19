@@ -7,6 +7,8 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 from ._ranges import (
     DEFAULT_RANGE_TIMEOUT,
     RangeFile,
+    _check_range_retries,
+    _retry_range,
     _TransientRangeError,
     check_timeout,
     content_range,
@@ -123,7 +125,10 @@ def _s3_range_error(error):
 class S3RangeFile(RangeFile):
     """A read-only cursor over conditionally fetched S3 object ranges."""
 
-    def __init__(self, uri, *, timeout=DEFAULT_RANGE_TIMEOUT, client=None):
+    def __init__(
+        self, uri, *, timeout=DEFAULT_RANGE_TIMEOUT, client=None, max_retries=0
+    ):
+        max_retries = _check_range_retries(max_retries)
         self._parameters = _object_parameters(uri)
         self._owns_client = client is None
         self._client, self._sdk_error, self._client_error = _open_s3_client(
@@ -131,7 +136,9 @@ class S3RangeFile(RangeFile):
         )
 
         try:
-            metadata = self._request("head_object")
+            metadata = _retry_range(
+                lambda: self._request("head_object"), max_retries
+            )
             self._check_status(metadata, 200)
             self._etag = strong_etag(metadata.get("ETag"), "S3 object metadata")
             size = metadata.get("ContentLength")
@@ -147,7 +154,7 @@ class S3RangeFile(RangeFile):
             if self._owns_client:
                 self._client.close()
             raise
-        super().__init__(size)
+        super().__init__(size, max_retries=max_retries)
 
     def _request(self, operation, **options):
         try:
@@ -244,7 +251,7 @@ class S3RangeFile(RangeFile):
         """Reuse the low-level client with an independent cursor and pinned version."""
         self._check_open()
         fork = S3RangeFile.__new__(S3RangeFile)
-        RangeFile.__init__(fork, self._size)
+        RangeFile.__init__(fork, self._size, max_retries=self._max_retries)
         fork._parameters = self._parameters.copy()
         fork._sdk_error = self._sdk_error
         fork._client_error = self._client_error

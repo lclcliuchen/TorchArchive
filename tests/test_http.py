@@ -94,6 +94,81 @@ def endpoint(tmp_path):
             thread.join()
 
 
+@pytest.mark.parametrize("workers", [1, 2])
+def test_archive_retries_pinned_http_payload_and_leaves_integrity_errors_terminal(
+    tmp_path, endpoint, workers
+):
+    source = tmp_path / "values.tza"
+    values = {"first": torch.arange(32), "second": torch.arange(16)}
+    save_state_dict(values, source)
+    endpoint.archive = source.read_bytes()
+    with ArchiveReader(
+        endpoint.url, http=True, prefetch_workers=workers, max_range_retries=1
+    ) as reader:
+        first, second = reader.info("first"), reader.info("second")
+        stop = second.offset + second.nbytes - 1
+        endpoint.requests.clear()
+        shortened = []
+
+        def interrupt_once(status, headers, payload):
+            extent = dict(headers)["Content-Range"]
+            if (
+                extent.startswith(f"bytes {first.offset}-{stop}/")
+                and not shortened
+            ):
+                shortened.append(len(payload) - 3)
+                return status, [*headers, ("Connection", "close")], payload[:-3]
+            return status, headers, payload
+
+        endpoint.reply = interrupt_once
+        actual = reader.load_state_dict()
+        assert all(actual[name].equal(value) for name, value in values.items())
+        length = first.nbytes + second.nbytes
+        assert shortened == [length - 3]
+        assert [request[:3] for request in endpoint.requests] == [
+            (first.offset, stop, endpoint.etag)
+        ] * 2
+
+        damaged = bytearray(endpoint.archive)
+        damaged[stop] ^= 1
+        endpoint.archive = damaged
+        endpoint.requests.clear()
+        with pytest.raises(IntegrityError, match="second.*SHA-256"):
+            reader.load_state_dict()
+        assert len(endpoint.requests) == 1
+        pinned = endpoint.etag
+        endpoint.etag = '"later version"'
+        endpoint.requests.clear()
+        with pytest.raises(IntegrityError, match="changed"):
+            reader.load_state_dict()
+        assert [request[2] for request in endpoint.requests] == [pinned]
+
+
+def test_archive_retries_a_temporary_http_bootstrap_failure(endpoint):
+    unavailable = []
+
+    def first_probe_unavailable(status, headers, payload):
+        if not unavailable:
+            unavailable.append(True)
+            return 503, [("Content-Length", "0"), ("Connection", "close")], b""
+        return status, headers, payload
+
+    endpoint.reply = first_probe_unavailable
+    with ArchiveReader(endpoint.url, http=True, max_range_retries=1) as reader:
+        assert reader["weight"].equal(torch.arange(4))
+    assert [item[:3] for item in endpoint.requests[:2]] == [(0, 0, None)] * 2
+    assert all(item[2] == endpoint.etag for item in endpoint.requests[2:])
+
+
+def test_archive_validates_range_retry_option_before_opening_any_file(tmp_path):
+    missing = tmp_path / "absent.tza"
+    for invalid in (True, -1, 1.5):
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            ArchiveReader(missing, max_range_retries=invalid)
+    with pytest.raises(ValueError, match="require an HTTP or S3 archive"):
+        ArchiveReader(missing, max_range_retries=1)
+
+
 def test_http_open_reads_metadata_and_named_payloads_with_bounded_ranges(
     tmp_path, endpoint
 ):

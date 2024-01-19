@@ -39,7 +39,7 @@ from ._prefetch import (
     coalesce_ranges,
     sequential_ranges,
 )
-from ._ranges import MAX_RANGE_BYTES, RangeFile
+from ._ranges import MAX_RANGE_BYTES, RangeFile, _check_range_retries
 from ._redis import (
     _RedisRangeFile,
     open_redis_archive,
@@ -725,6 +725,7 @@ class ArchiveReader(Mapping):
         prefetch_workers=1,
         max_index_bytes=MAX_INDEX_BYTES,
         expected_index_sha256=None,
+        max_range_retries=0,
     ):
         if sum((bool(http), bool(s3), bool(redis))) > 1:
             raise ValueError(
@@ -734,6 +735,9 @@ class ArchiveReader(Mapping):
             raise ValueError("An S3 client requires S3 archive transport")
         if redis_client is not None and not redis:
             raise ValueError("A Redis client requires Redis archive transport")
+        max_range_retries = _check_range_retries(max_range_retries)
+        if max_range_retries and not (http or s3):
+            raise ValueError("Range retries require an HTTP or S3 archive")
         prefetch_workers, max_index_bytes = _archive_read_limits(
             prefetch_workers, max_index_bytes
         )
@@ -742,9 +746,16 @@ class ArchiveReader(Mapping):
             max_tensor_bytes, "Tensor byte limit"
         )
         if s3:
-            file = S3RangeFile(path, timeout=timeout, client=s3_client)
+            file = S3RangeFile(
+                path,
+                timeout=timeout,
+                client=s3_client,
+                max_retries=max_range_retries,
+            )
         elif http:
-            file = HTTPRangeFile(path, timeout=timeout)
+            file = HTTPRangeFile(
+                path, timeout=timeout, max_retries=max_range_retries
+            )
         elif redis:
             file = open_redis_archive(
                 path, timeout=timeout, client=redis_client
