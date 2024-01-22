@@ -169,6 +169,48 @@ def test_archive_validates_range_retry_option_before_opening_any_file(tmp_path):
         ArchiveReader(missing, max_range_retries=1)
 
 
+def test_export_numpy_cli_retries_only_the_interrupted_payload_range(
+    tmp_path, endpoint, capsys
+):
+    import numpy as np
+
+    source, target = tmp_path / "model.tza", tmp_path / "weight.npy"
+    expected = torch.arange(MAX_RANGE_BYTES + 29, dtype=torch.uint8)
+    save_state_dict({"weight": expected}, source)
+    endpoint.archive = source.read_bytes()
+    with ArchiveReader(source) as reader:
+        start = reader.info("weight").offset + MAX_RANGE_BYTES
+    command = ["export-numpy", endpoint.url, str(target), "weight", "--http"]
+    target.write_bytes(b"existing output")
+
+    for budget in (0, 1):
+        interrupted = []
+
+        def interrupt(status, headers, payload):
+            if (
+                dict(headers)["Content-Range"].startswith(f"bytes {start}-")
+                and not interrupted
+            ):
+                interrupted.append(len(payload))
+                return status, [*headers, ("Connection", "close")], payload[:-1]
+            return status, headers, payload
+
+        endpoint.reply = interrupt
+        endpoint.requests.clear()
+        if not budget:
+            with pytest.raises(SystemExit, match="1"):
+                main(command)
+            assert "range body" in capsys.readouterr().err
+            assert target.read_bytes() == b"existing output"
+        else:
+            main([*command, "--max-range-retries", str(budget)])
+            actual = np.load(target, mmap_mode="r", allow_pickle=False)
+            np.testing.assert_array_equal(actual, expected.numpy())
+        assert interrupted == [29]
+        selected = [item[:3] for item in endpoint.requests if item[0] == start]
+        assert selected == [(start, start + 28, endpoint.etag)] * (budget + 1)
+
+
 def test_http_open_reads_metadata_and_named_payloads_with_bounded_ranges(
     tmp_path, endpoint
 ):

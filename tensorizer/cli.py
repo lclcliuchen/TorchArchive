@@ -71,6 +71,7 @@ def _reader(args, *, output=None):
         encryption_key=_key_file(args.key_file, output=output),
         prefetch_workers=getattr(args, "prefetch_workers", 1),
         expected_index_sha256=getattr(args, "expected_index_sha256", None),
+        max_range_retries=getattr(args, "max_range_retries", 0),
     )
 
 
@@ -1569,6 +1570,13 @@ def main(argv=None):
         command.add_argument(
             "--expected-index-sha256",
             help="require this trusted SHA-256 digest of the native archive index",
+        )
+        command.add_argument(
+            "--max-range-retries",
+            type=int,
+            default=0,
+            metavar="COUNT",
+            help="retry interrupted HTTP or S3 requests up to this count",
         )
 
     torch_import = commands.add_parser(
