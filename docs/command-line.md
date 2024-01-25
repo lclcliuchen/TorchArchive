@@ -37,6 +37,14 @@ source, provide `--key-file` and explicitly request `--plaintext-output`.
 tensorizer export-numpy model.tza weight.npy weight
 ```
 
+Set `--max-range-retries` with `list`, `verify`, `unpack`, or `export-numpy` to
+retry interrupted HTTP or S3 requests within the original archive revision.
+This budget is per request. Digest and version failures remain terminal.
+
+```sh
+tensorizer verify https://example.com/model.tza weight --http --max-range-retries 1
+```
+
 Use `import-numpy` to bring a C-order `.npy` file back into a native archive.
 The importer normalizes numeric byte order, validates the file size against
 its header, and reads the payload in bounded blocks. It accepts NumPy 1.0 and

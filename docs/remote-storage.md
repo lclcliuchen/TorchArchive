@@ -253,12 +253,24 @@ optional `versionId` selects a specific version. Python callers can use
 `s3_client` to supply their own SDK client. The caller retains ownership of
 that client.
 
+When opening an S3 object without a `versionId` query, the reader pins the
+version returned by HEAD and uses it for index and payload requests. The
+configured identity needs permission to read that object version. On services
+that return only an ETag, the reader pins the ETag for subsequent requests.
+
 ```python
 from tensorizer import ArchiveReader
 
 with ArchiveReader("s3://example-models/checkpoints/model.tza", s3=True) as archive:
     weight = archive["weight"]
 ```
+
+Set `max_range_retries=1` on `ArchiveReader` to give each interrupted HTTP or
+S3 range one additional attempt. Temporary 502, 503, and 504 responses and
+incomplete bodies qualify. Retries stay on the original ETag and S3 version
+once the reader establishes them. A changed object or failed digest is a
+terminal error. The default application retry budget is zero. An S3 client can
+also have its own SDK retry settings.
 
 ```sh
 tensorizer list s3://example-models/checkpoints/model.tza --s3
