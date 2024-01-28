@@ -347,7 +347,7 @@ def test_bounded_nested_streams_and_spool_cleanup(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("owned", [False, True])
-def test_s3_uses_local_endpoint_and_manifest_version_only(
+def test_s3_uses_manifest_and_independently_discovered_shard_versions(
     tmp_path, monkeypatch, owned
 ):
     boto3 = pytest.importorskip("boto3")
@@ -399,7 +399,8 @@ def test_s3_uses_local_endpoint_and_manifest_version_only(
                     (
                         item[5] == "versionId=version-0"
                         if item[1] == paths[0]
-                        else not item[5]
+                        else item[5]
+                        == ("versionId=version-3" if item[0] == "GET" else "")
                     )
                     for item in requests
                 )
