@@ -402,6 +402,7 @@ def _repack(args):
         ),
         plaintext_output=args.plaintext_output,
         expected_index_sha256=args.expected_index_sha256,
+        max_range_retries=args.max_range_retries,
     )
 
 
@@ -435,6 +436,16 @@ def _timeout_option(parser):
         default=DEFAULT_HTTP_TIMEOUT,
         metavar="SECONDS",
         help="timeout for remote socket operations (default: %(default)s)",
+    )
+
+
+def _range_retry_option(parser):
+    parser.add_argument(
+        "--max-range-retries",
+        type=int,
+        default=0,
+        metavar="COUNT",
+        help="retry interrupted HTTP or S3 requests up to this count",
     )
 
 
@@ -1571,13 +1582,7 @@ def main(argv=None):
             "--expected-index-sha256",
             help="require this trusted SHA-256 digest of the native archive index",
         )
-        command.add_argument(
-            "--max-range-retries",
-            type=int,
-            default=0,
-            metavar="COUNT",
-            help="retry interrupted HTTP or S3 requests up to this count",
-        )
+        _range_retry_option(command)
 
     torch_import = commands.add_parser(
         "import-torch-checkpoint",
@@ -1673,6 +1678,7 @@ def main(argv=None):
         help="copy and verify a selection without materializing tensors",
     )
     _archive_input(repack, "source")
+    _range_retry_option(repack)
     repack.add_argument("destination", type=Path)
     repack.add_argument("names", nargs="*")
     repack.add_argument("--compression", choices=CODECS, default="raw")

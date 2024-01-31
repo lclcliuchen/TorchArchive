@@ -1623,6 +1623,7 @@ def load_state_dict(
     encryption_key=None,
     prefetch_workers=1,
     expected_index_sha256=None,
+    max_range_retries=0,
 ):
     """Load all tensors from an archive onto CPU."""
     with ArchiveReader(
@@ -1637,6 +1638,7 @@ def load_state_dict(
         encryption_key=encryption_key,
         prefetch_workers=prefetch_workers,
         expected_index_sha256=expected_index_sha256,
+        max_range_retries=max_range_retries,
     ) as reader:
         return reader.load_state_dict(max_selection_bytes=max_selection_bytes)
 
@@ -1657,6 +1659,7 @@ def repack_archive(
     destination_encryption_key=None,
     plaintext_output=False,
     expected_index_sha256=None,
+    max_range_retries=0,
 ):
     """Copy tensors through bounded I/O and retain source encryption by default."""
     if plaintext_output:
@@ -1682,6 +1685,7 @@ def repack_archive(
             timeout=timeout,
             encryption_key=source_encryption_key,
             expected_index_sha256=expected_index_sha256,
+            max_range_retries=max_range_retries,
         ) as reader,
         ArchiveWriter(
             destination,

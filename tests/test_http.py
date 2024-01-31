@@ -154,8 +154,8 @@ def test_archive_retries_a_temporary_http_bootstrap_failure(endpoint):
         return status, headers, payload
 
     endpoint.reply = first_probe_unavailable
-    with ArchiveReader(endpoint.url, http=True, max_range_retries=1) as reader:
-        assert reader["weight"].equal(torch.arange(4))
+    restored = load_state_dict(endpoint.url, http=True, max_range_retries=1)
+    assert restored["weight"].equal(torch.arange(4))
     assert [item[:3] for item in endpoint.requests[:2]] == [(0, 0, None)] * 2
     assert all(item[2] == endpoint.etag for item in endpoint.requests[2:])
 
@@ -169,18 +169,22 @@ def test_archive_validates_range_retry_option_before_opening_any_file(tmp_path):
         ArchiveReader(missing, max_range_retries=1)
 
 
-def test_export_numpy_cli_retries_only_the_interrupted_payload_range(
-    tmp_path, endpoint, capsys
+@pytest.mark.parametrize("operation", ["export-numpy", "repack"])
+def test_transfer_cli_retries_only_the_interrupted_payload_range(
+    tmp_path, endpoint, capsys, operation
 ):
     import numpy as np
 
-    source, target = tmp_path / "model.tza", tmp_path / "weight.npy"
+    source = tmp_path / "model.tza"
+    target = tmp_path / (
+        "weight.npy" if operation == "export-numpy" else "weight.tza"
+    )
     expected = torch.arange(MAX_RANGE_BYTES + 29, dtype=torch.uint8)
     save_state_dict({"weight": expected}, source)
     endpoint.archive = source.read_bytes()
     with ArchiveReader(source) as reader:
         start = reader.info("weight").offset + MAX_RANGE_BYTES
-    command = ["export-numpy", endpoint.url, str(target), "weight", "--http"]
+    command = [operation, endpoint.url, str(target), "weight", "--http"]
     target.write_bytes(b"existing output")
 
     for budget in (0, 1):
@@ -204,8 +208,12 @@ def test_export_numpy_cli_retries_only_the_interrupted_payload_range(
             assert target.read_bytes() == b"existing output"
         else:
             main([*command, "--max-range-retries", str(budget)])
-            actual = np.load(target, mmap_mode="r", allow_pickle=False)
-            np.testing.assert_array_equal(actual, expected.numpy())
+            if operation == "export-numpy":
+                actual = np.load(target, mmap_mode="r", allow_pickle=False)
+                np.testing.assert_array_equal(actual, expected.numpy())
+            else:
+                with ArchiveReader(target) as reader:
+                    assert reader["weight"].equal(expected)
         assert interrupted == [29]
         selected = [item[:3] for item in endpoint.requests if item[0] == start]
         assert selected == [(start, start + 28, endpoint.etag)] * (budget + 1)
