@@ -11,6 +11,7 @@ from functools import partial
 from urllib.parse import quote, unquote, urlunsplit
 
 from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile, _endpoint
+from ._ranges import _check_range_retries
 from ._s3 import S3RangeFile, _object_parameters, _open_s3_client
 from .archive import (
     CHUNK_BYTES,
@@ -87,6 +88,7 @@ class RemoteShardedArchiveReader(ShardedArchiveReader):
         spool_memory_bytes=DEFAULT_REMOTE_SPOOL_MEMORY_BYTES,
         expected_manifest_sha256=None,
         range_only=False,
+        max_range_retries=0,
     ):
         if bool(http) == bool(s3):
             raise ValueError(
@@ -94,6 +96,7 @@ class RemoteShardedArchiveReader(ShardedArchiveReader):
             )
         if s3_client is not None and not s3:
             raise ValueError("An S3 client requires S3 shard transport")
+        max_range_retries = _check_range_retries(max_range_retries)
         if type(range_only) is not bool:
             raise ValueError("Shard range mode must be a boolean")
         if range_only and expected_manifest_sha256 is None:
@@ -134,10 +137,17 @@ class RemoteShardedArchiveReader(ShardedArchiveReader):
                     self._owned_client = client
                     cleanup.callback(client.close)
                 self._connect = partial(
-                    S3RangeFile, timeout=timeout, client=client
+                    S3RangeFile,
+                    timeout=timeout,
+                    client=client,
+                    max_retries=max_range_retries,
                 )
             else:
-                self._connect = partial(HTTPRangeFile, timeout=timeout)
+                self._connect = partial(
+                    HTTPRangeFile,
+                    timeout=timeout,
+                    max_retries=max_range_retries,
+                )
             with self._remote_file(manifest) as source:
                 with _read_manifest(
                     source,

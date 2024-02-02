@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import torch
 
-from tensorizer import ArchiveError, IntegrityError
+from tensorizer import ArchiveError, ArchiveReader, IntegrityError
 from tensorizer.archive import CHUNK_BYTES, save_state_dict
 from tensorizer.remote_shards import RemoteShardedArchiveReader
 from tensorizer.shards import ShardedArchiveReader, split_archive
@@ -117,7 +117,11 @@ def _endpoint(manifest, files, *, s3=False):
                 self.send_error(416)
                 return
             chunk = payload[start : end + 1]
-            if faults.get(path) == "truncate" and len(chunk) > 1:
+            fault = faults.get(path)
+            if fault == ("truncate-once", span):
+                del faults[path]
+                chunk = chunk[:-1]
+            elif fault == "truncate" and len(chunk) > 1:
                 chunk = chunk[:-1]
             requests.append(
                 (self.command, path, span, condition, len(chunk), parsed.query)
@@ -191,6 +195,39 @@ def test_http_manifest_and_accessed_shards_only(tmp_path):
             )
         with pytest.raises(ValueError, match="closed"):
             reader.read("left")
+
+
+@pytest.mark.parametrize("range_only", [False, True])
+def test_remote_shards_retry_an_interrupted_body_on_the_same_snapshot(
+    tmp_path, range_only
+):
+    manifest, files, values = _fixture(tmp_path)
+    pin = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    with ArchiveReader(files[1]) as shard:
+        info = shard.info("big")
+    if range_only:
+        start, stop = info.offset + CHUNK_BYTES, info.offset + info.nbytes - 1
+    else:
+        start, stop = CHUNK_BYTES, files[1].stat().st_size - 1
+    span = f"bytes={start}-{stop}"
+    with _endpoint(manifest, files) as (origin, paths, _, faults, requests):
+        with RemoteShardedArchiveReader(
+            origin + paths[0],
+            http=True,
+            spool_memory_bytes=0,
+            range_only=range_only,
+            expected_manifest_sha256=pin,
+            max_range_retries=1,
+        ) as reader:
+            requests.clear()
+            faults[paths[2]] = ("truncate-once", span)
+            actual = reader["big"]
+            assert actual.equal(values["big"])
+            assert {row[1] for row in requests} == {paths[2]}
+            first, retry = [row for row in requests if row[2] == span]
+            assert first[3] == retry[3]
+            assert first[4] == stop - start
+            assert retry[4] == stop - start + 1
 
 
 @pytest.mark.parametrize("fault", ["revision", "truncate", "digest"])
