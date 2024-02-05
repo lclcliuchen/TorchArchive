@@ -454,9 +454,13 @@ def test_s3_uses_manifest_and_independently_discovered_shard_versions(
             client.close()
 
 
-def test_verify_shards_cli_uses_only_requested_remote_shard(tmp_path):
+@pytest.mark.parametrize("retry", [False, True])
+def test_verify_shards_cli_uses_only_requested_remote_shard(tmp_path, retry):
     manifest, files, _ = _fixture(tmp_path)
-    with _endpoint(manifest, files) as (origin, paths, _, _, requests):
+    with _endpoint(manifest, files) as (origin, paths, _, faults, requests):
+        span = f"bytes=0-{files[-1].stat().st_size - 1}"
+        if retry:
+            faults[paths[-1]] = ("truncate-once", span)
         completed = subprocess.run(
             [
                 sys.executable,
@@ -468,6 +472,8 @@ def test_verify_shards_cli_uses_only_requested_remote_shard(tmp_path):
                 "--http",
                 "--timeout",
                 "3",
+                "--max-range-retries",
+                str(int(retry)),
             ],
             check=True,
             capture_output=True,
@@ -476,6 +482,16 @@ def test_verify_shards_cli_uses_only_requested_remote_shard(tmp_path):
         )
         assert json.loads(completed.stdout) == {"verified": 1, "shards": 3}
         assert {row[1] for row in requests} == {paths[0], paths[3]}
+        assert (
+            len(
+                [
+                    row
+                    for row in requests
+                    if row[1] == paths[-1] and row[2] == span
+                ]
+            )
+            == 1 + retry
+        )
 
 
 @pytest.mark.parametrize(
@@ -518,6 +534,11 @@ def test_verify_shards_cli_uses_only_requested_remote_shard(tmp_path):
             {"http": True, "spool_memory_bytes": (64 << 20) + 1},
             "spool memory",
         ),
+        (
+            "http://example.test/index.tzm",
+            {"http": True, "max_range_retries": -1},
+            "nonnegative integer",
+        ),
     ],
 )
 def test_invalid_configuration_rejected_without_requests(url, kwargs, message):
@@ -525,13 +546,19 @@ def test_invalid_configuration_rejected_without_requests(url, kwargs, message):
         RemoteShardedArchiveReader(url, **kwargs)
 
 
-def test_split_cli_streams_only_selected_remote_shard(tmp_path):
+@pytest.mark.parametrize("retry", [False, True])
+def test_split_cli_streams_only_selected_remote_shard(tmp_path, retry):
     from tensorizer.cli import main
 
     original, files, values = _fixture(tmp_path)
     destination = tmp_path / "reshard.tzm"
     anchor = hashlib.sha256(original.read_bytes()).hexdigest()
-    with _endpoint(original, files) as (origin, paths, data, _, requests):
+    with ArchiveReader(files[-1]) as source:
+        info = source.info("right")
+    span = f"bytes={info.offset}-{info.offset + info.stored_nbytes - 1}"
+    with _endpoint(original, files) as (origin, paths, data, faults, requests):
+        if retry:
+            faults[paths[-1]] = ("truncate-once", span)
         result = main(
             [
                 "split-archive",
@@ -545,11 +572,23 @@ def test_split_cli_streams_only_selected_remote_shard(tmp_path):
                 anchor,
                 "--max-shard-bytes",
                 "128",
+                "--max-range-retries",
+                str(int(retry)),
             ]
         )
         assert result in (None, 0)
         assert {record[1] for record in requests} == {paths[0], paths[-1]}
         assert sum(item[4] for item in requests) < sum(map(len, data.values()))
+        assert (
+            len(
+                [
+                    row
+                    for row in requests
+                    if row[1] == paths[-1] and row[2] == span
+                ]
+            )
+            == 1 + retry
+        )
     with ShardedArchiveReader(destination) as reader:
         assert list(reader) == ["right"]
         assert torch.equal(reader["right"], values["right"])

@@ -12,7 +12,7 @@ from pathlib import Path
 import torch
 
 from ._http import DEFAULT_HTTP_TIMEOUT
-from ._ranges import MAX_RANGE_BYTES
+from ._ranges import MAX_RANGE_BYTES, _check_range_retries
 from ._s3_publish import (
     DEFAULT_MULTIPART_THRESHOLD,
     DEFAULT_PART_SIZE,
@@ -604,6 +604,7 @@ def _split(args):
 
     source_key = _key_file(args.key_file, output=args.manifest)
     output_key = _key_file(args.output_key_file, output=args.manifest)
+    retries = _check_range_retries(args.max_range_retries)
     options = {
         "max_shard_bytes": args.max_shard_bytes,
         "names": args.names or None,
@@ -631,8 +632,11 @@ def _split(args):
             redis=args.redis,
             timeout=args.timeout,
             expected_index_sha256=args.expected_index_sha256,
+            max_range_retries=retries,
         )
     else:
+        if retries:
+            raise ValueError("Range retries require an HTTP or S3 archive")
         split_archive(
             args.source,
             args.manifest,
@@ -706,6 +710,7 @@ def _export_safetensors_index(args):
             or args.s3
             or args.range_only
             or args.manifest_sha256 is not None
+            or args.max_range_retries
         ):
             raise ValueError(
                 "Native shard source options require --sharded-source"
@@ -897,6 +902,7 @@ def _shard_reader(location, args, key):
     from .remote_shards import RemoteShardedArchiveReader
     from .shards import ShardedArchiveReader
 
+    retries = _check_range_retries(args.max_range_retries)
     if args.http or args.s3:
         return RemoteShardedArchiveReader(
             location,
@@ -906,9 +912,12 @@ def _shard_reader(location, args, key):
             timeout=args.timeout,
             expected_manifest_sha256=args.manifest_sha256,
             range_only=args.range_only,
+            max_range_retries=retries,
         )
     if args.range_only:
         raise ValueError("Shard range mode requires an HTTP(S) or S3 source")
+    if retries:
+        raise ValueError("Range retries require an HTTP or S3 shard manifest")
     return ShardedArchiveReader(
         location,
         encryption_key=key,
@@ -963,6 +972,7 @@ def _shard_source_options(parser):
     )
     _timeout_option(parser)
     _key_option(parser)
+    _range_retry_option(parser)
 
 
 def _key_option(parser):
@@ -1411,6 +1421,7 @@ def main(argv=None):
         "split-archive", help="write indexed shards and a new manifest"
     )
     _archive_input(split, "source")
+    _range_retry_option(split)
     split.add_argument("manifest", type=Path)
     split.add_argument("names", nargs="*")
     split.add_argument(
