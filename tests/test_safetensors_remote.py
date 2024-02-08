@@ -500,29 +500,51 @@ def test_versioned_s3_direct_module_hydration_matches_native_selected_state(
     )
 
 
-def test_truncated_late_http_payload_does_not_publish_earlier_selection(
-    storage_server, tmp_path
+@pytest.mark.parametrize("retry", [False, True])
+def test_interrupted_late_http_payload_respects_hydration_retry_budget(
+    storage_server, tmp_path, retry
 ):
-    _module_checkpoint(storage_server, tmp_path)
+    source, anchor, digests = _module_checkpoint(storage_server, tmp_path)
     target = _TiedModel()
     prior = target.encoder.weight.detach().clone()
     prior_meta = target.embedding.weight
     offset, _ = _extent(storage_server.objects[SECOND].data, "embedding.weight")
+    interrupted = []
 
     def truncate(path, start, stop):
-        return path.endswith(SECOND) and start == offset
+        if path.endswith(SECOND) and start == offset and not interrupted:
+            interrupted.append((start, stop))
+            return True
+        return False
 
     storage_server.truncate_body = truncate
     with RemoteSafetensorsIndexReader(
-        storage_server.index, http=True
+        storage_server.index,
+        http=True,
+        expected_index_sha256=anchor,
+        tensor_sha256=digests,
+        max_range_retries=int(retry),
     ) as reader:
-        with pytest.raises(ArchiveError, match="body length|IncompleteRead"):
+        if retry:
             reader.load_into_module(target, prefixes=["encoder", "lm_head"])
-    assert (
-        target.embedding.weight is target.lm_head.weight is prior_meta
-        and prior_meta.is_meta
-    )
-    torch.testing.assert_close(target.encoder.weight, prior, rtol=0, atol=0)
+            assert target.embedding.weight is target.lm_head.weight
+            assert target.embedding.weight.equal(source.embedding.weight)
+            assert target.encoder.weight.equal(source.encoder.weight)
+        else:
+            with pytest.raises(
+                ArchiveError, match="body length|IncompleteRead"
+            ):
+                reader.load_into_module(target, prefixes=["encoder", "lm_head"])
+            assert (
+                target.embedding.weight is target.lm_head.weight is prior_meta
+            )
+            assert prior_meta.is_meta
+            assert target.encoder.weight.equal(prior)
+    attempts = [
+        item for item in _parts(storage_server, SECOND) if item[0] == offset
+    ]
+    assert len(attempts) == 1 + retry
+    assert len(set(attempts)) == 1
 
 
 def test_http_uses_selected_weight_ranges_and_model_state_dict(

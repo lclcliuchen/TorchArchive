@@ -17,7 +17,12 @@ import torch
 
 from ._http import DEFAULT_HTTP_TIMEOUT, HTTPRangeFile
 from ._module_select import load_into_module as _load_into_module
-from ._ranges import MAX_RANGE_BYTES, RangeFile, strong_etag
+from ._ranges import (
+    MAX_RANGE_BYTES,
+    RangeFile,
+    _check_range_retries,
+    strong_etag,
+)
 from ._s3 import S3RangeFile, _open_s3_client
 from ._tensor_out import read_into as _read_into
 from ._tensor_out import read_into_many as _read_into_many
@@ -197,6 +202,7 @@ class RemoteSafetensorsIndexReader(Mapping):
         max_total_header_bytes=_MAX_TOTAL_HEADERS,
         max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
         max_selection_bytes=DEFAULT_MAX_TENSOR_BYTES,
+        max_range_retries=0,
     ):
         if bool(http) == bool(s3):
             raise ValueError(
@@ -204,6 +210,7 @@ class RemoteSafetensorsIndexReader(Mapping):
             )
         if s3_client is not None and not s3:
             raise ValueError("An S3 client requires S3 Safetensors transport")
+        max_range_retries = _check_range_retries(max_range_retries)
         index_limit = _number_limit(
             max_index_bytes, MAX_INDEX_BYTES, "Safetensors index byte limit"
         )
@@ -265,10 +272,17 @@ class RemoteSafetensorsIndexReader(Mapping):
                 if s3_client is None:
                     resources.callback(client.close)
                 self._connect = partial(
-                    S3RangeFile, timeout=timeout, client=client
+                    S3RangeFile,
+                    timeout=timeout,
+                    client=client,
+                    max_retries=max_range_retries,
                 )
             else:
-                self._connect = partial(HTTPRangeFile, timeout=timeout)
+                self._connect = partial(
+                    HTTPRangeFile,
+                    timeout=timeout,
+                    max_retries=max_range_retries,
+                )
             with self._cursor(index) as file:
                 length = file.seek(0, os.SEEK_END)
                 if (
