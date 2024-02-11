@@ -121,6 +121,7 @@ class S3SafetensorsPublication:
         max_total_header_bytes=_MAX_TOTAL_HEADERS,
         max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
         max_selection_bytes=DEFAULT_MAX_TENSOR_BYTES,
+        max_range_retries=0,
     ):
         """Open an exact, fully pinned historical reader from this receipt."""
         return RemoteSafetensorsIndexReader(
@@ -142,6 +143,7 @@ class S3SafetensorsPublication:
             max_total_header_bytes=max_total_header_bytes,
             max_tensor_bytes=max_tensor_bytes,
             max_selection_bytes=max_selection_bytes,
+            max_range_retries=max_range_retries,
         )
 
 

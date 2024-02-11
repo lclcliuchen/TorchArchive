@@ -689,6 +689,7 @@ def _import_safetensors_index(args):
         s3=args.s3,
         timeout=args.timeout,
         expected_index_sha256=args.index_sha256,
+        max_range_retries=args.max_range_retries,
     )
 
 
@@ -779,6 +780,7 @@ def _restore_s3_safetensors(args):
         timeout=args.timeout,
         compression=args.compression,
         encryption_key=_key_file(args.key_file, output=args.destination),
+        max_range_retries=args.max_range_retries,
     )
 
 
@@ -1248,6 +1250,7 @@ def main(argv=None):
         help="stream tensors listed by a local, HTTP, or S3 Safetensors index",
     )
     _archive_input(index_import, "index", supports_redis=False)
+    _range_retry_option(index_import)
     index_import.add_argument("destination", type=Path)
     index_import.add_argument("names", nargs="*")
     index_import.add_argument("--compression", choices=CODECS, default="raw")
@@ -1315,6 +1318,7 @@ def main(argv=None):
         "--compression", choices=CODECS, default="raw"
     )
     _timeout_option(restore_safetensors)
+    _range_retry_option(restore_safetensors)
     _key_option(restore_safetensors)
     restore_safetensors.set_defaults(run=_restore_s3_safetensors)
 

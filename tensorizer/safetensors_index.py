@@ -15,6 +15,7 @@ from itertools import groupby
 from pathlib import Path
 
 from ._http import DEFAULT_HTTP_TIMEOUT
+from ._ranges import _check_range_retries
 from .archive import (
     CHUNK_BYTES,
     ArchiveReader,
@@ -360,9 +361,11 @@ def import_safetensors_index(
     expected_index_sha256=None,
     shard_identities=None,
     tensor_sha256=None,
+    max_range_retries=0,
 ):
     """Stream selected tensors from a local, HTTP(S), or S3 Safetensors index."""
     chunk_bytes = _chunk_size(chunk_bytes)
+    max_range_retries = _check_range_retries(max_range_retries)
     if http or s3:
         from .safetensors_remote import RemoteSafetensorsIndexReader
 
@@ -375,6 +378,7 @@ def import_safetensors_index(
             expected_index_sha256=expected_index_sha256,
             shard_identities=shard_identities,
             tensor_sha256=tensor_sha256,
+            max_range_retries=max_range_retries,
         ) as reader:
             return reader.write_archive(
                 destination,
@@ -391,6 +395,8 @@ def import_safetensors_index(
         raise ValueError(
             "Custom shard identities and tensor digests require remote Safetensors input"
         )
+    if max_range_retries:
+        raise ValueError("Range retries require a remote Safetensors index")
     index, destination = Path(index), Path(destination)
     _separate_paths(index, destination)
     directory = _CheckpointDirectory(index.parent.resolve(strict=True))

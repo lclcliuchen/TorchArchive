@@ -1,6 +1,7 @@
 import hashlib
 import json
 import struct
+from urllib.parse import unquote, urlsplit
 
 import pytest
 import torch
@@ -17,8 +18,10 @@ from tensorizer import (
     save_state_dict,
 )
 from tensorizer.cli import main
+from test_s3_publish import _S3Handler
 from test_s3_shards import _loopback
 from test_safetensors_publish import INDEX, INDEX_PATH, OBJECT_ROOT, _fixture
+from test_safetensors_remote import _extent
 
 
 class _TiedModel(torch.nn.Module):
@@ -320,6 +323,68 @@ def test_truncated_or_corrupt_selected_payload_preserves_prior_and_stream_closes
         restore_s3_safetensors(receipt, receipt, s3_client=client)
 
 
+def test_receipt_retries_only_the_interrupted_historical_tensor_range(
+    tmp_path, loopback, published, monkeypatch
+):
+    receipt, digest, publication, values = published
+    server, client = loopback
+    name = "a.weight"
+    member = json.loads(server.object(INDEX_PATH).data)["weight_map"][name]
+    path = f"{OBJECT_ROOT}/{member}"
+    shard = next(
+        shard for shard in publication.shards if shard.member == member
+    )
+    with server.lock:
+        obj = server.object(path)
+        wire = obj.data
+        obj.store(b"later object at the same key")
+    start, stop = _extent(wire, name)
+    broken_range = f"bytes {start}-{stop - 1}/{len(wire)}"
+    shortened = []
+    send = _S3Handler._send
+
+    def interrupt(handler, status, data=b"", **headers):
+        if (
+            unquote(urlsplit(handler.path).path) == path
+            and headers.get("Content-Range") == broken_range
+            and not shortened
+        ):
+            shortened.append(len(data))
+            headers["Content-Length"] = str(len(data))
+            headers["Connection"] = "close"
+            handler.close_connection = True
+            data = data[:-1]
+        return send(handler, status, data, **headers)
+
+    monkeypatch.setattr(_S3Handler, "_send", interrupt)
+    destination = tmp_path / "restored.tza"
+    destination.write_bytes(b"prior destination")
+    for budget in (0, 1):
+        server.events.clear()
+        shortened.clear()
+        options = {
+            "names": [name],
+            "expected_receipt_sha256": digest,
+            "s3_client": client,
+            "max_range_retries": budget,
+        }
+        if budget:
+            restore_s3_safetensors(receipt, destination, **options)
+        else:
+            with pytest.raises(ArchiveError, match="range body"):
+                restore_s3_safetensors(receipt, destination, **options)
+            assert destination.read_bytes() == b"prior destination"
+        attempts = [
+            row for row in _gets(server, path) if row[3:5] == (start, stop - 1)
+        ]
+        assert len(attempts) == budget + 1 and shortened == [stop - start]
+        assert all(row[2] == shard.publication.version_id for row in attempts)
+        assert all(row[-1] == shard.publication.etag for row in attempts)
+    with ArchiveReader(destination) as reader:
+        assert list(reader) == [name]
+        assert reader[name].equal(values[name])
+
+
 def test_cli_saves_inspects_and_restores_receipt(
     tmp_path, loopback, monkeypatch, capsys
 ):
@@ -377,6 +442,8 @@ def test_cli_saves_inspects_and_restores_receipt(
             digest,
             "--compression",
             "zlib",
+            "--max-range-retries",
+            "1",
         ]
     )
     with ArchiveReader(destination) as actual:

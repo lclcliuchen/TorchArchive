@@ -593,6 +593,17 @@ def test_http_uses_selected_weight_ranges_and_model_state_dict(
         names=selection,
         expected_index_sha256=anchor,
     )
+    offset, _ = _extent(storage_server.objects[SECOND].data, "auxiliary")
+    shortened = []
+
+    def drop_last_byte(path, start, stop):
+        if path.endswith(SECOND) and start == offset and not shortened:
+            shortened.append(stop - start + 1)
+            return True
+        return False
+
+    storage_server.truncate_body = drop_last_byte
+    storage_server.requests.clear()
     main(
         [
             "import-safetensors-index",
@@ -602,8 +613,15 @@ def test_http_uses_selected_weight_ranges_and_model_state_dict(
             "--http",
             "--index-sha256",
             anchor,
+            "--max-range-retries",
+            "1",
         ]
     )
+    assert shortened == [expected["auxiliary"].nbytes]
+    attempts = [
+        item for item in _parts(storage_server, SECOND) if item[0] == offset
+    ]
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
     assert local.read_bytes() == remote.read_bytes()
     with ArchiveReader(remote) as restored:
         assert list(restored) == selection

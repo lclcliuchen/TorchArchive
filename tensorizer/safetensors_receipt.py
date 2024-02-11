@@ -240,6 +240,7 @@ def restore_s3_safetensors(
     compression="raw",
     encryption_key=None,
     chunk_bytes=CHUNK_BYTES,
+    max_range_retries=0,
 ):
     """Stream exact, receipt-pinned S3 tensor ranges to an atomic native archive."""
     receipt, destination = Path(receipt), Path(destination)
@@ -247,7 +248,11 @@ def restore_s3_safetensors(
     published = load_s3_safetensors_receipt(
         receipt, expected_sha256=expected_receipt_sha256
     )
-    with published.open_reader(s3_client=s3_client, timeout=timeout) as source:
+    with published.open_reader(
+        s3_client=s3_client,
+        timeout=timeout,
+        max_range_retries=max_range_retries,
+    ) as source:
         return source.write_archive(
             destination,
             names=names,
