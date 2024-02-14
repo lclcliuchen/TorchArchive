@@ -37,8 +37,9 @@ source, provide `--key-file` and explicitly request `--plaintext-output`.
 tensorizer export-numpy model.tza weight.npy weight
 ```
 
-Set `--max-range-retries` with `list`, `verify`, `unpack`, or `export-numpy` to
-retry interrupted HTTP or S3 requests within the original archive revision.
+Set `--max-range-retries` with `list`, `verify`, `unpack`, `export-numpy`,
+or `repack` to retry interrupted HTTP or S3 requests within the original
+archive revision.
 This budget is per request. Digest and version failures remain terminal.
 
 ```sh

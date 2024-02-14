@@ -87,6 +87,11 @@ omitted. S3 members remain in the index bucket and key prefix. A version ID
 on the index applies to the index alone. Each selected shard gets its own
 pinned ETag and, when available, S3 version ID.
 
+Set `max_range_retries=1` on the remote reader or `--max-range-retries 1` on
+`import-safetensors-index` for one additional attempt at an interrupted
+request. Each attempt uses the admitted revision. A different revision or a
+failed tensor digest is terminal.
+
 ```python
 from tensorizer import RemoteSafetensorsIndexReader
 
@@ -178,7 +183,8 @@ with saved.open_reader() as checkpoint:
 tensorizer inspect-s3-safetensors-receipt model.receipt.json \
   --receipt-sha256 "$TRUSTED_RECEIPT_SHA256"
 tensorizer restore-s3-safetensors model.receipt.json encoder.tza \
-  encoder.weight encoder.bias --receipt-sha256 "$TRUSTED_RECEIPT_SHA256"
+  encoder.weight encoder.bias --receipt-sha256 "$TRUSTED_RECEIPT_SHA256" \
+  --max-range-retries 1
 ```
 
 The inspector works offline. The loader also accepts earlier unversioned
@@ -190,6 +196,8 @@ archive only after all selected payload digests match. Omit tensor names for
 a full restore. Reading through `saved.open_reader().iter_bytes(...)`
 requires exhausting the iterator to complete the tensor digest check. Closing
 an iterator early stops further reads.
+Pass `max_range_retries` to `saved.open_reader()` or to
+`restore_s3_safetensors` for the same per-request budget as the CLI.
 
 A failure before the index write leaves the prior index in place. Completed
 immutable shards can be reused on retry. An incomplete multipart upload is

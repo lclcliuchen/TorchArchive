@@ -129,6 +129,12 @@ tensorizer merge-shards https://storage.example/model.tzm encoder.tza encoder.we
   --http --range-only --manifest-sha256 "$MANIFEST_SHA256"
 ```
 
+Use `max_range_retries` on `RemoteShardedArchiveReader` or `--max-range-retries`
+with `verify-shards`, `merge-shards`, or `split-archive` for an interrupted
+remote request. A retry uses the same pinned manifest or shard revision. A
+whole-shard download retains the earlier downloaded ranges and verifies the
+complete shard before exposing any values.
+
 Distribute the manifest SHA-256 separately from the download URL. For versioned
 S3 publications, use the exact manifest version and its SHA-256 from the
 publication receipt. `merge_sharded_archive` accepts an open remote shard reader
