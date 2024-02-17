@@ -46,6 +46,7 @@ from ._redis import (
     put_verified_redis_archive,
 )
 from ._s3 import S3RangeFile
+from ._stream_region import StreamRegion
 from ._tensor_out import read_into as _read_into
 from ._tensor_out import read_into_many as _read_into_many
 from .format import (
@@ -771,12 +772,46 @@ class ArchiveReader(Mapping):
         )
 
     @classmethod
+    def from_file(
+        cls,
+        file,
+        *,
+        offset=0,
+        length=None,
+        close_file=False,
+        encryption_key=None,
+        max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
+        max_index_bytes=MAX_INDEX_BYTES,
+        expected_index_sha256=None,
+    ):
+        """Open an archive in a seekable binary file or bounded byte region.
+
+        The reader borrows the file by default and restores its original
+        position when closed. Use ``close_file=True`` to transfer ownership.
+        Reserve exclusive access to the underlying cursor while reading.
+        """
+        stream = StreamRegion(file, offset, length, close_file=close_file)
+        try:
+            return cls._from_stream(
+                stream,
+                encryption_key,
+                max_tensor_bytes=max_tensor_bytes,
+                max_index_bytes=max_index_bytes,
+                expected_index_sha256=expected_index_sha256,
+            )
+        except BaseException:
+            with contextlib.suppress(OSError):
+                stream.close()
+            raise
+
+    @classmethod
     def _from_stream(
         cls,
         file,
         encryption_key,
         *,
         max_index_bytes=MAX_INDEX_BYTES,
+        max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
         expected_index_sha256=None,
         prefetch_workers=1,
     ):
@@ -785,7 +820,9 @@ class ArchiveReader(Mapping):
         )
         expected_digest = _index_digest(expected_index_sha256)
         reader = cls.__new__(cls)
-        reader._max_tensor_bytes = DEFAULT_MAX_TENSOR_BYTES
+        reader._max_tensor_bytes = _positive_integer(
+            max_tensor_bytes, "Tensor byte limit"
+        )
         reader._initialize(
             file,
             encryption_key,
@@ -1102,6 +1139,8 @@ class ArchiveReader(Mapping):
             )
         destination = Path(destination)
         local = self._raw_file
+        if isinstance(local, StreamRegion):
+            local = local.source
 
         def check_destination():
             if isinstance(

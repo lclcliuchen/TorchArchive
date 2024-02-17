@@ -1,0 +1,73 @@
+"""A bounded archive cursor over a caller-provided seekable binary file."""
+
+import io
+import os
+
+from ._ranges import RangeFile
+from .format import ArchiveError, _integer
+
+
+class StreamRegion(RangeFile):
+    def __init__(self, source, offset, length, *, close_file):
+        if not isinstance(close_file, bool):
+            raise TypeError("close_file must be a boolean")
+        offset = _integer(offset, "Archive stream offset")
+        if length is not None:
+            length = _integer(length, "Archive stream length")
+        if isinstance(source, io.TextIOBase) or not all(
+            callable(getattr(source, operation, None))
+            for operation in ("read", "seek", "tell")
+        ):
+            raise TypeError("Archive file must be a seekable binary stream")
+        if close_file and not callable(getattr(source, "close", None)):
+            raise TypeError("An owned archive stream must support close")
+        seekable = getattr(source, "seekable", None)
+        if seekable is not None and not seekable():
+            raise ValueError("Archive file must be seekable")
+        initial = source.tell()
+        try:
+            source.seek(0, os.SEEK_END)
+            available = source.tell() - offset
+        finally:
+            source.seek(initial)
+        if available < 0 or (length is not None and length > available):
+            raise ArchiveError("Archive stream region exceeds the input file")
+        size = _integer(
+            available if length is None else length, "Archive stream length"
+        )
+        super().__init__(size)
+        self.source = source
+        self._offset = offset
+        self._initial = initial
+        self._close_file = close_file
+
+    def _read_range(self, start, end):
+        size = end - start + 1
+        self.source.seek(self._offset + start)
+        data = self._read_part(size)
+        if len(data) == size:
+            return data
+        complete = bytearray(data)
+        while len(complete) < size:
+            complete.extend(self._read_part(size - len(complete)))
+        return bytes(complete)
+
+    def _read_part(self, size):
+        data = self.source.read(size)
+        if not isinstance(data, bytes):
+            raise TypeError("Archive stream reads must return bytes")
+        if not data:
+            raise ArchiveError("Truncated archive stream region")
+        if len(data) > size:
+            raise ArchiveError(
+                "Archive stream returned more bytes than requested"
+            )
+        return data
+
+    def close(self):
+        if not self.closed:
+            super().close()
+            if self._close_file:
+                self.source.close()
+            elif not getattr(self.source, "closed", False):
+                self.source.seek(self._initial)

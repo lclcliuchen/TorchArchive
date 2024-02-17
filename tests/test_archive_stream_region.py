@@ -1,0 +1,137 @@
+import io
+
+import numpy as np
+import pytest
+import torch
+
+from tensorizer import (
+    ArchiveError,
+    ArchiveReader,
+    IntegrityError,
+    save_state_dict,
+)
+from tensorizer.archive import CHUNK_BYTES
+
+
+class _ShortInput(io.BytesIO):
+    def __init__(self, data, begin, end):
+        super().__init__(data)
+        self._begin = begin
+        self._end = end
+        self.requested = []
+
+    def read(self, size=-1):
+        start = self.tell()
+        assert self._begin <= start < start + size <= self._end
+        self.requested.append((start, size))
+        return super().read(min(7891, size))
+
+
+def test_archive_reads_a_bounded_region_from_a_borrowed_short_read_stream(
+    tmp_path,
+):
+    path = tmp_path / "archive.tza"
+    value = torch.arange(CHUNK_BYTES + 11, dtype=torch.uint8)
+    save_state_dict({"weight": value, "unused": torch.zeros(17)}, path)
+    payload = path.read_bytes()
+    prefix, suffix = b"container prefix", b"independent trailer"
+    source = _ShortInput(
+        prefix + payload + suffix, len(prefix), len(prefix) + len(payload)
+    )
+    source.seek(4)
+    with ArchiveReader(path) as local:
+        anchor = local.index_sha256
+        untouched = local.info("unused")
+    with ArchiveReader.from_file(
+        source,
+        offset=len(prefix),
+        length=len(payload),
+        max_tensor_bytes=1,
+        expected_index_sha256=anchor,
+    ) as embedded:
+        assert list(embedded) == ["weight", "unused"]
+        assert embedded.index_sha256 == anchor
+        assert all(size <= CHUNK_BYTES for _, size in source.requested)
+        with pytest.raises(ArchiveError, match="materialization limit"):
+            embedded.read("weight")
+        source.requested.clear()
+        output = np.empty(value.shape, dtype=np.uint8)
+        assert embedded.read_numpy_into("weight", output) is output
+        assert max(size for _, size in source.requested) == CHUNK_BYTES
+        untouched_offset = len(prefix) + untouched.offset
+        assert all(
+            start + size <= untouched_offset for start, size in source.requested
+        )
+    assert not source.closed and source.tell() == 4
+    np.testing.assert_array_equal(output, value.numpy())
+
+
+def test_archive_stream_ownership_is_respected_on_success_and_bad_index(
+    tmp_path,
+):
+    path = tmp_path / "archive.tza"
+    save_state_dict({"tensor": torch.tensor(2)}, path)
+    content = path.read_bytes()
+    borrowed = io.BytesIO(content)
+    borrowed.seek(11)
+    with pytest.raises(IntegrityError, match="trusted SHA-256"):
+        ArchiveReader.from_file(borrowed, expected_index_sha256="0" * 64)
+    assert not borrowed.closed and borrowed.tell() == 11
+
+    owned = io.BytesIO(content)
+    with ArchiveReader.from_file(owned, close_file=True) as reader:
+        assert reader["tensor"].item() == 2
+        assert not owned.closed
+    reader.close()
+    assert owned.closed
+
+    rejected = io.BytesIO(content)
+    with pytest.raises(IntegrityError, match="trusted SHA-256"):
+        ArchiveReader.from_file(
+            rejected, close_file=True, expected_index_sha256="1" * 64
+        )
+    assert rejected.closed
+
+
+def test_archive_stream_rejects_bad_regions_and_text_before_payload_reads(
+    tmp_path,
+):
+    path = tmp_path / "archive.tza"
+    save_state_dict({"weight": torch.arange(3)}, path)
+    payload = path.read_bytes()
+    source = io.BytesIO(b"prefix" + payload + b"trailer")
+    source.seek(3)
+    with pytest.raises(ArchiveError, match="exceeds the input file"):
+        ArchiveReader.from_file(source, offset=6, length=len(payload) + 100)
+    assert source.tell() == 3
+    with pytest.raises(ArchiveError, match="Invalid Tensorizer v2 footer"):
+        ArchiveReader.from_file(source, offset=6, length=len(payload) - 3)
+    assert source.tell() == 3
+    with pytest.raises(TypeError, match="binary stream"):
+        ArchiveReader.from_file(io.StringIO("text"))
+
+
+def test_encrypted_archive_can_be_read_inside_a_larger_file(tmp_path):
+    pytest.importorskip("cryptography")
+    path = tmp_path / "weights.tze"
+    key = bytes(range(32))
+    expected = torch.tensor([0.25, -3.125], dtype=torch.bfloat16)
+    save_state_dict({"weight": expected}, path, encryption_key=key)
+    ciphertext = path.read_bytes()
+    source = io.BytesIO(bytes(17) + ciphertext + bytes(7))
+    source.seek(11)
+    with ArchiveReader.from_file(
+        source, offset=17, length=len(ciphertext), encryption_key=key
+    ) as reader:
+        assert reader.read("weight").equal(expected)
+    assert source.tell() == 11 and not source.closed
+
+
+def test_numpy_export_cannot_replace_a_borrowed_archive_file(tmp_path):
+    path = tmp_path / "container.data"
+    save_state_dict({"weight": torch.arange(3)}, path)
+    original = path.read_bytes()
+    with path.open("rb") as source, ArchiveReader.from_file(source) as reader:
+        with pytest.raises(ValueError, match="separate files"):
+            reader.export_numpy_array("weight", path)
+    assert path.read_bytes() == original
