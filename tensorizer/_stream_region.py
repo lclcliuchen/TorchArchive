@@ -64,6 +64,34 @@ class StreamRegion(RangeFile):
             )
         return data
 
+    def readinto(self, buffer):
+        self._check_open()
+        with memoryview(buffer).cast("B") as target:
+            size = min(len(target), max(0, self._size - self._position))
+            if not size:
+                return 0
+            with target[:size] as output:
+                readinto = getattr(self.source, "readinto", None)
+                if self._window is None and callable(readinto):
+                    self.source.seek(self._offset + self._position)
+                    try:
+                        received = readinto(output)
+                    except (io.UnsupportedOperation, NotImplementedError):
+                        pass
+                    else:
+                        if received is not None:
+                            if (
+                                type(received) is not int
+                                or not 0 <= received <= size
+                            ):
+                                raise ArchiveError(
+                                    "Invalid archive stream readinto count"
+                                )
+                            self._position += received
+                        return received
+                output[:] = self.read(size)
+                return size
+
     def close(self):
         if not self.closed:
             super().close()

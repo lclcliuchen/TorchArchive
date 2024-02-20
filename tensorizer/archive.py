@@ -991,7 +991,8 @@ class ArchiveReader(Mapping):
             self._active_payload_read is None
             and info.codec == "raw"
             and isinstance(
-                self._file, (io.FileIO, io.BufferedReader, io.BufferedRandom)
+                self._file,
+                (io.FileIO, io.BufferedReader, io.BufferedRandom, StreamRegion),
             )
         ):
             return partial(

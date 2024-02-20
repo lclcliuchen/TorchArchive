@@ -19,12 +19,25 @@ class _ShortInput(io.BytesIO):
         self._begin = begin
         self._end = end
         self.requested = []
+        self.direct = []
 
     def read(self, size=-1):
         start = self.tell()
         assert self._begin <= start < start + size <= self._end
         self.requested.append((start, size))
         return super().read(min(7891, size))
+
+    def readinto(self, buffer):
+        start, size = self.tell(), len(buffer)
+        assert self._begin <= start < start + size <= self._end
+        self.direct.append((start, size))
+        with buffer[:7891] as output:
+            return super().readinto(output)
+
+
+class _ReadOnlyInput(_ShortInput):
+    def readinto(self, buffer):
+        raise io.UnsupportedOperation("input implements read only")
 
 
 def test_archive_reads_a_bounded_region_from_a_borrowed_short_read_stream(
@@ -57,10 +70,11 @@ def test_archive_reads_a_bounded_region_from_a_borrowed_short_read_stream(
         source.requested.clear()
         output = np.empty(value.shape, dtype=np.uint8)
         assert embedded.read_numpy_into("weight", output) is output
-        assert max(size for _, size in source.requested) == CHUNK_BYTES
+        assert not source.requested
+        assert max(size for _, size in source.direct) == CHUNK_BYTES
         untouched_offset = len(prefix) + untouched.offset
         assert all(
-            start + size <= untouched_offset for start, size in source.requested
+            start + size <= untouched_offset for start, size in source.direct
         )
     assert not source.closed and source.tell() == 4
     np.testing.assert_array_equal(output, value.numpy())
@@ -135,3 +149,39 @@ def test_numpy_export_cannot_replace_a_borrowed_archive_file(tmp_path):
         with pytest.raises(ValueError, match="separate files"):
             reader.export_numpy_array("weight", path)
     assert path.read_bytes() == original
+
+
+def test_batch_stream_region_reuses_coalesced_window_with_readinto(tmp_path):
+    path = tmp_path / "weights.tza"
+    values = {"left": torch.arange(19), "right": torch.arange(21)}
+    save_state_dict(values, path)
+    payload = path.read_bytes()
+    source = _ShortInput(payload, 0, len(payload))
+    targets = {
+        name: np.empty(value.shape, dtype=np.int64)
+        for name, value in values.items()
+    }
+    with ArchiveReader.from_file(source) as reader:
+        source.requested.clear()
+        assert reader.read_numpy_into_many(targets) is targets
+        assert len(source.requested) == 1 and not source.direct
+        assert source.requested[0][1] == sum(
+            value.nbytes for value in values.values()
+        )
+    for name, destination in targets.items():
+        np.testing.assert_array_equal(destination, values[name].numpy())
+
+
+def test_borrowed_archive_falls_back_when_the_source_has_no_readinto(tmp_path):
+    path = tmp_path / "weights.tza"
+    expected = torch.arange(35, dtype=torch.int32)
+    save_state_dict({"weight": expected}, path)
+    payload = path.read_bytes()
+    source = _ReadOnlyInput(payload, 0, len(payload))
+    source.seek(3)
+    with ArchiveReader.from_file(source) as reader:
+        info = reader.info("weight")
+        source.requested.clear()
+        assert reader.read("weight").equal(expected)
+        assert source.requested == [(info.offset, info.nbytes)]
+    assert not source.closed and source.tell() == 3
