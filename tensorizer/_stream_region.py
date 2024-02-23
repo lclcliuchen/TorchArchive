@@ -7,6 +7,15 @@ from ._ranges import RangeFile
 from .format import ArchiveError, _integer
 
 
+def _stream_extent(source):
+    initial = source.tell()
+    try:
+        source.seek(0, os.SEEK_END)
+        return initial, source.tell()
+    finally:
+        source.seek(initial)
+
+
 class StreamRegion(RangeFile):
     def __init__(self, source, offset, length, *, close_file):
         if not isinstance(close_file, bool):
@@ -24,12 +33,8 @@ class StreamRegion(RangeFile):
         seekable = getattr(source, "seekable", None)
         if seekable is not None and not seekable():
             raise ValueError("Archive file must be seekable")
-        initial = source.tell()
-        try:
-            source.seek(0, os.SEEK_END)
-            available = source.tell() - offset
-        finally:
-            source.seek(initial)
+        initial, end = _stream_extent(source)
+        available = end - offset
         if available < 0 or (length is not None and length > available):
             raise ArchiveError("Archive stream region exceeds the input file")
         size = _integer(
@@ -99,3 +104,60 @@ class StreamRegion(RangeFile):
                 self.source.close()
             elif not getattr(self.source, "closed", False):
                 self.source.seek(self._initial)
+
+
+class AppendedArchive:
+    """Write relative archive offsets and discard an incomplete appended suffix."""
+
+    def __init__(self, source):
+        if isinstance(source, io.TextIOBase) or not all(
+            callable(getattr(source, operation, None))
+            for operation in ("write", "flush", "tell", "seek", "truncate")
+        ):
+            raise TypeError(
+                "Archive output must be a seekable binary file that supports truncation"
+            )
+        start, end = _stream_extent(source)
+        if start != end:
+            raise ValueError(
+                "Archive output must be positioned at the end of the file"
+            )
+        self._source = source
+        self._start = _integer(start, "Archive output offset")
+        self._length = 0
+        self.closed = False
+        self.committed = False
+
+    @property
+    def file(self):
+        return self
+
+    def tell(self):
+        if self.closed:
+            raise ValueError("Archive output is closed")
+        return self._length
+
+    def write(self, data):
+        if self.closed:
+            raise ValueError("Archive output is closed")
+        if self._source.tell() != self._start + self._length:
+            raise ArchiveError("Archive output cursor changed during writing")
+        written = self._source.write(data)
+        if type(written) is not int or not 0 <= written <= len(data):
+            raise OSError("Invalid archive output write count")
+        self._length += written
+        return written
+
+    def commit(self):
+        if self._source.tell() != self._start + self._length:
+            raise ArchiveError("Archive output cursor changed during writing")
+        self._source.flush()
+        self.committed = True
+        self.closed = True
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            if not getattr(self._source, "closed", False):
+                self._source.truncate(self._start)
+                self._source.seek(self._start)

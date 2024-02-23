@@ -46,7 +46,7 @@ from ._redis import (
     put_verified_redis_archive,
 )
 from ._s3 import S3RangeFile
-from ._stream_region import StreamRegion
+from ._stream_region import AppendedArchive, StreamRegion
 from ._tensor_out import read_into as _read_into
 from ._tensor_out import read_into_many as _read_into_many
 from .format import (
@@ -475,7 +475,7 @@ def _restore_values(reader, targets, names, *, streaming):
 
 
 class ArchiveWriter:
-    """Write named dense tensors to an atomically published local archive."""
+    """Write named dense tensors to an indexed archive."""
 
     def __init__(
         self,
@@ -485,6 +485,39 @@ class ArchiveWriter:
         state_metadata=None,
         encryption_key=None,
     ):
+        self._initialize(
+            partial(_AtomicFile, path),
+            compression,
+            state_metadata,
+            encryption_key,
+        )
+
+    @classmethod
+    def append_to(
+        cls,
+        file,
+        *,
+        compression="raw",
+        state_metadata=None,
+        encryption_key=None,
+    ):
+        """Append a self-contained archive to a caller-owned binary file.
+
+        The cursor must be at the end of the file. The caller owns the open
+        file and reserves it for the writer until commit or abort.
+        """
+        writer = cls.__new__(cls)
+        writer._initialize(
+            partial(AppendedArchive, file),
+            compression,
+            state_metadata,
+            encryption_key,
+        )
+        return writer
+
+    def _initialize(
+        self, open_output, compression, state_metadata, encryption_key
+    ):
         if compression not in CODECS:
             raise ValueError(f"Compression must be one of {CODECS}")
         # Validate before opening even an empty archive destination.
@@ -492,7 +525,7 @@ class ArchiveWriter:
         self._metadata = copy.deepcopy(state_metadata)
         self._compression = compression
         self._entries = {}
-        self._output = _AtomicFile(path)
+        self._output = open_output()
         self._file = self._output.file
         try:
             if encryption_key is not None:
@@ -660,7 +693,7 @@ class ArchiveWriter:
                 )
 
     def commit(self):
-        """Publish the complete archive, replacing its output path atomically."""
+        """Finalize the complete archive and publish it to the chosen output."""
         if self._output.committed:
             return
         file = self._file
