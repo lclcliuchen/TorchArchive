@@ -51,7 +51,7 @@ tensorizer verify model.tza weight
 | Resume training with shared tensor views and optimizer state | [Structured PyTorch checkpoints](docs/structured-checkpoints.md) |
 | Exchange files with Hugging Face or Tensorizer 2.x | [Safetensors](docs/safetensors.md), [Tensorizer wire checkpoints](docs/tensorizer-wire-checkpoints.md) |
 | Read or reconstruct an incremental checkpoint | [Delta chains](docs/checkpoint-deltas.md) |
-| Understand the wire format or encrypt an archive | [Native layout and encryption](docs/archive-format.md) |
+| Read the wire format, embed a checkpoint, or encrypt an archive | [Native layout and encryption](docs/archive-format.md) |
 | Run commands from a shell | [Command-line workflows](docs/command-line.md) |
 
 Run the [standalone examples](examples/README.md) to exercise CPU restores,

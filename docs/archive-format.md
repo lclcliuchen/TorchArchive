@@ -34,6 +34,36 @@ The `expected_index_sha256` argument is available on `ArchiveReader` and
 index body or reads a tensor payload. Encrypted transports can fetch adjacent
 bytes carried by an authenticated frame while opening the archive.
 
+### Store independent archives in a seekable file
+
+Use `ArchiveWriter.append_to` to add a native archive after an existing file
+prefix. Record the starting byte offset and length of each committed archive.
+`ArchiveReader.from_file` presents the specified region as an independent
+archive. The index offsets are relative to the region, including when an
+encrypted envelope encloses the native index.
+
+```python
+import torch
+from tensorizer import ArchiveReader, ArchiveWriter
+
+with open("checkpoint-container.bin", "w+b") as container:
+    container.write(b"checkpoint container\n")
+    offset = container.tell()
+    with ArchiveWriter.append_to(container) as writer:
+        writer.add("weight", torch.arange(16, dtype=torch.float32))
+    length = container.tell() - offset
+    with ArchiveReader.from_file(container, offset=offset, length=length) as archive:
+        weight = archive["weight"]
+```
+
+Appending requires a writable binary file positioned at its end and able to
+truncate. An aborted append truncates its incomplete suffix. A borrowed reader
+leaves the file open and restores its cursor on close. Pass `close_file=True`
+to transfer ownership to a reader. Supply `length` whenever another region
+follows the archive and keep the underlying cursor exclusively available until
+the writer or reader closes. The [embedded archive example](../examples/embedded_archive.py)
+checks append recovery and restores two independent model states.
+
 ### Encrypted framing
 
 Encrypted archives start with the 8-byte magic `TZE1\r\n\x1a\n` and a 32-byte random

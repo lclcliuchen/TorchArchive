@@ -170,3 +170,14 @@ It also exports a standalone `.npy` file, attempts to replace it with a
 damaged input, and opens the preserved array with NumPy's standard reader.
 The exported array is imported into a new archive using the original tensor
 digest, and its values are compared exactly.
+
+## Append and restore independent archives in one file
+
+```sh
+python examples/embedded_archive.py
+```
+
+The script appends two model states to one container and retains their offsets
+and lengths. A failed third append preserves both archives. It restores each
+model from its recorded region, compares forward outputs and checks that the
+borrowed file remains open at its original cursor position.
