@@ -3,6 +3,7 @@
 import io
 import os
 
+from ._prefetch import LocalSnapshot
 from ._ranges import RangeFile
 from .format import ArchiveError, _integer
 
@@ -45,6 +46,16 @@ class StreamRegion(RangeFile):
         self._offset = offset
         self._initial = initial
         self._close_file = close_file
+
+    def snapshot(self):
+        source = self.source
+        if type(source) in (io.BufferedReader, io.BufferedRandom):
+            source = source.raw
+        if type(source) is not io.FileIO:
+            raise ArchiveError(
+                "Archive region prefetch requires a regular file descriptor"
+            )
+        return LocalSnapshot(source, offset=self._offset, length=self._size)
 
     def _read_range(self, start, end):
         size = end - start + 1

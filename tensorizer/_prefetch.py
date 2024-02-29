@@ -20,15 +20,22 @@ def _file_revision(info):
 class LocalSnapshot:
     """Borrow an open file descriptor and use positional reads on that inode."""
 
-    def __init__(self, file):
+    def __init__(self, file, *, offset=0, length=None):
         if not hasattr(os, "pread"):
             raise ArchiveError("Local prefetch requires POSIX positional reads")
         self._descriptor = file.fileno()
         info = os.fstat(self._descriptor)
         if not stat.S_ISREG(info.st_mode):
             raise ArchiveError("Local prefetch requires a regular archive file")
+        if length is None:
+            length = info.st_size - offset
+        if not 0 <= offset <= offset + length <= info.st_size:
+            raise IntegrityError(
+                "Archive region exceeds the opened file snapshot"
+            )
         self._revision = _file_revision(info)
-        self._size = info.st_size
+        self._offset = offset
+        self._size = length
 
     def fork(self):
         return _LocalCursor(self)
@@ -36,10 +43,11 @@ class LocalSnapshot:
     def readinto(self, start, buffer):
         if _file_revision(os.fstat(self._descriptor)) != self._revision:
             raise IntegrityError("Local archive changed since it was opened")
+        offset = self._offset + start
         if hasattr(os, "preadv"):
-            size = os.preadv(self._descriptor, [buffer], start)
+            size = os.preadv(self._descriptor, [buffer], offset)
         else:
-            data = os.pread(self._descriptor, len(buffer), start)
+            data = os.pread(self._descriptor, len(buffer), offset)
             size = len(data)
             buffer[:size] = data
         if _file_revision(os.fstat(self._descriptor)) != self._revision:
@@ -50,7 +58,7 @@ class LocalSnapshot:
         if _file_revision(os.fstat(self._descriptor)) != self._revision:
             raise IntegrityError("Local archive changed since it was opened")
         length = end - start + 1
-        data = os.pread(self._descriptor, length, start)
+        data = os.pread(self._descriptor, length, self._offset + start)
         if _file_revision(os.fstat(self._descriptor)) != self._revision:
             raise IntegrityError("Local archive changed since it was opened")
         if len(data) != length:

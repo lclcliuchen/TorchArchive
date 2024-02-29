@@ -121,6 +121,14 @@ def _archive_read_limits(prefetch_workers, max_index_bytes):
     return workers, index_bytes
 
 
+def _snapshot_fork(file):
+    if isinstance(file, _REMOTE_RANGE_FILES):
+        return file.fork
+    if isinstance(file, StreamRegion):
+        return file.snapshot().fork
+    return LocalSnapshot(file).fork
+
+
 class _AtomicFile:
     def __init__(self, path):
         self.path = Path(path)
@@ -816,6 +824,7 @@ class ArchiveReader(Mapping):
         max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
         max_index_bytes=MAX_INDEX_BYTES,
         expected_index_sha256=None,
+        prefetch_workers=1,
     ):
         """Open an archive in a seekable binary file or bounded byte region.
 
@@ -831,6 +840,7 @@ class ArchiveReader(Mapping):
                 max_tensor_bytes=max_tensor_bytes,
                 max_index_bytes=max_index_bytes,
                 expected_index_sha256=expected_index_sha256,
+                prefetch_workers=prefetch_workers,
             )
         except BaseException:
             with contextlib.suppress(OSError):
@@ -883,11 +893,7 @@ class ArchiveReader(Mapping):
         self._tensor_streams = set()
         try:
             if prefetch_workers > 1:
-                self._prefetch_fork = (
-                    file.fork
-                    if isinstance(file, _REMOTE_RANGE_FILES)
-                    else LocalSnapshot(file).fork
-                )
+                self._prefetch_fork = _snapshot_fork(file)
             if encryption_key is not None:
                 self._file = _encrypted_archive().EncryptedReader(
                     self._file, encryption_key
@@ -1390,10 +1396,11 @@ class ArchiveReader(Mapping):
         if isinstance(file, _REMOTE_RANGE_FILES):
             fork = file.fork
         elif hasattr(os, "pread") and isinstance(
-            file, (io.FileIO, io.BufferedReader, io.BufferedRandom)
+            file,
+            (io.FileIO, io.BufferedReader, io.BufferedRandom, StreamRegion),
         ):
             try:
-                fork = LocalSnapshot(file).fork
+                fork = _snapshot_fork(file)
             except (ArchiveError, io.UnsupportedOperation):
                 return None
         else:

@@ -1,4 +1,7 @@
+import gzip
 import io
+import os
+import threading
 
 import numpy as np
 import pytest
@@ -185,3 +188,93 @@ def test_borrowed_archive_falls_back_when_the_source_has_no_readinto(tmp_path):
         assert reader.read("weight").equal(expected)
         assert source.requested == [(info.offset, info.nbytes)]
     assert not source.closed and source.tell() == 3
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "pread"), reason="positional reads unavailable"
+)
+def test_file_region_prefetches_from_two_independent_bounded_cursors(
+    tmp_path, monkeypatch
+):
+    path, container = tmp_path / "archive.tza", tmp_path / "embedded.data"
+    tensors = {
+        "left": torch.arange(CHUNK_BYTES + 31, dtype=torch.uint8),
+        "right": torch.arange(CHUNK_BYTES + 15, dtype=torch.uint8) + 7,
+    }
+    save_state_dict(tensors, path)
+    prefix, suffix = b"other data before", b"other data after"
+    content = path.read_bytes()
+    container.write_bytes(prefix + content + suffix)
+    arrivals = threading.Barrier(2)
+    lock = threading.Lock()
+    calls = []
+    pread = os.pread
+
+    def traced(descriptor, count, offset):
+        assert (
+            len(prefix) <= offset < offset + count <= len(prefix) + len(content)
+        )
+        with lock:
+            wait = len(calls) < 2
+            calls.append((count, offset, threading.current_thread().name))
+        if wait:
+            arrivals.wait(timeout=5)
+        return pread(descriptor, count, offset)
+
+    monkeypatch.setattr(os, "pread", traced)
+    with container.open("rb") as file:
+        file.seek(3)
+        with ArchiveReader.from_file(
+            file, offset=len(prefix), length=len(content), prefetch_workers=2
+        ) as reader:
+            actual = reader.load_state_dict()
+        assert file.tell() == 3 and not file.closed
+    assert len({thread for _, _, thread in calls}) == 2
+    assert max(count for count, _, _ in calls) == CHUNK_BYTES
+    assert sum(count for count, _, _ in calls) == sum(
+        value.nbytes for value in tensors.values()
+    )
+    assert all(actual[name].equal(value) for name, value in tensors.items())
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "pread"), reason="positional reads unavailable"
+)
+def test_encrypted_file_region_prefetch_and_unsupported_memory_buffer(tmp_path):
+    pytest.importorskip("cryptography")
+    path, container = tmp_path / "archive.tze", tmp_path / "embedded.data"
+    key = bytes(range(32))
+    expected = torch.arange(300_000, dtype=torch.uint8)
+    save_state_dict({"weight": expected}, path, encryption_key=key)
+    content = path.read_bytes()
+    prefix = b"prefix"
+    container.write_bytes(prefix + content + b"suffix")
+    with container.open("rb") as file:
+        with ArchiveReader.from_file(
+            file,
+            offset=len(prefix),
+            length=len(content),
+            encryption_key=key,
+            prefetch_workers=2,
+        ) as reader:
+            assert reader.load_state_dict()["weight"].equal(expected)
+    memory = io.BytesIO(content)
+    memory.seek(2)
+    with pytest.raises(
+        ArchiveError, match="requires a regular file descriptor"
+    ):
+        ArchiveReader.from_file(memory, prefetch_workers=2, encryption_key=key)
+    assert not memory.closed and memory.tell() == 2
+
+
+def test_transformed_seekable_file_uses_its_binary_stream_view(tmp_path):
+    archive, compressed = tmp_path / "archive.tza", tmp_path / "archive.gz"
+    weights = torch.arange(27)
+    save_state_dict({"weight": weights}, archive)
+    with gzip.open(compressed, "wb") as target:
+        target.write(archive.read_bytes())
+    with gzip.open(compressed, "rb") as source:
+        source.seek(4)
+        with ArchiveReader.from_file(source) as reader:
+            assert dict(reader.iter_tensors())["weight"].equal(weights)
+        assert source.tell() == 4
