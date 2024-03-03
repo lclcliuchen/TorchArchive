@@ -64,6 +64,11 @@ follows the archive and keep the underlying cursor exclusively available until
 the writer or reader closes. The [embedded archive example](../examples/embedded_archive.py)
 checks append recovery and restores two independent model states.
 
+On POSIX systems, `ArchiveReader.from_file(..., prefetch_workers=2)` can use
+independent positional reads on an ordinary regular binary file. Each worker
+stays inside the supplied region. Seekable wrappers such as `gzip.GzipFile`
+use their own sequential `seek` and `read` behavior.
+
 ### Encrypted framing
 
 Encrypted archives start with the 8-byte magic `TZE1\r\n\x1a\n` and a 32-byte random
