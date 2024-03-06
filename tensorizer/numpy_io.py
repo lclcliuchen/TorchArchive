@@ -1,4 +1,4 @@
-"""Import contiguous NumPy tensor files without materializing their arrays."""
+"""Stream NumPy arrays and files into native tensor encoding."""
 
 import io
 from contextlib import closing
@@ -94,6 +94,43 @@ def _native_dtype(dtype, opaque_dtype):
     ):
         raise ArchiveError("Opaque NumPy items require a matching native dtype")
     return opaque_dtype, 1
+
+
+def _numpy_array(array, opaque_dtype):
+    import numpy as np
+
+    if not isinstance(array, np.ndarray):
+        raise TypeError("Archive input must be a NumPy array")
+    array = np.asarray(array)
+    dtype, swap_lane = _native_dtype(array.dtype, opaque_dtype)
+    wire_dtype = array.dtype.newbyteorder("<") if swap_lane > 1 else array.dtype
+    return array, dtype, wire_dtype
+
+
+def _numpy_array_chunks(array, wire_dtype):
+    import numpy as np
+
+    if array.flags.c_contiguous and array.dtype == wire_dtype:
+        yield array.reshape(-1).view(np.uint8)
+        return
+
+    count = CHUNK_BYTES // wire_dtype.itemsize
+    with np.nditer(
+        array,
+        flags=("buffered", "external_loop", "zerosize_ok"),
+        op_flags=("readonly",),
+        op_dtypes=(wire_dtype,),
+        buffersize=count,
+        order="C",
+        casting="equiv",
+    ) as ordered:
+        for block in ordered:
+            for start in range(0, block.size, count):
+                values = block[start : start + count]
+                if values.flags.c_contiguous:
+                    yield values.view(np.uint8)
+                else:
+                    yield values.tobytes()
 
 
 def import_numpy_array(

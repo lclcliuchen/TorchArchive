@@ -589,6 +589,27 @@ class ArchiveWriter:
             )
         return entry
 
+    def add_numpy(
+        self, name, array, *, opaque_dtype=None, expected_sha256=None
+    ):
+        """Append a NumPy array in logical C order with bounded conversion buffers.
+
+        Keep the array and its backing storage stable until the append finishes.
+        """
+        from .numpy_io import _numpy_array, _numpy_array_chunks
+
+        values, dtype, wire_dtype = _numpy_array(array, opaque_dtype)
+        with contextlib.closing(
+            _numpy_array_chunks(values, wire_dtype)
+        ) as chunks:
+            return self.add_bytes(
+                name,
+                dtype,
+                values.shape,
+                chunks,
+                expected_sha256=expected_sha256,
+            )
+
     def add_bytes(self, name, dtype, shape, chunks, *, expected_sha256=None):
         """Append contiguous little-endian tensor bytes from an iterable of buffers."""
         self._check_entry(name)
