@@ -181,3 +181,13 @@ The script appends two model states to one container and retains their offsets
 and lengths. A failed third append preserves both archives. It restores each
 model from its recorded region, compares forward outputs and checks that the
 borrowed file remains open at its original cursor position.
+
+## Write an archive from a strided NumPy memory map
+
+```sh
+python examples/strided_numpy_checkpoint.py
+```
+
+The script saves a transposed, reversed view of a big-endian memory map in
+logical row-major order. It checks that a wrong payload digest leaves the
+prior archive intact, then restores the original values into a second map.

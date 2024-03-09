@@ -42,6 +42,27 @@ with a version counter use the worker pool, including strided views. Keep the st
 saving. Entries stay in state-dictionary order, and the writer finishes any
 authenticated framing before replacing the destination.
 
+### Save NumPy arrays directly
+
+Use `ArchiveWriter.add_numpy` with an existing NumPy array or memory map.
+It stores tensor values in logical row-major order and converts byte order
+in bounded blocks. A reversed or transposed view can be written directly.
+Keep the input array and its backing storage stable for the duration of the
+write. For fixed-width void arrays, specify `opaque_dtype` and supply the
+canonical little-endian bytes of the named dtype.
+
+```python
+import numpy as np
+from tensorizer import ArchiveWriter
+
+weights = np.load("weights.npy", mmap_mode="r", allow_pickle=False)
+with ArchiveWriter("weights.tza") as archive:
+    archive.add_numpy("weight", weights.T)
+```
+
+The [strided NumPy example](../examples/strided_numpy_checkpoint.py) writes a
+big-endian map, retries after a digest failure, and checks the restored values.
+
 ### Limit state dictionary allocations
 
 Pass `max_selection_bytes` to `ArchiveReader.load_state_dict` to cap the
