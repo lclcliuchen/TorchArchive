@@ -1,0 +1,155 @@
+import hashlib
+import io
+import os
+import threading
+
+import numpy as np
+import pytest
+import torch
+
+from tensorizer import ArchiveError, ArchiveReader, IntegrityError
+from tensorizer import archive as native
+from tensorizer import save_state_dict
+from tensorizer.archive import CHUNK_BYTES
+
+
+class _BlockingInput:
+    def __init__(self, body):
+        self.body = body
+        self.position = 0
+        self.requested = []
+        self.closed = False
+
+    def read(self, size):
+        self.requested.append(size)
+        block = self.body[self.position : self.position + min(size, 31)]
+        self.position += len(block)
+        return block
+
+    def close(self):
+        self.closed = True
+
+
+def test_nonseekable_os_pipe_recovers_verified_mapped_output(tmp_path):
+    path = tmp_path / "weights.tza"
+    value = torch.arange(CHUNK_BYTES + 127, dtype=torch.uint8)
+    save_state_dict({"weight": value}, path)
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    read_end, write_end = os.pipe()
+    source = os.fdopen(read_end, "rb", buffering=0)
+    failures = []
+
+    def send():
+        try:
+            with os.fdopen(write_end, "wb") as file:
+                for start in range(0, len(raw), 3777):
+                    file.write(raw[start : start + 3777])
+        except OSError as error:
+            failures.append(error)
+
+    producer = threading.Thread(target=send)
+    producer.start()
+    try:
+        assert not source.seekable()
+        with ArchiveReader.from_stream(
+            source,
+            max_archive_bytes=len(raw),
+            expected_archive_sha256=digest,
+            max_tensor_bytes=1,
+            spool_dir=tmp_path,
+        ) as reader:
+            scratch = reader._raw_file
+            assert not scratch.closed
+            mapped = np.lib.format.open_memmap(
+                tmp_path / "mapped.npy",
+                mode="w+",
+                shape=value.shape,
+                dtype=np.uint8,
+            )
+            assert reader.read_numpy_into("weight", mapped) is mapped
+            np.testing.assert_array_equal(mapped, value.numpy())
+        assert scratch.closed and not source.closed
+    finally:
+        source.close()
+        producer.join(timeout=5)
+    assert not producer.is_alive() and not failures
+
+
+def test_stream_limit_never_consumes_more_than_one_extra_byte_and_closes_scratch(
+    tmp_path, monkeypatch
+):
+    body = b"outside the region" * 300
+    limit = len(body) - 19
+    source = _BlockingInput(body)
+    temporary = native.tempfile.TemporaryFile
+    opened = []
+
+    def observe(*args, **kwargs):
+        file = temporary(*args, **kwargs)
+        opened.append(file)
+        return file
+
+    monkeypatch.setattr(native.tempfile, "TemporaryFile", observe)
+    with pytest.raises(ArchiveError, match=rf"{limit}-byte limit"):
+        ArchiveReader.from_stream(
+            source, max_archive_bytes=limit, spool_dir=tmp_path
+        )
+    assert source.position == limit + 1 and not source.closed
+    assert max(source.requested) <= CHUNK_BYTES
+    assert len(opened) == 1 and opened[0].closed
+
+
+def test_nonseekable_encryption_checks_physical_and_logical_digests(tmp_path):
+    pytest.importorskip("cryptography")
+    plain, encrypted = tmp_path / "weights.tza", tmp_path / "weights.tze"
+    expected = torch.tensor([2, -7], dtype=torch.int32)
+    key = bytes(range(32))
+    save_state_dict({"weight": expected}, plain)
+    save_state_dict({"weight": expected}, encrypted, encryption_key=key)
+    with ArchiveReader(plain) as reader:
+        index_digest = reader.index_sha256
+    value = encrypted.read_bytes()
+    physical = hashlib.sha256(value).hexdigest()
+    source = _BlockingInput(value)
+    with ArchiveReader.from_stream(
+        source,
+        max_archive_bytes=len(value),
+        close_stream=True,
+        encryption_key=key,
+        expected_archive_sha256=physical,
+        expected_index_sha256=index_digest,
+    ) as reader:
+        assert source.closed and reader["weight"].equal(expected)
+    wrong = _BlockingInput(value)
+    with pytest.raises(
+        IntegrityError, match="archive stream SHA-256|Archive stream SHA-256"
+    ):
+        ArchiveReader.from_stream(
+            wrong,
+            max_archive_bytes=len(value),
+            close_stream=True,
+            encryption_key=key,
+            expected_archive_sha256="0" * 64,
+        )
+    assert wrong.closed
+
+
+def test_nonseekable_stream_truncation_and_bad_configuration_are_safe(tmp_path):
+    path = tmp_path / "values.tza"
+    save_state_dict({"weight": torch.arange(6)}, path)
+    raw = path.read_bytes()
+    invalid = _BlockingInput(raw)
+    with pytest.raises(ValueError, match="SHA-256"):
+        ArchiveReader.from_stream(
+            invalid, max_archive_bytes=len(raw), expected_index_sha256="invalid"
+        )
+    assert not invalid.requested
+    with pytest.raises(TypeError, match="blocking binary stream"):
+        ArchiveReader.from_stream(io.StringIO("text"), max_archive_bytes=50)
+    truncated = _BlockingInput(raw[:-5])
+    with pytest.raises(ArchiveError, match="footer"):
+        ArchiveReader.from_stream(
+            truncated, max_archive_bytes=len(raw), close_stream=True
+        )
+    assert truncated.closed

@@ -93,7 +93,7 @@ def _positive_integer(value, label):
     return value
 
 
-def _index_digest(value):
+def _hex_digest(value, label):
     if value is None:
         return None
     if (
@@ -102,9 +102,13 @@ def _index_digest(value):
         or any(digit not in "0123456789abcdefABCDEF" for digit in value)
     ):
         raise ValueError(
-            "Expected archive index SHA-256 must be a 64-digit hexadecimal string"
+            f"Expected {label} SHA-256 must be a 64-digit hexadecimal string"
         )
     return bytes.fromhex(value)
+
+
+def _index_digest(value):
+    return _hex_digest(value, "archive index")
 
 
 def _archive_read_limits(prefetch_workers, max_index_bytes):
@@ -169,6 +173,32 @@ class _AtomicFile:
 def _write(file, data):
     if file.write(data) != len(data):
         raise OSError("Short write while saving Tensorizer archive")
+
+
+def _spool_archive_stream(source, destination, limit, expected_digest):
+    digest = hashlib.sha256() if expected_digest is not None else None
+    remaining = limit
+    while True:
+        size = min(CHUNK_BYTES, remaining + 1)
+        block = source.read(size)
+        if not isinstance(block, bytes):
+            raise TypeError("Archive stream reads must return bytes")
+        if not block:
+            break
+        if len(block) > size:
+            raise ArchiveError(
+                "Archive stream returned more bytes than requested"
+            )
+        if len(block) > remaining:
+            raise ArchiveError(f"Archive stream exceeds its {limit}-byte limit")
+        _write(destination, block)
+        remaining -= len(block)
+        if digest is not None:
+            digest.update(block)
+    if digest is not None and digest.digest() != expected_digest:
+        raise IntegrityError(
+            "Archive stream SHA-256 does not match the expected digest"
+        )
 
 
 def _separate_paths(source, destination):
@@ -867,6 +897,70 @@ class ArchiveReader(Mapping):
             with contextlib.suppress(OSError):
                 stream.close()
             raise
+
+    @classmethod
+    def from_stream(
+        cls,
+        stream,
+        *,
+        max_archive_bytes,
+        spool_dir=None,
+        close_stream=False,
+        encryption_key=None,
+        max_tensor_bytes=DEFAULT_MAX_TENSOR_BYTES,
+        max_index_bytes=MAX_INDEX_BYTES,
+        expected_index_sha256=None,
+        expected_archive_sha256=None,
+        prefetch_workers=1,
+    ):
+        """Spool a blocking binary stream up to a physical byte limit.
+
+        The reader owns temporary storage and the caller retains the input
+        stream unless ``close_stream=True``. The optional archive SHA-256
+        covers the incoming bytes, including any encryption envelope.
+        """
+        limit = _positive_integer(
+            max_archive_bytes, "Archive stream byte limit"
+        )
+        if limit > MAX_OFFSET:
+            raise ValueError(
+                "Archive stream byte limit exceeds the signed file length limit"
+            )
+        if not isinstance(close_stream, bool):
+            raise TypeError("close_stream must be a boolean")
+        if isinstance(stream, io.TextIOBase) or not callable(
+            getattr(stream, "read", None)
+        ):
+            raise TypeError("Archive input must be a blocking binary stream")
+        if close_stream and not callable(getattr(stream, "close", None)):
+            raise TypeError("An owned archive stream must support close")
+        prefetch_workers, max_index_bytes = _archive_read_limits(
+            prefetch_workers, max_index_bytes
+        )
+        max_tensor_bytes = _positive_integer(
+            max_tensor_bytes, "Tensor byte limit"
+        )
+        _index_digest(expected_index_sha256)
+        expected = _hex_digest(expected_archive_sha256, "archive stream")
+
+        with contextlib.ExitStack() as resources:
+            temporary = resources.enter_context(
+                tempfile.TemporaryFile(mode="w+b", dir=spool_dir)
+            )
+            with contextlib.ExitStack() as input_scope:
+                if close_stream:
+                    input_scope.callback(stream.close)
+                _spool_archive_stream(stream, temporary, limit, expected)
+            reader = cls._from_stream(
+                temporary,
+                encryption_key,
+                max_index_bytes=max_index_bytes,
+                max_tensor_bytes=max_tensor_bytes,
+                expected_index_sha256=expected_index_sha256,
+                prefetch_workers=prefetch_workers,
+            )
+            resources.pop_all()
+            return reader
 
     @classmethod
     def _from_stream(
