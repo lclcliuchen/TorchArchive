@@ -175,15 +175,19 @@ def _write(file, data):
         raise OSError("Short write while saving Tensorizer archive")
 
 
-def _spool_archive_stream(source, destination, limit, expected_digest):
+def _spool_archive_stream(source, destination, limit, length, expected_digest):
     digest = hashlib.sha256() if expected_digest is not None else None
-    remaining = limit
-    while True:
-        size = min(CHUNK_BYTES, remaining + 1)
+    remaining = limit if length is None else length
+    while remaining or length is None:
+        size = min(CHUNK_BYTES, remaining + (length is None))
         block = source.read(size)
         if not isinstance(block, bytes):
             raise TypeError("Archive stream reads must return bytes")
         if not block:
+            if length is not None:
+                raise ArchiveError(
+                    f"Truncated archive stream with {remaining} bytes left in the frame"
+                )
             break
         if len(block) > size:
             raise ArchiveError(
@@ -903,7 +907,8 @@ class ArchiveReader(Mapping):
         cls,
         stream,
         *,
-        max_archive_bytes,
+        max_archive_bytes=None,
+        length=None,
         spool_dir=None,
         close_stream=False,
         encryption_key=None,
@@ -917,15 +922,27 @@ class ArchiveReader(Mapping):
 
         The reader owns temporary storage and the caller retains the input
         stream unless ``close_stream=True``. The optional archive SHA-256
-        covers the incoming bytes, including any encryption envelope.
+        covers the incoming bytes, including any encryption envelope. A known
+        ``length`` reads exactly one frame and leaves subsequent bytes unread.
         """
-        limit = _positive_integer(
-            max_archive_bytes, "Archive stream byte limit"
-        )
+        if length is not None:
+            length = _positive_integer(length, "Archive stream length")
+        if max_archive_bytes is None:
+            if length is None:
+                raise ValueError(
+                    "Supply an archive stream byte limit or an exact length"
+                )
+            limit = length
+        else:
+            limit = _positive_integer(
+                max_archive_bytes, "Archive stream byte limit"
+            )
         if limit > MAX_OFFSET:
             raise ValueError(
                 "Archive stream byte limit exceeds the signed file length limit"
             )
+        if length is not None and length > limit:
+            raise ArchiveError("Archive stream length exceeds its byte limit")
         if not isinstance(close_stream, bool):
             raise TypeError("close_stream must be a boolean")
         if isinstance(stream, io.TextIOBase) or not callable(
@@ -950,7 +967,9 @@ class ArchiveReader(Mapping):
             with contextlib.ExitStack() as input_scope:
                 if close_stream:
                     input_scope.callback(stream.close)
-                _spool_archive_stream(stream, temporary, limit, expected)
+                _spool_archive_stream(
+                    stream, temporary, limit, length, expected
+                )
             reader = cls._from_stream(
                 temporary,
                 encryption_key,

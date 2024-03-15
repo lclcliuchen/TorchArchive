@@ -153,3 +153,54 @@ def test_nonseekable_stream_truncation_and_bad_configuration_are_safe(tmp_path):
             truncated, max_archive_bytes=len(raw), close_stream=True
         )
     assert truncated.closed
+
+
+def test_nonseekable_exact_frames_leave_the_following_archive_unread(tmp_path):
+    first, second = tmp_path / "first.tza", tmp_path / "second.tza"
+    save_state_dict({"first": torch.arange(7)}, first)
+    save_state_dict({"second": torch.arange(5) + 21}, second)
+    left, right = first.read_bytes(), second.read_bytes()
+    source = _BlockingInput(left + right + b"trailer")
+    with ArchiveReader.from_stream(
+        source,
+        length=len(left),
+        expected_archive_sha256=hashlib.sha256(left).hexdigest(),
+    ) as archive:
+        assert archive["first"].equal(torch.arange(7))
+    assert source.position == len(left) and not source.closed
+    with ArchiveReader.from_stream(
+        source,
+        length=len(right),
+        max_archive_bytes=2 * len(right),
+        expected_archive_sha256=hashlib.sha256(right).hexdigest(),
+    ) as archive:
+        assert archive["second"].equal(torch.arange(5) + 21)
+    assert source.position == len(left) + len(right)
+    assert source.read(7) == b"trailer"
+
+
+def test_nonseekable_exact_frame_is_checked_before_read_and_on_early_eof(
+    tmp_path,
+):
+    archive = tmp_path / "example.tza"
+    save_state_dict({"weights": torch.arange(15)}, archive)
+    wire = archive.read_bytes()
+    source = _BlockingInput(wire)
+    with pytest.raises(ArchiveError, match="length exceeds its byte limit"):
+        ArchiveReader.from_stream(
+            source, length=len(wire), max_archive_bytes=len(wire) - 1
+        )
+    assert not source.requested
+    with pytest.raises(
+        ValueError,
+        match="Supply an archive stream byte limit or an exact length",
+    ):
+        ArchiveReader.from_stream(source)
+    assert not source.requested
+    with pytest.raises(
+        ArchiveError, match="Truncated archive stream with 3 bytes"
+    ):
+        ArchiveReader.from_stream(
+            source, length=len(wire) + 3, close_stream=True
+        )
+    assert source.closed and source.position == len(wire)
