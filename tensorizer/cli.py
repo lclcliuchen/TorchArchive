@@ -5,6 +5,7 @@ import json
 import os
 import pickle
 import secrets
+import sys
 from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
@@ -62,16 +63,33 @@ def _keygen(args):
 
 
 def _reader(args, *, output=None):
+    options = {
+        "encryption_key": _key_file(args.key_file, output=output),
+        "prefetch_workers": getattr(args, "prefetch_workers", 1),
+        "expected_index_sha256": args.expected_index_sha256,
+    }
+    stream_options = {
+        "max_archive_bytes": args.max_stream_bytes,
+        "length": args.stream_bytes,
+        "spool_dir": args.spool_dir,
+        "expected_archive_sha256": args.stream_sha256,
+    }
+    if args.archive == "-":
+        if args.http or args.s3 or args.redis or args.max_range_retries:
+            raise ValueError("Standard input is a local archive stream")
+        return ArchiveReader.from_stream(
+            sys.stdin.buffer, **stream_options, **options
+        )
+    if any(value is not None for value in stream_options.values()):
+        raise ValueError("Stream options require '-' as the archive source")
     return ArchiveReader(
         args.archive,
         http=args.http,
         s3=args.s3,
         redis=args.redis,
         timeout=args.timeout,
-        encryption_key=_key_file(args.key_file, output=output),
-        prefetch_workers=getattr(args, "prefetch_workers", 1),
-        expected_index_sha256=getattr(args, "expected_index_sha256", None),
-        max_range_retries=getattr(args, "max_range_retries", 0),
+        max_range_retries=args.max_range_retries,
+        **options,
     )
 
 
@@ -203,7 +221,7 @@ def _verify(args):
 
 
 def _unpack(args):
-    if not (args.http or args.s3 or args.redis):
+    if args.archive != "-" and not (args.http or args.s3 or args.redis):
         _separate_paths(Path(args.archive), args.destination)
     with _reader(args, output=args.destination) as reader:
         state = reader.load_state_dict(
@@ -215,7 +233,7 @@ def _unpack(args):
 
 
 def _export_numpy(args):
-    if not (args.http or args.s3 or args.redis):
+    if args.archive != "-" and not (args.http or args.s3 or args.redis):
         _separate_paths(Path(args.archive), args.destination)
     with _reader(args, output=args.destination) as reader:
         reader.export_numpy_array(
@@ -446,6 +464,28 @@ def _range_retry_option(parser):
         default=0,
         metavar="COUNT",
         help="retry interrupted HTTP or S3 requests up to this count",
+    )
+
+
+def _archive_stream_options(parser):
+    options = parser.add_argument_group(
+        "standard input", "Use '-' as the archive source."
+    )
+    options.add_argument(
+        "--max-stream-bytes",
+        type=int,
+        help="maximum physical bytes read from standard input",
+    )
+    options.add_argument(
+        "--stream-bytes",
+        type=int,
+        help="exact length of one archive frame on standard input",
+    )
+    options.add_argument(
+        "--spool-dir", type=Path, help="directory for private stream scratch"
+    )
+    options.add_argument(
+        "--stream-sha256", help="trusted SHA-256 of the input archive bytes"
     )
 
 
@@ -1598,6 +1638,7 @@ def main(argv=None):
             help="require this trusted SHA-256 digest of the native archive index",
         )
         _range_retry_option(command)
+        _archive_stream_options(command)
 
     torch_import = commands.add_parser(
         "import-torch-checkpoint",
