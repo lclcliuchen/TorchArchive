@@ -26,6 +26,16 @@ replacing the output file.
 tensorizer unpack model.tza weights.pt weight bias --max-selection-bytes 25165824
 ```
 
+Use `-` as the source for `list`, `verify`, `unpack`, or `export-numpy` to
+read from standard input into private scratch. Set `--max-stream-bytes` for
+an input ending at EOF or `--stream-bytes` to consume one exact frame. Set
+`--stream-sha256` to check the physical input and `--spool-dir` to choose a
+scratch directory.
+
+```sh
+cat model.tza | tensorizer verify - weight --max-stream-bytes 10485760
+```
+
 Use `export-numpy` to write a single named tensor to a standard `.npy` file.
 The command verifies the selected data in bounded chunks and replaces the
 destination only after the payload passes verification. It accepts a trusted

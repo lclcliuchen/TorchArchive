@@ -69,6 +69,21 @@ independent positional reads on an ordinary regular binary file. Each worker
 stays inside the supplied region. Seekable wrappers such as `gzip.GzipFile`
 use their own sequential `seek` and `read` behavior.
 
+### Receive a native archive on a nonseekable stream
+
+Use `ArchiveReader.from_stream` for a blocking binary stream such as a pipe.
+Native indexes sit at the end of the archive, so the reader first spools
+bounded chunks into a private temporary file. Supply `max_archive_bytes` for
+an input ending at EOF, or `length` to read exactly one frame and leave later
+bytes available. Set `spool_dir` to choose the scratch filesystem. Closing the
+reader releases its scratch file. The caller retains the source unless it
+passes `close_stream=True`.
+
+`expected_archive_sha256` checks the entire physical frame, which includes
+the encryption envelope when present. `expected_index_sha256` checks the
+embedded archive index. The [pipe example](../examples/streamed_archive_input.py)
+reads two separately trusted frames from one stream.
+
 ### Encrypted framing
 
 Encrypted archives start with the 8-byte magic `TZE1\r\n\x1a\n` and a 32-byte random

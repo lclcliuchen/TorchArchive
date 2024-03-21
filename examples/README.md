@@ -191,3 +191,14 @@ python examples/strided_numpy_checkpoint.py
 The script saves a transposed, reversed view of a big-endian memory map in
 logical row-major order. It checks that a wrong payload digest leaves the
 prior archive intact, then restores the original values into a second map.
+
+## Receive archives from a pipe
+
+```sh
+python examples/streamed_archive_input.py
+```
+
+The example receives two frames with trusted lengths and digests through an
+OS pipe. Each frame is spooled to private scratch for indexed reading. It
+confirms both exact tensor values and reads the trailer from the same pipe
+after closing both archive readers.
