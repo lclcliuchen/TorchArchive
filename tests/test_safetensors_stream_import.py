@@ -1,0 +1,154 @@
+import hashlib
+import os
+import threading
+
+import pytest
+import torch
+
+from tensorizer import (
+    ArchiveError,
+    ArchiveReader,
+    IntegrityError,
+    import_safetensors_stream,
+)
+from tensorizer.safetensors_io import _read_header
+from test_archive_nonseekable import _BlockingInput
+
+
+@pytest.fixture
+def safetensors_frame(tmp_path):
+    official = pytest.importorskip("safetensors.torch")
+    source = tmp_path / "source.safetensors"
+    values = {
+        "middle": torch.arange(11, dtype=torch.float32),
+        "end": torch.arange(30, dtype=torch.int16),
+        "unused": torch.arange((1 << 20) + 17, dtype=torch.uint8),
+    }
+    official.save_file(values, source, metadata={"producer": "tensor fixtures"})
+    wire = source.read_bytes()
+    with source.open("rb") as file:
+        records, _, base, header = _read_header(
+            file, len(wire), include_sha256=True
+        )
+    order = [
+        name
+        for name, record in sorted(
+            records.items(), key=lambda item: item[1].start
+        )
+    ]
+    return source, wire, values, records, base, header, order
+
+
+def test_official_safetensors_stream_converts_a_selection_over_a_real_pipe(
+    tmp_path, safetensors_frame
+):
+    _, wire, values, records, base, header, order = safetensors_frame
+    selected = [name for name in order if name != "unused"]
+    digests = {
+        name: hashlib.sha256(
+            wire[base + records[name].start : base + records[name].end]
+        ).hexdigest()
+        for name in selected
+    }
+    read_end, write_end = os.pipe()
+    marker = b"following record"
+    failures = []
+
+    def send():
+        try:
+            with os.fdopen(write_end, "wb") as output:
+                for offset in range(0, len(wire), 3793):
+                    output.write(wire[offset : offset + 3793])
+                output.write(marker)
+        except OSError as error:
+            failures.append(error)
+
+    transfer = threading.Thread(target=send)
+    transfer.start()
+    destination = tmp_path / "native.tza"
+    try:
+        with os.fdopen(read_end, "rb", buffering=0) as source:
+            assert not source.seekable()
+            result = import_safetensors_stream(
+                source,
+                destination,
+                length=len(wire),
+                names=reversed(selected),
+                expected_header_sha256=header,
+                tensor_sha256=digests,
+                chunk_bytes=65536,
+                compression="zlib",
+            )
+            assert source.read(len(marker)) == marker and result == destination
+    finally:
+        transfer.join(timeout=5)
+    assert not transfer.is_alive() and not failures
+    with ArchiveReader(destination) as restored:
+        assert list(restored) == selected
+        for name in selected:
+            assert restored[name].equal(values[name])
+            assert restored.info(name).sha256 == digests[name]
+        assert restored.state_metadata["__tensorizer_safetensors__"][
+            "strings"
+        ] == {"producer": "tensor fixtures"}
+
+
+def test_safetensors_stream_rejects_truncation_and_wrong_digest_without_publication(
+    tmp_path, safetensors_frame
+):
+    _, wire, _, records, base, _, order = safetensors_frame
+    destination = tmp_path / "model.tza"
+    destination.write_bytes(b"previous model")
+    name = order[-1]
+    start, stop = records[name].start, records[name].end
+    correct = hashlib.sha256(wire[base + start : base + stop]).hexdigest()
+    short = _BlockingInput(wire[:-1])
+    with pytest.raises(ArchiveError, match="Truncated Safetensors payload"):
+        import_safetensors_stream(
+            short,
+            destination,
+            length=len(wire),
+            names=[name],
+            tensor_sha256={name: correct},
+            close_stream=True,
+        )
+    assert short.closed and destination.read_bytes() == b"previous model"
+    with pytest.raises(IntegrityError, match="SHA-256 verification failed"):
+        import_safetensors_stream(
+            _BlockingInput(wire),
+            destination,
+            length=len(wire),
+            names=[name],
+            tensor_sha256={name: "0" * 64},
+        )
+    assert destination.read_bytes() == b"previous model"
+    assert not list(tmp_path.glob(".tensorizer-*"))
+
+
+def test_safetensors_stream_checks_header_limits_pins_and_output_alias_before_transfer(
+    tmp_path, safetensors_frame
+):
+    path, wire, _, _, base, _, _ = safetensors_frame
+    destination = tmp_path / "native.tza"
+    over = _BlockingInput(wire)
+    with pytest.raises(ArchiveError, match="headers exceed their size limit"):
+        import_safetensors_stream(
+            over, destination, length=len(wire), max_header_bytes=base - 1
+        )
+    assert over.position == 8 and not destination.exists()
+
+    wrong = _BlockingInput(wire)
+    with pytest.raises(IntegrityError, match="header SHA-256"):
+        import_safetensors_stream(
+            wrong,
+            destination,
+            length=len(wire),
+            expected_header_sha256="0" * 64,
+        )
+    assert wrong.position == base and not destination.exists()
+
+    with path.open("rb") as direct:
+        with pytest.raises(ValueError, match="separate files"):
+            import_safetensors_stream(direct, path, length=len(wire))
+        assert direct.tell() == 0
+    assert path.read_bytes() == wire

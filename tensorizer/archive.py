@@ -216,6 +216,13 @@ def _separate_paths(source, destination):
         raise ValueError("Input and output must be separate files")
 
 
+def _check_output_file(source, destination):
+    if isinstance(source, (io.FileIO, io.BufferedReader, io.BufferedRandom)):
+        with contextlib.suppress(FileNotFoundError, io.UnsupportedOperation):
+            if os.path.samestat(os.fstat(source.fileno()), destination.stat()):
+                raise ValueError("Input and output must be separate files")
+
+
 def _little_endian_chunks(tensor, lane_bytes):
     raw = tensor.reshape(-1).view(torch.uint8).numpy()
     with memoryview(raw) as data:
@@ -1316,20 +1323,6 @@ class ArchiveReader(Mapping):
         if isinstance(local, StreamRegion):
             local = local.source
 
-        def check_destination():
-            if isinstance(
-                local, (io.FileIO, io.BufferedReader, io.BufferedRandom)
-            ):
-                with contextlib.suppress(
-                    FileNotFoundError, io.UnsupportedOperation
-                ):
-                    if os.path.samestat(
-                        os.fstat(local.fileno()), destination.stat()
-                    ):
-                        raise ValueError(
-                            "Input and output must be separate files"
-                        )
-
         info = self.info(name)
         dtype, _ = _numpy_format(info, allow_opaque=allow_opaque)
         try:
@@ -1356,7 +1349,7 @@ class ArchiveReader(Mapping):
         with self._lock:
             if self._file.closed:
                 raise ValueError("Archive reader is closed")
-            check_destination()
+            _check_output_file(local, destination)
             with _AtomicFile(destination) as output:
                 _write(output.file, encoded)
 
@@ -1366,7 +1359,7 @@ class ArchiveReader(Mapping):
                             _write(output.file, chunk)
 
                 self._visit_payloads((name,), write_payload)
-                check_destination()
+                _check_output_file(local, destination)
                 output.commit()
         return destination
 

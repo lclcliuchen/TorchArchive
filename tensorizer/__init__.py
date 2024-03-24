@@ -48,7 +48,11 @@ from .safetensors_index import (
     export_safetensors_index,
     import_safetensors_index,
 )
-from .safetensors_io import export_safetensors, import_safetensors
+from .safetensors_io import (
+    export_safetensors,
+    import_safetensors,
+    import_safetensors_stream,
+)
 from .safetensors_publish import (
     S3SafetensorsPublication,
     S3SafetensorsShard,
@@ -134,6 +138,7 @@ __all__ = [
     "import_numpy_array",
     "import_safetensors",
     "import_safetensors_index",
+    "import_safetensors_stream",
     "import_torch_checkpoint",
     "load_s3_safetensors_receipt",
     "load_state_dict",

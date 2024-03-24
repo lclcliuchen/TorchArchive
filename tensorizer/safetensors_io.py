@@ -1,6 +1,7 @@
 """Stream local Safetensors files and indexed archives through their wire formats."""
 
 import hashlib
+import io
 import json
 import os
 import stat
@@ -15,6 +16,8 @@ from .archive import (
     ArchiveReader,
     ArchiveWriter,
     _AtomicFile,
+    _check_output_file,
+    _hex_digest,
     _positive_integer,
     _separate_paths,
     _write,
@@ -118,10 +121,25 @@ def _chunk_size(value):
 
 
 def _read_exact(file, size, part):
-    data = file.read(size)
-    if len(data) != size:
-        raise ArchiveError(f"Truncated Safetensors {part}")
-    return data
+    def read(count):
+        data = file.read(count)
+        if not isinstance(data, bytes):
+            raise TypeError("Safetensors stream reads must return bytes")
+        if len(data) > count:
+            raise ArchiveError(
+                f"Safetensors {part} read returned too many bytes"
+            )
+        if count and not data:
+            raise ArchiveError(f"Truncated Safetensors {part}")
+        return data
+
+    data = read(size)
+    if len(data) == size:
+        return data
+    complete = bytearray(data)
+    while len(complete) < size:
+        complete.extend(read(size - len(complete)))
+    return bytes(complete)
 
 
 def _check_utf8(value, label):
@@ -311,6 +329,10 @@ def _selected_names(records, names):
 
 def _range_chunks(file, start, length, chunk_bytes):
     file.seek(start)
+    yield from _payload_chunks(file, length, chunk_bytes)
+
+
+def _payload_chunks(file, length, chunk_bytes):
     while length:
         size = min(length, chunk_bytes)
         yield _read_exact(file, size, "payload")
@@ -450,6 +472,103 @@ def import_safetensors(
                 )
             _verify_source(file, source, initial)
             _separate_paths(source, destination)
+            inputs.close()
+    return destination
+
+
+def import_safetensors_stream(
+    stream,
+    destination,
+    *,
+    length,
+    names=None,
+    compression="raw",
+    encryption_key=None,
+    close_stream=False,
+    chunk_bytes=CHUNK_BYTES,
+    max_header_bytes=_MAX_HEADER_BYTES + _HEADER_BYTES.size,
+    expected_header_sha256=None,
+    tensor_sha256=None,
+):
+    """Stream one Safetensors frame to a native archive in physical tensor order.
+
+    The source needs only blocking binary reads. The known length is the exact
+    Safetensors file size. Selected payloads are published after the whole frame
+    is validated, and later bytes in the source remain available.
+    """
+    if isinstance(stream, io.TextIOBase) or not callable(
+        getattr(stream, "read", None)
+    ):
+        raise TypeError("Safetensors input must be a blocking binary stream")
+    if not isinstance(close_stream, bool):
+        raise TypeError("close_stream must be a boolean")
+    if close_stream and not callable(getattr(stream, "close", None)):
+        raise TypeError("An owned Safetensors stream must support close")
+    if tensor_sha256 is not None and not isinstance(tensor_sha256, Mapping):
+        raise TypeError(
+            "Safetensors tensor digests must map names to SHA-256 values"
+        )
+    length = _positive_integer(length, "Safetensors stream length")
+    if length > MAX_OFFSET:
+        raise ValueError(
+            "Safetensors stream length exceeds the signed file length limit"
+        )
+    header_limit = _positive_integer(
+        max_header_bytes, "Safetensors header byte limit"
+    )
+    chunk_bytes = _chunk_size(chunk_bytes)
+    header_digest = _hex_digest(expected_header_sha256, "Safetensors header")
+    destination = Path(destination)
+    _check_output_file(stream, destination)
+
+    with ExitStack() as inputs:
+        if close_stream:
+            inputs.callback(stream.close)
+        records, metadata, _ = _read_header(
+            stream,
+            length,
+            remaining_header_bytes=header_limit,
+            expected_header_sha256=(
+                header_digest.hex() if header_digest is not None else None
+            ),
+        )
+        selected = set(_selected_names(records, names))
+        digests = {}
+        if tensor_sha256 is not None:
+            for name in selected:
+                value = _hex_digest(
+                    tensor_sha256.get(name), f"Safetensors tensor {name!r}"
+                )
+                if value is None:
+                    raise IntegrityError(
+                        f"Expected Safetensors digest is missing for {name!r}"
+                    )
+                digests[name] = value.hex()
+        order = sorted(
+            records.items(), key=lambda item: (item[1].start, item[1].end)
+        )
+        with ArchiveWriter(
+            destination,
+            compression=compression,
+            encryption_key=encryption_key,
+            state_metadata=_native_metadata(metadata),
+        ) as writer:
+            for name, record in order:
+                chunks = _payload_chunks(
+                    stream, record.end - record.start, chunk_bytes
+                )
+                if name in selected:
+                    writer.add_bytes(
+                        name,
+                        record.dtype,
+                        record.shape,
+                        chunks,
+                        expected_sha256=digests.get(name),
+                    )
+                else:
+                    for _ in chunks:
+                        pass
+            _check_output_file(stream, destination)
             inputs.close()
     return destination
 
