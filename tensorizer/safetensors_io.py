@@ -224,7 +224,7 @@ def _read_header(
         raise ArchiveError(
             "Combined Safetensors headers exceed their size limit"
         )
-    if not payload_offset <= file_size <= MAX_OFFSET:
+    if file_size is not None and not payload_offset <= file_size <= MAX_OFFSET:
         raise ArchiveError("Safetensors header or file size is invalid")
     encoded = _read_exact(file, length, "header")
     fingerprint = None
@@ -304,7 +304,11 @@ def _read_header(
                 "Safetensors data offsets contain a gap or overlap"
             )
         end = record.end
-    if end != file_size - payload_offset:
+    if end > MAX_OFFSET - payload_offset:
+        raise ArchiveError(
+            "Safetensors payload exceeds the signed file length limit"
+        )
+    if file_size is not None and end != file_size - payload_offset:
         raise ArchiveError("Safetensors data offsets do not cover the payload")
     result = (records, metadata, payload_offset)
     return (*result, fingerprint) if include_sha256 else result
@@ -480,7 +484,8 @@ def import_safetensors_stream(
     stream,
     destination,
     *,
-    length,
+    length=None,
+    max_archive_bytes=None,
     names=None,
     compression="raw",
     encryption_key=None,
@@ -492,9 +497,9 @@ def import_safetensors_stream(
 ):
     """Stream one Safetensors frame to a native archive in physical tensor order.
 
-    The source needs only blocking binary reads. The known length is the exact
-    Safetensors file size. Selected payloads are published after the whole frame
-    is validated, and later bytes in the source remain available.
+    The source needs only blocking binary reads. Give an exact frame length
+    to keep following bytes available, or set a byte budget to read to EOF.
+    Selected payloads are published after the complete input is validated.
     """
     if isinstance(stream, io.TextIOBase) or not callable(
         getattr(stream, "read", None)
@@ -508,11 +513,27 @@ def import_safetensors_stream(
         raise TypeError(
             "Safetensors tensor digests must map names to SHA-256 values"
         )
-    length = _positive_integer(length, "Safetensors stream length")
-    if length > MAX_OFFSET:
-        raise ValueError(
-            "Safetensors stream length exceeds the signed file length limit"
+    if length is not None:
+        length = _positive_integer(length, "Safetensors stream length")
+    if max_archive_bytes is None:
+        if length is None:
+            raise ValueError(
+                "Supply a Safetensors stream byte limit or an exact length"
+            )
+        limit = length
+    else:
+        limit = _positive_integer(
+            max_archive_bytes, "Safetensors stream byte limit"
         )
+    minimum = _HEADER_BYTES.size + 2
+    if length is not None and length < minimum:
+        raise ArchiveError("Safetensors frame is too short for its header")
+    if not minimum <= limit <= MAX_OFFSET:
+        raise ValueError(
+            "Safetensors stream byte limit is outside the supported file length range"
+        )
+    if length is not None and length > limit:
+        raise ArchiveError("Safetensors stream length exceeds its byte limit")
     header_limit = _positive_integer(
         max_header_bytes, "Safetensors header byte limit"
     )
@@ -524,10 +545,10 @@ def import_safetensors_stream(
     with ExitStack() as inputs:
         if close_stream:
             inputs.callback(stream.close)
-        records, metadata, _ = _read_header(
+        records, metadata, base = _read_header(
             stream,
             length,
-            remaining_header_bytes=header_limit,
+            remaining_header_bytes=min(header_limit, limit),
             expected_header_sha256=(
                 header_digest.hex() if header_digest is not None else None
             ),
@@ -547,6 +568,10 @@ def import_safetensors_stream(
         order = sorted(
             records.items(), key=lambda item: (item[1].start, item[1].end)
         )
+        if order and base + order[-1][1].end > limit:
+            raise ArchiveError(
+                "Safetensors header declares a payload beyond the stream byte limit"
+            )
         with ArchiveWriter(
             destination,
             compression=compression,
@@ -568,6 +593,16 @@ def import_safetensors_stream(
                 else:
                     for _ in chunks:
                         pass
+            if length is None:
+                trailing = stream.read(1)
+                if not isinstance(trailing, bytes):
+                    raise TypeError(
+                        "Safetensors stream reads must return bytes"
+                    )
+                if trailing:
+                    raise IntegrityError(
+                        "Trailing bytes after the Safetensors stream payload"
+                    )
             _check_output_file(stream, destination)
             inputs.close()
     return destination

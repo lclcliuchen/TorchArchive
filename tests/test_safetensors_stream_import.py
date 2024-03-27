@@ -152,3 +152,40 @@ def test_safetensors_stream_checks_header_limits_pins_and_output_alias_before_tr
             import_safetensors_stream(direct, path, length=len(wire))
         assert direct.tell() == 0
     assert path.read_bytes() == wire
+
+
+def test_unknown_safetensors_stream_length_checks_declared_size_and_eof(
+    tmp_path, safetensors_frame
+):
+    _, wire, values, _, base, _, _ = safetensors_frame
+    destination = tmp_path / "output.tza"
+    oversized = _BlockingInput(wire)
+    with pytest.raises(ArchiveError, match="declares a payload beyond"):
+        import_safetensors_stream(
+            oversized, destination, max_archive_bytes=len(wire) - 1
+        )
+    assert oversized.position == base and not destination.exists()
+    short_frame = _BlockingInput(wire)
+    with pytest.raises(ArchiveError, match="frame is too short"):
+        import_safetensors_stream(
+            short_frame, destination, length=5, max_archive_bytes=len(wire)
+        )
+    assert short_frame.position == 0
+
+    unknown = _BlockingInput(wire)
+    import_safetensors_stream(
+        unknown, destination, max_archive_bytes=len(wire), names=["middle"]
+    )
+    assert unknown.position == len(wire) and unknown.requested[-1] == 1
+    with ArchiveReader(destination) as restored:
+        assert list(restored) == ["middle"]
+        assert restored["middle"].equal(values["middle"])
+
+    incumbent = destination.read_bytes()
+    trailing = _BlockingInput(wire + b"outside the file")
+    with pytest.raises(IntegrityError, match="Trailing bytes"):
+        import_safetensors_stream(
+            trailing, destination, max_archive_bytes=len(wire)
+        )
+    assert trailing.position == len(wire) + 1
+    assert destination.read_bytes() == incumbent
