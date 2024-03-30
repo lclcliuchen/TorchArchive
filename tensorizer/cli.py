@@ -467,7 +467,7 @@ def _range_retry_option(parser):
     )
 
 
-def _archive_stream_options(parser):
+def _frame_size_options(parser):
     options = parser.add_argument_group(
         "standard input", "Use '-' as the archive source."
     )
@@ -481,6 +481,11 @@ def _archive_stream_options(parser):
         type=int,
         help="exact length of one archive frame on standard input",
     )
+    return options
+
+
+def _archive_stream_options(parser):
+    options = _frame_size_options(parser)
     options.add_argument(
         "--spool-dir", type=Path, help="directory for private stream scratch"
     )
@@ -693,15 +698,33 @@ def _split(args):
 
 
 def _import_safetensors(args):
-    from .safetensors_io import import_safetensors
+    from .safetensors_io import import_safetensors, import_safetensors_stream
 
-    import_safetensors(
-        args.source,
-        args.destination,
-        names=args.names or None,
-        compression=args.compression,
-        encryption_key=_key_file(args.key_file, output=args.destination),
-    )
+    options = {
+        "names": args.names or None,
+        "compression": args.compression,
+        "encryption_key": _key_file(args.key_file, output=args.destination),
+    }
+    if str(args.source) == "-":
+        import_safetensors_stream(
+            sys.stdin.buffer,
+            args.destination,
+            length=args.stream_bytes,
+            max_archive_bytes=args.max_stream_bytes,
+            expected_header_sha256=args.header_sha256,
+            **options,
+        )
+    elif any(
+        value is not None
+        for value in (
+            args.stream_bytes,
+            args.max_stream_bytes,
+            args.header_sha256,
+        )
+    ):
+        raise ValueError("Safetensors stream options require '-' as the source")
+    else:
+        import_safetensors(args.source, args.destination, **options)
 
 
 def _export_safetensors(args):
@@ -1277,6 +1300,11 @@ def main(argv=None):
         command.add_argument("names", nargs="*")
         _key_option(command)
     safe_import.add_argument("--compression", choices=CODECS, default="raw")
+    safe_stream = _frame_size_options(safe_import)
+    safe_stream.add_argument(
+        "--header-sha256",
+        help="trusted SHA-256 of the wire header on standard input",
+    )
     safe_import.set_defaults(run=_import_safetensors)
     safe_export.add_argument(
         "--plaintext-output",

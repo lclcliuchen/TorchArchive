@@ -1,5 +1,7 @@
 import hashlib
 import os
+import subprocess
+import sys
 import threading
 
 import pytest
@@ -189,3 +191,38 @@ def test_unknown_safetensors_stream_length_checks_declared_size_and_eof(
         )
     assert trailing.position == len(wire) + 1
     assert destination.read_bytes() == incumbent
+
+
+def test_cli_import_safetensors_uses_bounded_stdin_and_trusted_header(
+    tmp_path, safetensors_frame
+):
+    _, wire, values, _, _, header, _ = safetensors_frame
+    output = tmp_path / "native.tza"
+    command = [
+        sys.executable,
+        "-m",
+        "tensorizer",
+        "import-safetensors",
+        "-",
+        str(output),
+        "middle",
+    ]
+    output.write_bytes(b"prior archive")
+    failed = subprocess.run(
+        [*command, "--max-stream-bytes", str(len(wire) - 1)],
+        input=wire,
+        capture_output=True,
+        timeout=15,
+    )
+    assert failed.returncode == 1 and b"stream byte limit" in failed.stderr
+    assert output.read_bytes() == b"prior archive"
+    subprocess.run(
+        [*command, "--stream-bytes", str(len(wire)), "--header-sha256", header],
+        input=wire + b"next frame",
+        capture_output=True,
+        check=True,
+        timeout=15,
+    )
+    with ArchiveReader(output) as archive:
+        assert list(archive) == ["middle"]
+        assert archive["middle"].equal(values["middle"])
