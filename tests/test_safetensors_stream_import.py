@@ -11,6 +11,7 @@ from tensorizer import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
+    import_safetensors,
     import_safetensors_stream,
 )
 from tensorizer.safetensors_io import _read_header
@@ -226,3 +227,54 @@ def test_cli_import_safetensors_uses_bounded_stdin_and_trusted_header(
     with ArchiveReader(output) as archive:
         assert list(archive) == ["middle"]
         assert archive["middle"].equal(values["middle"])
+
+
+def test_local_import_checks_trusted_header_and_only_selected_payloads(
+    tmp_path, safetensors_frame
+):
+    source, wire, values, records, base, header, _ = safetensors_frame
+    target = tmp_path / "native.tza"
+    digests = {
+        name: hashlib.sha256(
+            wire[base + record.start : base + record.end]
+        ).hexdigest()
+        for name, record in records.items()
+    }
+    import_safetensors(
+        source,
+        target,
+        names=["end"],
+        expected_header_sha256=header,
+        tensor_sha256={"end": digests["end"]},
+    )
+    incumbent = target.read_bytes()
+    changed = bytearray(wire)
+    changed[base + records["end"].end - 1] ^= 1
+    source.write_bytes(changed)
+    with pytest.raises(IntegrityError, match="Tensor 'end' SHA-256"):
+        import_safetensors(
+            source,
+            target,
+            names=["end"],
+            expected_header_sha256=header,
+            tensor_sha256=digests,
+        )
+    assert target.read_bytes() == incumbent
+    with pytest.raises(IntegrityError, match="header SHA-256"):
+        import_safetensors(
+            source, target, names=["middle"], expected_header_sha256="0" * 64
+        )
+    assert target.read_bytes() == incumbent
+    with pytest.raises(IntegrityError, match="missing for 'middle'"):
+        import_safetensors(source, target, names=["middle"], tensor_sha256={})
+    assert target.read_bytes() == incumbent
+    import_safetensors(
+        source,
+        target,
+        names=["middle"],
+        expected_header_sha256=header,
+        tensor_sha256={"middle": digests["middle"]},
+    )
+    with ArchiveReader(target) as reader:
+        assert list(reader) == ["middle"]
+        assert reader["middle"].equal(values["middle"])

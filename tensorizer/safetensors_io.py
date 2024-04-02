@@ -331,6 +331,36 @@ def _selected_names(records, names):
         yield name
 
 
+def _tensor_digest_map(expected):
+    if expected is None:
+        return None
+    if not isinstance(expected, Mapping):
+        raise TypeError(
+            "Safetensors tensor digests must map names to SHA-256 values"
+        )
+    result = {}
+    for name, value in expected.items():
+        _name(name)
+        digest = _hex_digest(value, f"Safetensors tensor {name!r}")
+        if digest is None:
+            raise IntegrityError(
+                f"Expected Safetensors digest is missing for {name!r}"
+            )
+        result[name] = digest.hex()
+    return result
+
+
+def _selected_tensor_digests(selected, digests):
+    if digests is None:
+        return {}
+    for name in selected:
+        if name not in digests:
+            raise IntegrityError(
+                f"Expected Safetensors digest is missing for {name!r}"
+            )
+    return digests
+
+
 def _range_chunks(file, start, length, chunk_bytes):
     file.seek(start)
     yield from _payload_chunks(file, length, chunk_bytes)
@@ -454,16 +484,27 @@ def import_safetensors(
     compression="raw",
     encryption_key=None,
     chunk_bytes=CHUNK_BYTES,
+    expected_header_sha256=None,
+    tensor_sha256=None,
 ):
     """Convert selected local Safetensors values to an atomic indexed archive."""
     chunk_bytes = _chunk_size(chunk_bytes)
+    header_digest = _hex_digest(expected_header_sha256, "Safetensors header")
+    digests = _tensor_digest_map(tensor_sha256)
     source, destination = Path(source), Path(destination)
     _separate_paths(source, destination)
     file, initial = _open_local(source)
     with ExitStack() as inputs:
         inputs.enter_context(file)
-        records, metadata, base = _read_header(file, initial.st_size)
+        records, metadata, base = _read_header(
+            file,
+            initial.st_size,
+            expected_header_sha256=(
+                header_digest.hex() if header_digest is not None else None
+            ),
+        )
         selected = tuple(_selected_names(records, names))
+        digests = _selected_tensor_digests(selected, digests)
         with ArchiveWriter(
             destination,
             compression=compression,
@@ -472,7 +513,13 @@ def import_safetensors(
         ) as writer:
             for name in selected:
                 _append_range(
-                    writer, name, records[name], file, base, chunk_bytes
+                    writer,
+                    name,
+                    records[name],
+                    file,
+                    base,
+                    chunk_bytes,
+                    expected_sha256=digests.get(name),
                 )
             _verify_source(file, source, initial)
             _separate_paths(source, destination)
@@ -509,10 +556,7 @@ def import_safetensors_stream(
         raise TypeError("close_stream must be a boolean")
     if close_stream and not callable(getattr(stream, "close", None)):
         raise TypeError("An owned Safetensors stream must support close")
-    if tensor_sha256 is not None and not isinstance(tensor_sha256, Mapping):
-        raise TypeError(
-            "Safetensors tensor digests must map names to SHA-256 values"
-        )
+    digests = _tensor_digest_map(tensor_sha256)
     if length is not None:
         length = _positive_integer(length, "Safetensors stream length")
     if max_archive_bytes is None:
@@ -553,18 +597,9 @@ def import_safetensors_stream(
                 header_digest.hex() if header_digest is not None else None
             ),
         )
-        selected = set(_selected_names(records, names))
-        digests = {}
-        if tensor_sha256 is not None:
-            for name in selected:
-                value = _hex_digest(
-                    tensor_sha256.get(name), f"Safetensors tensor {name!r}"
-                )
-                if value is None:
-                    raise IntegrityError(
-                        f"Expected Safetensors digest is missing for {name!r}"
-                    )
-                digests[name] = value.hex()
+        selected = tuple(_selected_names(records, names))
+        digests = _selected_tensor_digests(selected, digests)
+        selected = set(selected)
         order = sorted(
             records.items(), key=lambda item: (item[1].start, item[1].end)
         )
