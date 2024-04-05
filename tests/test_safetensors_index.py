@@ -1,4 +1,5 @@
 import errno
+import hashlib
 import json
 import os
 import shutil
@@ -146,6 +147,55 @@ def test_export_reuses_deterministic_group_and_official_reader(
     output = tmp_path / "roundtrip"
     import_safetensors_index(target, output)
     _check_native(output, state)
+
+
+def test_local_index_import_verifies_a_pinned_selection_without_replacing_on_failure(
+    checkpoint, tmp_path
+):
+    index, values = checkpoint
+    path = tmp_path / "restored.tza"
+    names = ("vector", "matrix")
+    anchor = hashlib.sha256(index.read_bytes()).hexdigest()
+    digests = {
+        name: hashlib.sha256(_bits(value)).hexdigest()
+        for name, value in values.items()
+    }
+    import_safetensors_index(
+        index,
+        path,
+        names=names,
+        expected_index_sha256=anchor,
+        tensor_sha256=digests,
+    )
+    _check_native(path, {name: values[name] for name in names})
+    incumbent = path.read_bytes()
+    source = index.with_name("first.safetensors")
+    wire = bytearray(source.read_bytes())
+    wire[-1] ^= 1
+    source.write_bytes(wire)
+
+    with pytest.raises(IntegrityError, match="Tensor 'matrix' SHA-256"):
+        import_safetensors_index(
+            index,
+            path,
+            names=names,
+            expected_index_sha256=anchor,
+            tensor_sha256=digests,
+        )
+    assert path.read_bytes() == incumbent
+    with pytest.raises(IntegrityError, match="missing for 'vector'"):
+        import_safetensors_index(
+            index, path, names=["vector"], tensor_sha256={}
+        )
+    assert path.read_bytes() == incumbent
+    import_safetensors_index(
+        index,
+        path,
+        names=["vector"],
+        expected_index_sha256=anchor,
+        tensor_sha256=digests,
+    )
+    _check_native(path, {"vector": values["vector"]})
 
 
 def test_encrypted_input_output_and_zero_tensor(tmp_path):
@@ -344,8 +394,8 @@ def test_import_rejects_last_shard_truncation_during_copy(
     append = module._append_range
     prior = later.read_bytes()
 
-    def truncate_after_first(writer, name, *args):
-        append(writer, name, *args)
+    def truncate_after_first(writer, name, *args, **options):
+        append(writer, name, *args, **options)
         if name == "matrix":
             later.write_bytes(prior[:-1])
 
@@ -370,8 +420,8 @@ def test_import_detects_manifest_replacement_after_first_tensor(
     destination.write_bytes(b"previous")
     append = module._append_range
 
-    def replace_index(writer, name, *args):
-        append(writer, name, *args)
+    def replace_index(writer, name, *args, **options):
+        append(writer, name, *args, **options)
         if name == "matrix":
             replacement = index.with_name("replacement")
             replacement.write_bytes(index.read_bytes())

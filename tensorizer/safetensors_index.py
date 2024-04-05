@@ -49,7 +49,9 @@ from .safetensors_io import (
     _read_header,
     _revision,
     _selected_names,
+    _selected_tensor_digests,
     _string_metadata,
+    _tensor_digest_map,
     _verify_source,
     _write_checkpoint,
 )
@@ -387,13 +389,9 @@ def import_safetensors_index(
                 encryption_key=encryption_key,
                 chunk_bytes=chunk_bytes,
             )
-    if (
-        s3_client is not None
-        or shard_identities is not None
-        or tensor_sha256 is not None
-    ):
+    if s3_client is not None or shard_identities is not None:
         raise ValueError(
-            "Custom shard identities and tensor digests require remote Safetensors input"
+            "Custom shard identities require remote Safetensors input"
         )
     if max_range_retries:
         raise ValueError("Range retries require a remote Safetensors index")
@@ -408,6 +406,9 @@ def import_safetensors_index(
         )
 
     selected = tuple(_selected_names(weights, names))
+    digests = _selected_tensor_digests(
+        selected, _tensor_digest_map(tensor_sha256)
+    )
     shards, strings = _plan_import(
         directory, sources, index_strings, total_size
     )
@@ -431,6 +432,7 @@ def import_safetensors_index(
                         file,
                         shard.start,
                         chunk_bytes,
+                        expected_sha256=digests.get(name),
                     )
                 _check_fstat(file, shard.snapshot)
         for path, snapshot in snapshots.items():
