@@ -198,6 +198,30 @@ def test_local_index_import_verifies_a_pinned_selection_without_replacing_on_fai
     _check_native(path, {"vector": values["vector"]})
 
 
+def test_index_import_cli_rejects_wrong_payload_sha256_and_accepts_exact_pin(
+    checkpoint,
+    tmp_path,
+):
+    from tensorizer.cli import main
+
+    index, values = checkpoint
+    destination = tmp_path / "native.tza"
+    destination.write_bytes(b"previous checkpoint")
+    command = [
+        "import-safetensors-index",
+        str(index),
+        str(destination),
+        "vector",
+        "--tensor-sha256",
+        "vector",
+    ]
+    with pytest.raises(SystemExit, match="1"):
+        main([*command, "0" * 64])
+    assert destination.read_bytes() == b"previous checkpoint"
+    main([*command, hashlib.sha256(_bits(values["vector"])).hexdigest()])
+    _check_native(destination, {"vector": values["vector"]})
+
+
 def test_encrypted_input_output_and_zero_tensor(tmp_path):
     pytest.importorskip("tensorizer._aead")
     source, index = (

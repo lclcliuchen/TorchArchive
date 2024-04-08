@@ -494,6 +494,17 @@ def _archive_stream_options(parser):
     )
 
 
+def _tensor_digest_option(parser):
+    parser.add_argument(
+        "--tensor-sha256",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("NAME", "SHA256"),
+        help="trusted digest of a selected tensor payload (repeat for each selection)",
+    )
+
+
 def _prefetch_option(parser):
     parser.add_argument(
         "--prefetch-workers",
@@ -704,6 +715,8 @@ def _import_safetensors(args):
         "names": args.names or None,
         "compression": args.compression,
         "encryption_key": _key_file(args.key_file, output=args.destination),
+        "expected_header_sha256": args.header_sha256,
+        "tensor_sha256": _tensor_digests(args),
     }
     if str(args.source) == "-":
         import_safetensors_stream(
@@ -711,17 +724,9 @@ def _import_safetensors(args):
             args.destination,
             length=args.stream_bytes,
             max_archive_bytes=args.max_stream_bytes,
-            expected_header_sha256=args.header_sha256,
             **options,
         )
-    elif any(
-        value is not None
-        for value in (
-            args.stream_bytes,
-            args.max_stream_bytes,
-            args.header_sha256,
-        )
-    ):
+    elif args.stream_bytes is not None or args.max_stream_bytes is not None:
         raise ValueError("Safetensors stream options require '-' as the source")
     else:
         import_safetensors(args.source, args.destination, **options)
@@ -752,8 +757,20 @@ def _import_safetensors_index(args):
         s3=args.s3,
         timeout=args.timeout,
         expected_index_sha256=args.index_sha256,
+        tensor_sha256=_tensor_digests(args),
         max_range_retries=args.max_range_retries,
     )
+
+
+def _tensor_digests(args):
+    digests = {}
+    for name, expected in args.tensor_sha256:
+        if name in digests:
+            raise ValueError(
+                f"Tensor {name!r} has more than one expected SHA-256"
+            )
+        digests[name] = expected
+    return digests or None
 
 
 def _export_safetensors_index(args):
@@ -1300,10 +1317,11 @@ def main(argv=None):
         command.add_argument("names", nargs="*")
         _key_option(command)
     safe_import.add_argument("--compression", choices=CODECS, default="raw")
-    safe_stream = _frame_size_options(safe_import)
-    safe_stream.add_argument(
+    _frame_size_options(safe_import)
+    _tensor_digest_option(safe_import)
+    safe_import.add_argument(
         "--header-sha256",
-        help="trusted SHA-256 of the wire header on standard input",
+        help="trusted SHA-256 of the wire header",
     )
     safe_import.set_defaults(run=_import_safetensors)
     safe_export.add_argument(
@@ -1319,6 +1337,7 @@ def main(argv=None):
     )
     _archive_input(index_import, "index", supports_redis=False)
     _range_retry_option(index_import)
+    _tensor_digest_option(index_import)
     index_import.add_argument("destination", type=Path)
     index_import.add_argument("names", nargs="*")
     index_import.add_argument("--compression", choices=CODECS, default="raw")

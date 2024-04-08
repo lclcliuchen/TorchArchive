@@ -197,7 +197,11 @@ def test_unknown_safetensors_stream_length_checks_declared_size_and_eof(
 def test_cli_import_safetensors_uses_bounded_stdin_and_trusted_header(
     tmp_path, safetensors_frame
 ):
-    _, wire, values, _, _, header, _ = safetensors_frame
+    _, wire, values, records, base, header, _ = safetensors_frame
+    record = records["middle"]
+    expected = hashlib.sha256(
+        wire[base + record.start : base + record.end]
+    ).hexdigest()
     output = tmp_path / "native.tza"
     command = [
         sys.executable,
@@ -218,7 +222,16 @@ def test_cli_import_safetensors_uses_bounded_stdin_and_trusted_header(
     assert failed.returncode == 1 and b"stream byte limit" in failed.stderr
     assert output.read_bytes() == b"prior archive"
     subprocess.run(
-        [*command, "--stream-bytes", str(len(wire)), "--header-sha256", header],
+        [
+            *command,
+            "--stream-bytes",
+            str(len(wire)),
+            "--header-sha256",
+            header,
+            "--tensor-sha256",
+            "middle",
+            expected,
+        ],
         input=wire + b"next frame",
         capture_output=True,
         check=True,
@@ -278,3 +291,34 @@ def test_local_import_checks_trusted_header_and_only_selected_payloads(
     with ArchiveReader(target) as reader:
         assert list(reader) == ["middle"]
         assert reader["middle"].equal(values["middle"])
+
+
+def test_local_cli_accepts_payload_pins_and_rejects_duplicates(
+    tmp_path, safetensors_frame
+):
+    from tensorizer.cli import main
+
+    source, wire, values, records, base, header, _ = safetensors_frame
+    record = records["middle"]
+    digest = hashlib.sha256(
+        wire[base + record.start : base + record.end]
+    ).hexdigest()
+    output = tmp_path / "checked.tza"
+    command = [
+        "import-safetensors",
+        str(source),
+        str(output),
+        "middle",
+        "--header-sha256",
+        header,
+        "--tensor-sha256",
+        "middle",
+        digest,
+    ]
+    main(command)
+    before = output.read_bytes()
+    with pytest.raises(SystemExit, match="1"):
+        main([*command, "--tensor-sha256", "middle", digest])
+    assert output.read_bytes() == before
+    with ArchiveReader(output) as archive:
+        assert archive["middle"].equal(values["middle"])
