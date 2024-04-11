@@ -222,6 +222,61 @@ def test_index_import_cli_rejects_wrong_payload_sha256_and_accepts_exact_pin(
     _check_native(destination, {"vector": values["vector"]})
 
 
+def test_selected_only_import_accepts_a_partial_local_hf_checkpoint(
+    checkpoint, tmp_path, monkeypatch
+):
+    from tensorizer import safetensors_index as module
+
+    index, values = checkpoint
+    destination = tmp_path / "selected.tza"
+    unused = index.with_name("second.safetensors")
+    unused.unlink()
+    with pytest.raises(FileNotFoundError):
+        import_safetensors_index(index, destination, names=["matrix"])
+    assert not destination.exists()
+    calls = []
+    original = module._CheckpointDirectory.open
+
+    def observe(directory, member):
+        calls.append(member)
+        return original(directory, member)
+
+    monkeypatch.setattr(module._CheckpointDirectory, "open", observe)
+    import_safetensors_index(
+        index,
+        destination,
+        names=["matrix"],
+        expected_index_sha256=hashlib.sha256(index.read_bytes()).hexdigest(),
+        tensor_sha256={
+            "matrix": hashlib.sha256(_bits(values["matrix"])).hexdigest()
+        },
+        selected_shards_only=True,
+    )
+    assert set(calls) == {(index.name,), ("first.safetensors",)}
+    _check_native(destination, {"matrix": values["matrix"]})
+    with pytest.raises(ValueError, match="replace a shard"):
+        import_safetensors_index(
+            index, unused, names=["matrix"], selected_shards_only=True
+        )
+    assert not unused.exists()
+
+
+def test_selected_only_import_checks_payload_size_lower_bound(
+    checkpoint, tmp_path
+):
+    index, values = checkpoint
+    target = tmp_path / "native.tza"
+    target.write_bytes(b"previous archive")
+    metadata = _manifest(index)
+    metadata["metadata"]["total_size"] = values["matrix"].nbytes - 1
+    _write_json(index, metadata)
+    with pytest.raises(ArchiveError, match="total_size"):
+        import_safetensors_index(
+            index, target, names=["matrix"], selected_shards_only=True
+        )
+    assert target.read_bytes() == b"previous archive"
+
+
 def test_encrypted_input_output_and_zero_tensor(tmp_path):
     pytest.importorskip("tensorizer._aead")
     source, index = (

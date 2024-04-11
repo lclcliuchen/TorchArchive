@@ -310,7 +310,9 @@ def _combine_strings(index_strings, shard_strings):
     return output
 
 
-def _plan_import(directory, sources, index_strings, total_size):
+def _plan_import(
+    directory, sources, index_strings, total_size, *, complete=True
+):
     remaining = _MAX_TOTAL_HEADERS
     shard_strings, identities, plans = None, set(), {}
     physical_payload = 0
@@ -341,7 +343,10 @@ def _plan_import(directory, sources, index_strings, total_size):
                 )
             _check_fstat(file, metadata)
         plans[path] = _Shard(records, start, metadata)
-    if total_size is not None and total_size != physical_payload:
+    if total_size is not None and (
+        physical_payload > total_size
+        or (complete and total_size != physical_payload)
+    ):
         raise ArchiveError(
             "Safetensors index total_size disagrees with the shard payloads"
         )
@@ -364,10 +369,13 @@ def import_safetensors_index(
     shard_identities=None,
     tensor_sha256=None,
     max_range_retries=0,
+    selected_shards_only=False,
 ):
     """Stream selected tensors from a local, HTTP(S), or S3 Safetensors index."""
     chunk_bytes = _chunk_size(chunk_bytes)
     max_range_retries = _check_range_retries(max_range_retries)
+    if not isinstance(selected_shards_only, bool):
+        raise TypeError("selected_shards_only must be a boolean")
     if http or s3:
         from .safetensors_remote import RemoteSafetensorsIndexReader
 
@@ -409,8 +417,27 @@ def import_safetensors_index(
     digests = _selected_tensor_digests(
         selected, _tensor_digest_map(tensor_sha256)
     )
+    planned = sources
+    if selected_shards_only:
+        members = {weights[name] for name in selected}
+        planned = {
+            path: expected
+            for path, expected in sources.items()
+            if path in members
+        }
+        unused = sources.keys() - planned.keys()
+        if unused:
+            target = destination.parent.resolve() / destination.name
+            if any(target == directory.path.joinpath(*path) for path in unused):
+                raise ValueError(
+                    "Output cannot replace a shard listed by the Safetensors index"
+                )
     shards, strings = _plan_import(
-        directory, sources, index_strings, total_size
+        directory,
+        planned,
+        index_strings,
+        total_size,
+        complete=len(planned) == len(sources),
     )
     snapshots = {path: shard.snapshot for path, shard in shards.items()}
     snapshots[index_member] = initial
