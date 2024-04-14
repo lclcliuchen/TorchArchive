@@ -759,6 +759,7 @@ def _import_safetensors_index(args):
         expected_index_sha256=args.index_sha256,
         tensor_sha256=_tensor_digests(args),
         max_range_retries=args.max_range_retries,
+        selected_shards_only=args.selected_shards_only,
     )
 
 
@@ -1338,6 +1339,11 @@ def main(argv=None):
     _archive_input(index_import, "index", supports_redis=False)
     _range_retry_option(index_import)
     _tensor_digest_option(index_import)
+    index_import.add_argument(
+        "--selected-shards-only",
+        action="store_true",
+        help="for a local index, open only shards containing selected tensors",
+    )
     index_import.add_argument("destination", type=Path)
     index_import.add_argument("names", nargs="*")
     index_import.add_argument("--compression", choices=CODECS, default="raw")

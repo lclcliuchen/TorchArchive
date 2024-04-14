@@ -226,6 +226,7 @@ def test_selected_only_import_accepts_a_partial_local_hf_checkpoint(
     checkpoint, tmp_path, monkeypatch
 ):
     from tensorizer import safetensors_index as module
+    from tensorizer.cli import main
 
     index, values = checkpoint
     destination = tmp_path / "selected.tza"
@@ -254,6 +255,22 @@ def test_selected_only_import_accepts_a_partial_local_hf_checkpoint(
     )
     assert set(calls) == {(index.name,), ("first.safetensors",)}
     _check_native(destination, {"matrix": values["matrix"]})
+    cli_output = tmp_path / "cli.tza"
+    calls.clear()
+    main(
+        [
+            "import-safetensors-index",
+            str(index),
+            str(cli_output),
+            "matrix",
+            "--selected-shards-only",
+            "--tensor-sha256",
+            "matrix",
+            hashlib.sha256(_bits(values["matrix"])).hexdigest(),
+        ]
+    )
+    assert cli_output.read_bytes() == destination.read_bytes()
+    assert set(calls) == {(index.name,), ("first.safetensors",)}
     with pytest.raises(ValueError, match="replace a shard"):
         import_safetensors_index(
             index, unused, names=["matrix"], selected_shards_only=True
