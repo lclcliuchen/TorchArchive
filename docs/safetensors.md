@@ -72,6 +72,40 @@ tensorizer export-safetensors-index https://storage.example/model.tzm encoder.sa
 Use `--s3` for an S3 manifest. An encrypted native source requires its key
 and the same explicit plaintext-output option as a single native archive.
 
+#### Import a partially downloaded local checkpoint
+
+Pass `selected_shards_only=True` to `import_safetensors_index` or
+`--selected-shards-only` to its CLI to open only the local shards containing
+the selected tensors. The reader checks the selected shard headers against
+the index and verifies any supplied tensor digests. It checks the full
+checkpoint byte count once all shards are opened. Use this option when only
+part of a Hugging Face checkpoint is present in the local cache.
+
+```sh
+tensorizer import-safetensors-index model.safetensors.index.json encoder.tza \
+  encoder.weight --selected-shards-only --tensor-sha256 encoder.weight "$WEIGHT_SHA256"
+```
+
+#### Import a Safetensors file from a pipe
+
+The Safetensors header precedes its payload, so `import_safetensors_stream`
+can convert selected tensors during one forward pass. The output follows
+the physical tensor order and is published only after the complete source
+frame is checked. Give `length` for one exact frame or `max_archive_bytes`
+for an input ending at EOF. Supply trusted header and selected tensor hashes
+when available. The [pipe example](../examples/streamed_safetensors_input.py)
+checks a file written by the official Safetensors library.
+
+```sh
+cat model.safetensors | tensorizer import-safetensors - model.tza encoder.weight \
+  --max-stream-bytes 67108864 --header-sha256 "$HEADER_SHA256" \
+  --tensor-sha256 encoder.weight "$WEIGHT_SHA256"
+```
+
+`import-safetensors` accepts `--header-sha256` for both local and standard
+input. Repeat `--tensor-sha256 NAME SHA256` for each selected tensor with
+either `import-safetensors` or `import-safetensors-index`.
+
 #### Read selected remote Safetensors shards
 
 ```sh

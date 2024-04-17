@@ -202,3 +202,16 @@ The example receives two frames with trusted lengths and digests through an
 OS pipe. Each frame is spooled to private scratch for indexed reading. It
 confirms both exact tensor values and reads the trailer from the same pipe
 after closing both archive readers.
+
+## Convert selected Safetensors values from a pipe
+
+Install `safetensors` and run the example.
+
+```sh
+python examples/streamed_safetensors_input.py
+```
+
+The official library writes a Safetensors file with one selected tensor and
+a larger unused tensor. The example reads the file through an OS pipe,
+verifies the selected wire header and tensor digest, and restores the
+selected values from the new native archive.
