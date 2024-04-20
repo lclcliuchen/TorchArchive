@@ -50,6 +50,7 @@ from .safetensors_index import (
 )
 from .safetensors_io import (
     export_safetensors,
+    export_safetensors_stream,
     import_safetensors,
     import_safetensors_stream,
 )
@@ -132,6 +133,7 @@ __all__ = [
     "export_legacy_archive",
     "export_safetensors",
     "export_safetensors_index",
+    "export_safetensors_stream",
     "export_torch_checkpoint",
     "extract_delta",
     "extract_torch_checkpoint",

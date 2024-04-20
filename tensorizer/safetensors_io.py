@@ -69,6 +69,25 @@ class _TensorRange:
     end: int
 
 
+class _BlockingOutput:
+    def __init__(self, stream):
+        self.stream = stream
+
+    def write(self, data):
+        with memoryview(data) as view:
+            size = len(view)
+            written = 0
+            while written < size:
+                with view[written:] as pending:
+                    count = self.stream.write(pending)
+                if type(count) is not int or not 0 < count <= size - written:
+                    raise OSError(
+                        "Safetensors stream returned an invalid write count"
+                    )
+                written += count
+        return size
+
+
 def _revision(metadata):
     return (
         metadata.st_dev,
@@ -652,6 +671,7 @@ def export_safetensors(
     plaintext_output=False,
     metadata=None,
     chunk_bytes=CHUNK_BYTES,
+    expected_index_sha256=None,
 ):
     """Write verified little-endian values to an atomically replaced Safetensors file."""
     _check_plaintext_output(source_encryption_key, plaintext_output)
@@ -662,7 +682,11 @@ def export_safetensors(
     with ExitStack() as inputs:
         inputs.enter_context(file)
         reader = inputs.enter_context(
-            ArchiveReader._from_stream(file, source_encryption_key)
+            ArchiveReader._from_stream(
+                file,
+                source_encryption_key,
+                expected_index_sha256=expected_index_sha256,
+            )
         )
         selected, output_metadata = _export_selection(reader, names, metadata)
         header = _output_header(reader, selected, output_metadata)
@@ -675,3 +699,64 @@ def export_safetensors(
             inputs.close()
             output.commit()
     return destination
+
+
+def export_safetensors_stream(
+    source,
+    stream,
+    *,
+    names=None,
+    source_encryption_key=None,
+    plaintext_output=False,
+    metadata=None,
+    chunk_bytes=CHUNK_BYTES,
+    expected_index_sha256=None,
+):
+    """Verify a local archive and emit selected tensors to a blocking binary stream.
+
+    The writer checks the selected payloads before emitting the header and
+    checks the input revision during replay. It returns the physical byte
+    count and leaves the output stream open.
+    """
+    if isinstance(stream, io.TextIOBase) or not callable(
+        getattr(stream, "write", None)
+    ):
+        raise TypeError("Safetensors output must be a blocking binary stream")
+    _check_plaintext_output(source_encryption_key, plaintext_output)
+    chunk_bytes = _chunk_size(chunk_bytes)
+    source = Path(source)
+    _check_output_file(stream, source)
+    file, initial = _open_local(source)
+    with (
+        file,
+        ArchiveReader._from_stream(
+            file,
+            source_encryption_key,
+            expected_index_sha256=expected_index_sha256,
+        ) as reader,
+    ):
+        selected, output_metadata = _export_selection(reader, names, metadata)
+        header = _output_header(reader, selected, output_metadata)
+        reader.verify(selected)
+
+        def verify_source():
+            _verify_source(file, source, initial)
+
+        verify_source()
+        _write_checkpoint(
+            _BlockingOutput(stream),
+            reader,
+            selected,
+            header,
+            chunk_bytes,
+            check_cancel=verify_source,
+        )
+        verify_source()
+        flush = getattr(stream, "flush", None)
+        if callable(flush):
+            flush()
+        return (
+            _HEADER_BYTES.size
+            + len(header)
+            + sum(reader.info(name).nbytes for name in selected)
+        )

@@ -1,0 +1,145 @@
+import io
+import os
+import struct
+import threading
+
+import pytest
+import torch
+
+from tensorizer import (
+    ArchiveReader,
+    IntegrityError,
+    export_safetensors,
+    export_safetensors_stream,
+)
+from tensorizer.archive import save_state_dict
+
+
+def test_safetensors_pipe_output_matches_the_official_reader_and_local_export(
+    tmp_path,
+):
+    official = pytest.importorskip("safetensors.torch")
+    source, standard, drained = (
+        tmp_path / name
+        for name in (
+            "source.tza",
+            "standard.safetensors",
+            "drained.safetensors",
+        )
+    )
+    weights = torch.arange((1 << 20) // 4 + 7, dtype=torch.float32)
+    state = {
+        "large": weights,
+        "scalar": torch.tensor(7),
+        "skipped": torch.arange(43),
+    }
+    save_state_dict(state, source, compression="zlib")
+    names = ("scalar", "large")
+    export_safetensors(source, standard, names=names)
+    with ArchiveReader(source) as archive:
+        anchor = archive.index_sha256
+    read_end, write_end = os.pipe()
+    lengths = []
+    errors = []
+
+    def send():
+        try:
+            with os.fdopen(write_end, "wb", buffering=0) as outbound:
+                result = export_safetensors_stream(
+                    source,
+                    outbound,
+                    names=names,
+                    expected_index_sha256=anchor,
+                )
+                assert not outbound.closed and not outbound.seekable()
+                lengths.append(result)
+        except BaseException as error:
+            errors.append(error)
+
+    sender = threading.Thread(target=send)
+    sender.start()
+    try:
+        with os.fdopen(read_end, "rb") as inbound, drained.open("wb") as target:
+            for block in iter(lambda: inbound.read(32768), b""):
+                target.write(block)
+    finally:
+        sender.join(timeout=5)
+    assert not sender.is_alive() and not errors
+    assert lengths == [standard.stat().st_size]
+    assert drained.read_bytes() == standard.read_bytes()
+    reopened = official.load_file(drained)
+    assert reopened.keys() == set(names)
+    assert all(reopened[name].equal(state[name]) for name in names)
+
+
+def test_encrypted_safetensors_stream_handles_a_short_writer(tmp_path):
+    official = pytest.importorskip("safetensors.torch")
+    pytest.importorskip("cryptography")
+
+    class ShortWriter(io.BytesIO):
+        def write(self, data):
+            return super().write(data[: min(len(data), 7)])
+
+    source = tmp_path / "model.tze"
+    value = torch.tensor([1.25, -3, 8.5], dtype=torch.bfloat16)
+    key = bytes(range(32))
+    save_state_dict({"weight": value}, source, encryption_key=key)
+    output = ShortWriter()
+    with pytest.raises(ValueError, match="plaintext_output=True"):
+        export_safetensors_stream(source, output, source_encryption_key=key)
+    assert output.getvalue() == b""
+    count = export_safetensors_stream(
+        source,
+        output,
+        source_encryption_key=key,
+        plaintext_output=True,
+        chunk_bytes=2,
+    )
+    result = output.getvalue()
+    assert not output.closed and len(result) == count
+    assert official.load(result)["weight"].equal(value)
+
+
+def test_safetensors_stream_checks_archive_integrity_before_writing_header(
+    tmp_path,
+):
+    source = tmp_path / "model.tza"
+    save_state_dict(
+        {"first": torch.arange(20), "last": torch.arange(31)}, source
+    )
+    with ArchiveReader(source) as archive:
+        offset = archive.info("last").offset
+    with source.open("r+b") as file:
+        file.seek(offset)
+        before = file.read(1)
+        file.seek(offset)
+        file.write(bytes([before[0] ^ 1]))
+    output = io.BytesIO(b"prior output")
+    output.seek(0, io.SEEK_END)
+    with pytest.raises(IntegrityError, match="last.*SHA-256"):
+        export_safetensors_stream(source, output)
+    assert output.getvalue() == b"prior output"
+
+
+def test_safetensors_stream_rechecks_source_before_emitting_payload(tmp_path):
+    source = tmp_path / "model.tza"
+    save_state_dict({"weight": torch.arange(20)}, source)
+    with ArchiveReader(source) as archive:
+        offset = archive.info("weight").offset
+
+    class ChangingOutput(io.BytesIO):
+        def write(self, data):
+            if self.tell() == 0:
+                with source.open("r+b") as file:
+                    file.seek(offset)
+                    original = file.read(1)
+                    file.seek(offset)
+                    file.write(bytes([original[0] ^ 1]))
+            return super().write(data)
+
+    output = ChangingOutput()
+    with pytest.raises(IntegrityError, match="changed during conversion"):
+        export_safetensors_stream(source, output)
+    actual = output.getvalue()
+    (header_length,) = struct.unpack_from("<Q", actual)
+    assert len(actual) == 8 + header_length
