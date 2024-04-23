@@ -1,6 +1,8 @@
 import io
 import os
 import struct
+import subprocess
+import sys
 import threading
 
 import pytest
@@ -143,3 +145,39 @@ def test_safetensors_stream_rechecks_source_before_emitting_payload(tmp_path):
     actual = output.getvalue()
     (header_length,) = struct.unpack_from("<Q", actual)
     assert len(actual) == 8 + header_length
+
+
+def test_safetensors_stdout_cli_exports_exact_wire_bytes_and_checks_source_pin(
+    tmp_path,
+):
+    official = pytest.importorskip("safetensors.torch")
+    source, output = tmp_path / "source.tza", tmp_path / "expected.safetensors"
+    value = torch.arange(28, dtype=torch.int32).reshape(4, 7)
+    save_state_dict({"weight": value, "skip": torch.ones(67)}, source)
+    with ArchiveReader(source) as archive:
+        anchor = archive.index_sha256
+    command = [
+        sys.executable,
+        "-m",
+        "tensorizer",
+        "export-safetensors",
+        str(source),
+    ]
+    bad = subprocess.run(
+        [*command, "-", "weight", "--expected-index-sha256", "0" * 64],
+        capture_output=True,
+        timeout=15,
+    )
+    assert bad.returncode == 1 and bad.stdout == b""
+    assert b"trusted SHA-256" in bad.stderr
+    actual = subprocess.check_output(
+        [*command, "-", "weight", "--expected-index-sha256", anchor], timeout=15
+    )
+    subprocess.run(
+        [*command, str(output), "weight", "--expected-index-sha256", anchor],
+        check=True,
+        timeout=15,
+    )
+    assert actual == output.read_bytes()
+    selected = official.load(actual)
+    assert list(selected) == ["weight"] and selected["weight"].equal(value)

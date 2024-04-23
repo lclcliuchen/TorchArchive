@@ -733,15 +733,19 @@ def _import_safetensors(args):
 
 
 def _export_safetensors(args):
-    from .safetensors_io import export_safetensors
+    from .safetensors_io import export_safetensors, export_safetensors_stream
 
-    export_safetensors(
-        args.source,
-        args.destination,
-        names=args.names or None,
-        source_encryption_key=_key_file(args.key_file, output=args.destination),
-        plaintext_output=args.plaintext_output,
-    )
+    destination = None if str(args.destination) == "-" else args.destination
+    options = {
+        "names": args.names or None,
+        "source_encryption_key": _key_file(args.key_file, output=destination),
+        "plaintext_output": args.plaintext_output,
+        "expected_index_sha256": args.expected_index_sha256,
+    }
+    if destination is None:
+        export_safetensors_stream(args.source, sys.stdout.buffer, **options)
+    else:
+        export_safetensors(args.source, destination, **options)
 
 
 def _import_safetensors_index(args):
@@ -1310,7 +1314,7 @@ def main(argv=None):
     )
     safe_export = commands.add_parser(
         "export-safetensors",
-        help="stream an archive into a local Safetensors file",
+        help="stream an archive into a Safetensors file or standard output",
     )
     for command in (safe_import, safe_export):
         command.add_argument("source", type=Path)
@@ -1329,6 +1333,10 @@ def main(argv=None):
         "--plaintext-output",
         action="store_true",
         help="permit unencrypted output from a protected archive",
+    )
+    safe_export.add_argument(
+        "--expected-index-sha256",
+        help="trusted SHA-256 of the source archive index",
     )
     safe_export.set_defaults(run=_export_safetensors)
 
