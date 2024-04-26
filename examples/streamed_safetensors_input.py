@@ -10,9 +10,13 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load, save_file
 
-from tensorizer import ArchiveReader, import_safetensors_stream
+from tensorizer import (
+    ArchiveReader,
+    export_safetensors_stream,
+    import_safetensors_stream,
+)
 
 
 def main():
@@ -79,12 +83,39 @@ def main():
             assert list(restored) == [name]
             assert restored[name].equal(expected)
             assert restored.info(name).sha256 == selected_digest
+
+        read_end, write_end = os.pipe()
+        emitted_sizes = []
+
+        def emit():
+            try:
+                with os.fdopen(write_end, "wb", buffering=0) as target:
+                    emitted_sizes.append(
+                        export_safetensors_stream(output, target)
+                    )
+            except OSError as error:
+                errors.append(error)
+
+        sender = Thread(target=emit)
+        sender.start()
+        try:
+            with os.fdopen(read_end, "rb") as pipe:
+                wire = pipe.read()
+        finally:
+            sender.join(timeout=5)
+        assert not sender.is_alive()
+        if errors:
+            raise errors[0]
+        assert emitted_sizes == [len(wire)]
+        checked = load(wire)
+        assert list(checked) == [name] and checked[name].equal(expected)
         print(
             json.dumps(
                 {
                     "source_frame_bytes": wire_size,
                     "selected_payload_bytes": expected.nbytes,
                     "native_archive_bytes": output.stat().st_size,
+                    "exported_frame_bytes": len(wire),
                     "selected_values_and_digest_match": True,
                     "math_threads": torch.get_num_threads(),
                 },

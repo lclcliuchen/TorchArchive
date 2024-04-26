@@ -106,6 +106,25 @@ cat model.safetensors | tensorizer import-safetensors - model.tza encoder.weight
 input. Repeat `--tensor-sha256 NAME SHA256` for each selected tensor with
 either `import-safetensors` or `import-safetensors-index`.
 
+#### Export Safetensors to a writable stream
+
+Use `export_safetensors_stream` with a local native archive and a blocking
+binary output. It verifies the requested tensor payloads before writing the
+Safetensors header, then rereads bounded chunks from the same source revision.
+The call returns the bytes written and leaves the stream open. Standard
+output uses the same path when the destination is `-`. Use the file export
+when the consumer needs an atomically replaced output path.
+
+```sh
+tensorizer export-safetensors model.tza - encoder.weight \
+  | tensorizer import-safetensors - encoder.tza encoder.weight --max-stream-bytes 67108864
+```
+
+Supply `expected_index_sha256` or `--expected-index-sha256` to select a
+trusted native archive revision. An encrypted native input requires explicit
+permission to emit plaintext through `plaintext_output=True` or
+`--plaintext-output`.
+
 #### Read selected remote Safetensors shards
 
 ```sh

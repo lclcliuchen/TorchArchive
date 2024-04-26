@@ -214,4 +214,5 @@ python examples/streamed_safetensors_input.py
 The official library writes a Safetensors file with one selected tensor and
 a larger unused tensor. The example reads the file through an OS pipe,
 verifies the selected wire header and tensor digest, and restores the
-selected values from the new native archive.
+selected values from the new native archive. It then exports those values
+over a second pipe and checks them with the official Safetensors loader.
