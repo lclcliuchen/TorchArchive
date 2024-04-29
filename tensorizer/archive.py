@@ -46,7 +46,7 @@ from ._redis import (
     put_verified_redis_archive,
 )
 from ._s3 import S3RangeFile
-from ._stream_region import AppendedArchive, StreamRegion
+from ._stream_region import AppendedArchive, ForwardArchive, StreamRegion
 from ._tensor_out import read_into as _read_into
 from ._tensor_out import read_into_many as _read_into_many
 from .format import (
@@ -564,6 +564,29 @@ class ArchiveWriter:
         )
         return writer
 
+    @classmethod
+    def to_stream(
+        cls,
+        stream,
+        *,
+        compression="raw",
+        state_metadata=None,
+        encryption_key=None,
+    ):
+        """Write a native archive to a caller-owned blocking binary stream.
+
+        Commit writes the index and footer and flushes the stream. An aborted
+        write can leave incomplete bytes for the consumer to discard.
+        """
+        writer = cls.__new__(cls)
+        writer._initialize(
+            partial(ForwardArchive, stream),
+            compression,
+            state_metadata,
+            encryption_key,
+        )
+        return writer
+
     def _initialize(
         self, open_output, compression, state_metadata, encryption_key
     ):
@@ -791,7 +814,7 @@ class ArchiveWriter:
             raise
 
     def abort(self):
-        """Discard staged writes without modifying a previously published archive."""
+        """Abort this writer and discard any staged output."""
         with contextlib.suppress(OSError):
             self._output.close()
         self._file = self._output.file

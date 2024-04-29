@@ -11,6 +11,7 @@ from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from ._stream_region import BlockingOutput
 from .archive import (
     CHUNK_BYTES,
     ArchiveReader,
@@ -67,25 +68,6 @@ class _TensorRange:
     shape: tuple[int, ...]
     start: int
     end: int
-
-
-class _BlockingOutput:
-    def __init__(self, stream):
-        self.stream = stream
-
-    def write(self, data):
-        with memoryview(data) as view:
-            size = len(view)
-            written = 0
-            while written < size:
-                with view[written:] as pending:
-                    count = self.stream.write(pending)
-                if type(count) is not int or not 0 < count <= size - written:
-                    raise OSError(
-                        "Safetensors stream returned an invalid write count"
-                    )
-                written += count
-        return size
 
 
 def _revision(metadata):
@@ -718,10 +700,7 @@ def export_safetensors_stream(
     checks the input revision during replay. It returns the physical byte
     count and leaves the output stream open.
     """
-    if isinstance(stream, io.TextIOBase) or not callable(
-        getattr(stream, "write", None)
-    ):
-        raise TypeError("Safetensors output must be a blocking binary stream")
+    output = BlockingOutput(stream, "Safetensors")
     _check_plaintext_output(source_encryption_key, plaintext_output)
     chunk_bytes = _chunk_size(chunk_bytes)
     source = Path(source)
@@ -744,7 +723,7 @@ def export_safetensors_stream(
 
         verify_source()
         _write_checkpoint(
-            _BlockingOutput(stream),
+            output,
             reader,
             selected,
             header,
@@ -752,9 +731,7 @@ def export_safetensors_stream(
             check_cancel=verify_source,
         )
         verify_source()
-        flush = getattr(stream, "flush", None)
-        if callable(flush):
-            flush()
+        output.flush()
         return (
             _HEADER_BYTES.size
             + len(header)

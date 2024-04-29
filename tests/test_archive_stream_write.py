@@ -118,3 +118,104 @@ def test_append_and_read_an_encrypted_archive_inside_a_binary_file():
     ) as reader:
         assert reader["weight"].equal(weights)
     assert file.tell() == len(prefix) + length + len(b"outer footer")
+
+
+class _WriteOnly:
+    def __init__(self, limit=13):
+        self.data = bytearray()
+        self.limit = limit
+        self.flushed = False
+
+    def write(self, data):
+        written = min(self.limit, len(data))
+        self.data.extend(data[:written])
+        return written
+
+    def flush(self):
+        self.flushed = True
+
+
+@pytest.mark.parametrize("codec", ["raw", "zlib"])
+def test_forward_writer_handles_short_writes_without_a_seek_or_temporary_file(
+    tmp_path, monkeypatch, codec
+):
+    values = {"odd": torch.arange(63)[::2], "empty": torch.empty(0)}
+    metadata = {"": {"version": 3}}
+    path = tmp_path / "regular.tza"
+    with ArchiveWriter(
+        path, compression=codec, state_metadata=metadata
+    ) as writer:
+        for name, value in values.items():
+            writer.add(name, value)
+    sink = _WriteOnly()
+
+    def reject_temporary(*args, **kwargs):
+        pytest.fail("forward writer attempted to stage archive data")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "tensorizer.archive.tempfile.NamedTemporaryFile", reject_temporary
+        )
+        patch.setattr(
+            "tensorizer.archive.tempfile.TemporaryFile", reject_temporary
+        )
+        with ArchiveWriter.to_stream(
+            sink, compression=codec, state_metadata=metadata
+        ) as writer:
+            for name, value in values.items():
+                writer.add(name, value)
+        writer.commit()
+    assert sink.flushed and sink.data == path.read_bytes()
+    with ArchiveReader.from_stream(
+        io.BytesIO(sink.data), length=len(sink.data)
+    ) as reader:
+        assert reader.state_metadata == metadata
+        assert all(reader[name].equal(value) for name, value in values.items())
+
+
+def test_forward_writer_can_commit_an_encrypted_archive():
+    pytest.importorskip("cryptography")
+    sink = _WriteOnly()
+    key = bytes(range(32))
+    weight = torch.arange(257, dtype=torch.float32)
+    with ArchiveWriter.to_stream(sink, encryption_key=key) as writer:
+        writer.add("weight", weight)
+    assert sink.flushed
+    with ArchiveReader.from_stream(
+        io.BytesIO(sink.data), length=len(sink.data), encryption_key=key
+    ) as reader:
+        assert reader["weight"].equal(weight)
+    sink.data[len(sink.data) // 2] ^= 1
+    with pytest.raises(ArchiveError):
+        with ArchiveReader.from_stream(
+            io.BytesIO(sink.data), length=len(sink.data), encryption_key=key
+        ) as reader:
+            reader.verify()
+
+
+def test_forward_writer_does_not_emit_a_footer_after_bad_source_or_sink():
+    from tensorizer import IntegrityError
+
+    sink = _WriteOnly()
+    with pytest.raises(IntegrityError, match="SHA-256"):
+        with ArchiveWriter.to_stream(sink) as writer:
+            writer.add_bytes(
+                "payload",
+                "uint8",
+                (256,),
+                (bytes(range(256)),),
+                expected_sha256="0" * 64,
+            )
+    assert sink.data and not sink.flushed
+    with pytest.raises(ArchiveError, match="footer"):
+        ArchiveReader.from_stream(io.BytesIO(sink.data), length=len(sink.data))
+
+    sink = _WriteOnly()
+    with pytest.raises(OSError, match="invalid write count"):
+        with ArchiveWriter.to_stream(sink) as writer:
+            sink.limit = 0
+            writer.add("blocked", torch.ones(4))
+    with pytest.raises(ValueError, match="aborted"):
+        writer.commit()
+    sink.limit = 4
+    assert sink.write(b"tail") == 4 and not sink.flushed

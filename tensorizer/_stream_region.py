@@ -1,4 +1,4 @@
-"""A bounded archive cursor over a caller-provided seekable binary file."""
+"""Bounded archive cursors and writers over caller-provided binary streams."""
 
 import io
 import os
@@ -15,6 +15,71 @@ def _stream_extent(source):
         return initial, source.tell()
     finally:
         source.seek(initial)
+
+
+class BlockingOutput:
+    """Write an entire byte buffer to a blocking output that may write short."""
+
+    def __init__(self, stream, label):
+        if isinstance(stream, io.TextIOBase) or not callable(
+            getattr(stream, "write", None)
+        ):
+            raise TypeError(f"{label} output must be a blocking binary stream")
+        self.stream = stream
+        self._label = label
+
+    def write(self, data):
+        with memoryview(data).cast("B") as view:
+            size = len(view)
+            written = 0
+            while written < size:
+                with view[written:] as pending:
+                    count = self.stream.write(pending)
+                if type(count) is not int or not 0 < count <= size - written:
+                    raise OSError(
+                        f"{self._label} stream returned an invalid write count"
+                    )
+                written += count
+        return size
+
+    def flush(self):
+        flush = getattr(self.stream, "flush", None)
+        if callable(flush):
+            flush()
+
+
+class ForwardArchive(BlockingOutput):
+    """Count relative offsets on an output that cannot seek or truncate."""
+
+    def __init__(self, stream):
+        super().__init__(stream, "Archive")
+        self._length = 0
+        self.closed = False
+        self.committed = False
+
+    @property
+    def file(self):
+        return self
+
+    def tell(self):
+        if self.closed:
+            raise ValueError("Archive output is closed")
+        return self._length
+
+    def write(self, data):
+        if self.closed:
+            raise ValueError("Archive output is closed")
+        written = super().write(data)
+        self._length += written
+        return written
+
+    def commit(self):
+        self.flush()
+        self.committed = True
+        self.close()
+
+    def close(self):
+        self.closed = True
 
 
 class StreamRegion(RangeFile):
