@@ -181,3 +181,18 @@ def test_safetensors_stdout_cli_exports_exact_wire_bytes_and_checks_source_pin(
     assert actual == output.read_bytes()
     selected = official.load(actual)
     assert list(selected) == ["weight"] and selected["weight"].equal(value)
+
+
+def test_safetensors_stream_rejects_buffered_output_sharing_source_inode(
+    tmp_path,
+):
+    source = tmp_path / "model.tza"
+    target = tmp_path / "source-alias.tza"
+    save_state_dict({"weight": torch.arange(20)}, source)
+    original = source.read_bytes()
+    target.hardlink_to(source)
+    with target.open("ab") as output:
+        with pytest.raises(ValueError, match="must be separate files"):
+            export_safetensors_stream(source, output)
+        assert output.tell() == len(original) and not output.closed
+    assert source.read_bytes() == original

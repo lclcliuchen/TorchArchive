@@ -217,7 +217,7 @@ def _separate_paths(source, destination):
 
 
 def _check_output_file(source, destination):
-    if isinstance(source, (io.FileIO, io.BufferedReader, io.BufferedRandom)):
+    if isinstance(source, (io.FileIO, io.BufferedIOBase)):
         with contextlib.suppress(FileNotFoundError, io.UnsupportedOperation):
             if os.path.samestat(os.fstat(source.fileno()), destination.stat()):
                 raise ValueError("Input and output must be separate files")
