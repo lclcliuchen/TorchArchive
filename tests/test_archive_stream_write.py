@@ -219,3 +219,33 @@ def test_forward_writer_does_not_emit_a_footer_after_bad_source_or_sink():
         writer.commit()
     sink.limit = 4
     assert sink.write(b"tail") == 4 and not sink.flushed
+
+
+def test_save_state_dict_to_stream_retains_module_metadata_and_encoding_order(
+    tmp_path,
+):
+    from tensorizer import save_state_dict, save_state_dict_to_stream
+
+    torch.manual_seed(11)
+    model = torch.nn.Sequential(
+        torch.nn.Linear(4, 11), torch.nn.BatchNorm1d(11)
+    )
+    state = model.state_dict()
+    sink = _WriteOnly()
+    target = tmp_path / "regular.tza"
+    save_state_dict(state, target, compression="zlib")
+    save_state_dict_to_stream(state, sink, compression="zlib", encode_workers=2)
+    assert sink.data == target.read_bytes()
+    with ArchiveReader.from_stream(
+        io.BytesIO(sink.data), length=len(sink.data)
+    ) as archive:
+        assert list(archive) == list(state)
+        assert archive.state_metadata == state._metadata
+        assert all(
+            archive[name].equal(weight) for name, weight in state.items()
+        )
+
+    unused = _WriteOnly()
+    with pytest.raises(ValueError, match="encode_workers"):
+        save_state_dict_to_stream(state, unused, encode_workers=0)
+    assert not unused.data

@@ -1823,11 +1823,43 @@ def save_state_dict(
     Up to four encoding workers can hash and compress independent dense
     CPU tensors. The writer adds payloads to the archive in state order.
     """
+    _save_state_dict(
+        state_dict,
+        partial(ArchiveWriter, path),
+        compression=compression,
+        encryption_key=encryption_key,
+        encode_workers=encode_workers,
+    )
+
+
+def save_state_dict_to_stream(
+    state_dict,
+    stream,
+    *,
+    compression="raw",
+    encryption_key=None,
+    encode_workers=1,
+):
+    """Serialize a flat PyTorch state dictionary to a blocking binary stream.
+
+    The caller owns the stream. A failed write may leave an incomplete frame.
+    """
+    _save_state_dict(
+        state_dict,
+        partial(ArchiveWriter.to_stream, stream),
+        compression=compression,
+        encryption_key=encryption_key,
+        encode_workers=encode_workers,
+    )
+
+
+def _save_state_dict(
+    state_dict, writer_factory, *, compression, encryption_key, encode_workers
+):
     if not isinstance(state_dict, Mapping):
         raise TypeError("Expected a mapping from tensor names to tensors")
     encode_workers = check_worker_count(encode_workers, "encode_workers")
-    with ArchiveWriter(
-        path,
+    with writer_factory(
         compression=compression,
         state_metadata=getattr(state_dict, "_metadata", None),
         encryption_key=encryption_key,

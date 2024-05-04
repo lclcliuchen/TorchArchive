@@ -14,6 +14,7 @@ from .archive import (
     publish_redis_archive,
     repack_archive,
     save_state_dict,
+    save_state_dict_to_stream,
 )
 from .compose import TensorSelection, compose_archive
 from .delta import apply_delta, create_delta
@@ -158,6 +159,7 @@ __all__ = [
     "replicate_archive",
     "replicate_archive_to_s3",
     "save_state_dict",
+    "save_state_dict_to_stream",
     "save_torch_checkpoint",
     "split_archive",
     "verify_module",
