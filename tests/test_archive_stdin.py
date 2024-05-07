@@ -138,3 +138,70 @@ def test_stream_flags_require_standard_input_and_an_explicit_bound(archive):
     assert (
         wrong_source.returncode == 1 and b"require '-'" in wrong_source.stderr
     )
+
+
+def test_pack_stdout_and_unpack_stdin_preserve_encrypted_state(
+    archive, tmp_path
+):
+    pytest.importorskip("cryptography")
+    _, state = archive
+    checkpoint, restored, key = [
+        tmp_path / name for name in ("input.pt", "restored.pt", "state.key")
+    ]
+    torch.save(state, checkpoint)
+    key.write_bytes(bytes(range(32)))
+    output = _run(
+        [
+            "pack",
+            str(checkpoint),
+            "-",
+            "--compression",
+            "zlib",
+            "--encode-workers",
+            "2",
+            "--key-file",
+            str(key),
+        ],
+        b"",
+    )
+    assert output.stdout.startswith(b"TZE") and not output.stderr
+    _run(
+        [
+            "unpack",
+            "-",
+            str(restored),
+            "--stream-bytes",
+            str(len(output.stdout)),
+            "--stream-sha256",
+            hashlib.sha256(output.stdout).hexdigest(),
+            "--key-file",
+            str(key),
+        ],
+        output.stdout,
+    )
+    result = torch.load(restored, map_location="cpu", weights_only=True)
+    assert result.keys() == state.keys()
+    assert all(result[name].equal(value) for name, value in state.items())
+
+
+def test_pack_stdout_rejects_invalid_state_and_input_descriptor(
+    archive, tmp_path
+):
+    _, state = archive
+    source = tmp_path / "state.pt"
+    torch.save(list(state.values()), source)
+    bad = _run(["pack", str(source), "-"], b"", check=False)
+    assert bad.returncode == 1 and not bad.stdout
+    assert b"Expected a mapping" in bad.stderr
+
+    torch.save(state, source)
+    original = source.read_bytes()
+    with source.open("ab") as output:
+        failed = subprocess.run(
+            [sys.executable, "-m", "tensorizer", "pack", str(source), "-"],
+            stdout=output,
+            stderr=subprocess.PIPE,
+            timeout=15,
+        )
+    assert failed.returncode == 1 and b"separate files" in failed.stderr
+    assert source.read_bytes() == original

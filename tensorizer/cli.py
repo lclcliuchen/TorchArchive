@@ -24,11 +24,13 @@ from .archive import (
     DEFAULT_MAX_TENSOR_BYTES,
     ArchiveReader,
     _AtomicFile,
+    _check_output_file,
     _separate_paths,
     _write,
     publish_redis_archive,
     repack_archive,
     save_state_dict,
+    save_state_dict_to_stream,
 )
 from .format import CODECS, KEY_BYTES, MAX_INDEX_BYTES
 from .rows import TensorRowReader, build_row_index
@@ -94,12 +96,23 @@ def _reader(args, *, output=None):
 
 
 def _pack(args):
-    _separate_paths(args.source, args.destination)
-    key = _key_file(args.key_file, output=args.destination)
+    if args.destination == "-":
+        archive_file = None
+        output = sys.stdout.buffer
+        _check_output_file(output, args.source)
+        if args.key_file is not None:
+            _check_output_file(output, args.key_file)
+        save = save_state_dict_to_stream
+    else:
+        archive_file = Path(args.destination)
+        _separate_paths(args.source, archive_file)
+        output = archive_file
+        save = save_state_dict
+    key = _key_file(args.key_file, output=archive_file)
     state = torch.load(args.source, map_location="cpu", weights_only=True)
-    save_state_dict(
+    save(
         state,
-        args.destination,
+        output,
         compression=args.compression,
         encryption_key=key,
         encode_workers=args.encode_workers,
@@ -1111,7 +1124,9 @@ def main(argv=None):
         "pack", help="convert a PyTorch tensor state dictionary"
     )
     pack.add_argument("source", type=Path)
-    pack.add_argument("destination", type=Path)
+    pack.add_argument(
+        "destination", help="archive path or '-' for binary standard output"
+    )
     pack.add_argument("--compression", choices=CODECS, default="raw")
     pack.add_argument(
         "--encode-workers",
