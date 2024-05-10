@@ -42,6 +42,20 @@ with a version counter use the worker pool, including strided views. Keep the st
 saving. Entries stay in state-dictionary order, and the writer finishes any
 authenticated framing before replacing the destination.
 
+### Write an archive to a binary stream
+
+Use `save_state_dict_to_stream(state, sink)` to send a flat state dictionary
+to a blocking binary writer, such as a pipe. Use
+`ArchiveWriter.to_stream(sink)` when appending individual tensors or logical
+byte blocks. Both write directly and keep the sink open after finishing and
+flushing one complete archive. The sink starts at the beginning of the new
+frame, and the caller controls any surrounding framing. If writing fails
+after transfer starts, discard the incomplete frame.
+
+The [pipe example](../examples/streamed_archive_input.py) writes two frames
+and reads them back using exact lengths and SHA-256 digests. The reader
+spools each input frame because the native index is at the end of the frame.
+
 ### Save NumPy arrays directly
 
 Use `ArchiveWriter.add_numpy` with an existing NumPy array or memory map.

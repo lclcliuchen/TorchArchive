@@ -1,4 +1,4 @@
-"""Receive two verified archive frames on an ordinary OS pipe."""
+"""Write and receive two verified archive frames over an OS pipe."""
 
 import hashlib
 import json
@@ -9,7 +9,7 @@ from threading import Thread
 
 import torch
 
-from tensorizer import ArchiveReader, save_state_dict
+from tensorizer import ArchiveReader, save_state_dict, save_state_dict_to_stream
 
 
 def main():
@@ -32,12 +32,11 @@ def main():
         def send():
             try:
                 with os.fdopen(write_end, "wb") as sink:
-                    for path in paths:
-                        with path.open("rb") as source:
-                            for block in iter(lambda: source.read(32768), b""):
-                                sink.write(block)
+                    for tensor in values:
+                        save_state_dict_to_stream({"weight": tensor}, sink)
+                    assert not sink.closed and not sink.seekable()
                     sink.write(trailer)
-            except OSError as error:
+            except Exception as error:
                 failed.append(error)
 
         transfer = Thread(target=send)

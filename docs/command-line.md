@@ -36,6 +36,17 @@ scratch directory.
 cat model.tza | tensorizer verify - weight --max-stream-bytes 10485760
 ```
 
+Pass `-` as the destination for `pack` to write only archive bytes to
+standard output. The sender writes directly to the pipe and the receiver
+spools within its configured limit. An interrupted sender can leave an
+incomplete frame. Prefer a file destination when publishing a local archive
+with atomic replacement.
+
+```sh
+tensorizer pack model.pt - --compression zlib | \
+  tensorizer verify - weight --max-stream-bytes 10485760
+```
+
 Use `export-numpy` to write a single named tensor to a standard `.npy` file.
 The command verifies the selected data in bounded chunks and replaces the
 destination only after the payload passes verification. It accepts a trusted
