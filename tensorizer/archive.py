@@ -216,10 +216,18 @@ def _separate_paths(source, destination):
         raise ValueError("Input and output must be separate files")
 
 
+def _binary_file_stat(file):
+    if isinstance(file, (io.FileIO, io.BufferedIOBase)):
+        with contextlib.suppress(io.UnsupportedOperation):
+            return os.fstat(file.fileno())
+    return None
+
+
 def _check_output_file(source, destination):
-    if isinstance(source, (io.FileIO, io.BufferedIOBase)):
-        with contextlib.suppress(FileNotFoundError, io.UnsupportedOperation):
-            if os.path.samestat(os.fstat(source.fileno()), destination.stat()):
+    source_stat = _binary_file_stat(source)
+    if source_stat is not None:
+        with contextlib.suppress(FileNotFoundError):
+            if os.path.samestat(source_stat, destination.stat()):
                 raise ValueError("Input and output must be separate files")
 
 

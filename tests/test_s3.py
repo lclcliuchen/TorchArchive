@@ -568,3 +568,28 @@ def test_structured_checkpoint_uses_versioned_s3_ranges_for_typed_selection(
             assert parse_qs(urlsplit(path).query) == {"versionId": [_VERSION]}
     finally:
         client.close()
+
+
+def test_open_versioned_s3_reader_exports_verified_safetensors_stream(
+    tmp_path, make_endpoint
+):
+    from tensorizer import export_safetensors_stream
+
+    safe_torch = pytest.importorskip("safetensors.torch")
+    path = tmp_path / "weights.tza"
+    selected = torch.arange(47, dtype=torch.float64)
+    save_state_dict({"unused": torch.ones(257), "weight": selected}, path)
+    client, requests = make_endpoint(path.read_bytes())
+    with ArchiveReader(_VERSIONED_URI, s3=True, s3_client=client) as reader:
+        info = reader.info("weight")
+        requests.clear()
+        target = io.BytesIO()
+        export_safetensors_stream(reader, target, names="weight")
+        assert safe_torch.load(target.getvalue())["weight"].equal(selected)
+        assert len(requests) == 2
+        for method, route, span, condition in requests:
+            assert method == "GET" and condition == _ETAG
+            assert parse_qs(urlsplit(route).query) == {"versionId": [_VERSION]}
+            assert (
+                span == f"bytes={info.offset}-{info.offset + info.nbytes - 1}"
+            )

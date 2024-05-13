@@ -1149,3 +1149,57 @@ def test_remote_split_uses_native_index_pin_and_batches_each_output_shard(
         assert len(archive.shard_files) == 2
         assert list(archive) == ["a", "b", "c", "d"]
         assert all(archive.read(name).equal(values[name]) for name in archive)
+
+
+def test_safetensors_export_from_open_http_reader_only_fetches_selected_payloads(
+    tmp_path, endpoint
+):
+    import io
+
+    from tensorizer import export_safetensors, export_safetensors_stream
+
+    safe_torch = pytest.importorskip("safetensors.torch")
+    source, output = (
+        tmp_path / name for name in ("native.tza", "weights.safetensors")
+    )
+    value = torch.arange(1 << 18, dtype=torch.int32)
+    save_state_dict(
+        {"unused": torch.ones(1 << 20, dtype=torch.uint8), "weight": value},
+        source,
+    )
+    endpoint.archive = source.read_bytes()
+    with ArchiveReader(
+        endpoint.url, http=True, max_tensor_bytes=1, prefetch_workers=2
+    ) as reader:
+        info = reader.info("weight")
+        expected_range = (
+            info.offset,
+            info.offset + info.nbytes - 1,
+            endpoint.etag,
+        )
+        endpoint.requests.clear()
+        export_safetensors(reader, output, names=("weight",))
+        assert [request[:3] for request in endpoint.requests] == [
+            expected_range
+        ]
+        endpoint.requests.clear()
+        sink = io.BytesIO()
+        export_safetensors_stream(reader, sink, names=("weight",))
+        assert [request[:3] for request in endpoint.requests] == [
+            expected_range
+        ] * 2
+        assert sink.getvalue() == output.read_bytes()
+        assert safe_torch.load_file(output)["weight"].equal(value)
+
+        baseline = output.read_bytes()
+        damaged = bytearray(endpoint.archive)
+        damaged[info.offset + info.nbytes - 1] ^= 1
+        endpoint.archive = damaged
+        with pytest.raises(IntegrityError, match="weight.*SHA-256"):
+            export_safetensors(reader, output, names=("weight",))
+        assert output.read_bytes() == baseline
+        with pytest.raises(IntegrityError, match="weight.*SHA-256"):
+            export_safetensors_stream(
+                reader, output := io.BytesIO(), names=("weight",)
+            )
+        assert not output.getvalue()

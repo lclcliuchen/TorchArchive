@@ -7,16 +7,17 @@ import os
 import stat
 import struct
 from collections.abc import Mapping
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from ._stream_region import BlockingOutput
+from ._stream_region import BlockingOutput, StreamRegion
 from .archive import (
     CHUNK_BYTES,
     ArchiveReader,
     ArchiveWriter,
     _AtomicFile,
+    _binary_file_stat,
     _check_output_file,
     _hex_digest,
     _positive_integer,
@@ -471,10 +472,13 @@ def _write_checkpoint(
     _write(file, _HEADER_BYTES.pack(len(header)))
     _write(file, header)
     for name in names:
-        for chunk in reader.iter_bytes(name, chunk_bytes=chunk_bytes):
-            if check_cancel is not None:
-                check_cancel()
-            _write(file, chunk)
+        with closing(
+            reader.iter_bytes(name, chunk_bytes=chunk_bytes)
+        ) as chunks:
+            for chunk in chunks:
+                if check_cancel is not None:
+                    check_cancel()
+                _write(file, chunk)
 
 
 def import_safetensors(
@@ -644,6 +648,73 @@ def import_safetensors_stream(
     return destination
 
 
+@contextmanager
+def _archive_export_source(
+    source,
+    key,
+    plaintext_output,
+    expected_index_sha256,
+    *,
+    destination=None,
+    stream=None,
+):
+    with ExitStack() as resources:
+        if isinstance(source, ArchiveReader):
+            reader = source
+            if key is not None:
+                raise ValueError(
+                    "An open archive reader already has its source key"
+                )
+            _check_plaintext_output(reader._encrypted or None, plaintext_output)
+            expect = _hex_digest(expected_index_sha256, "archive index")
+            resources.enter_context(reader._lock)
+            if reader._file.closed:
+                raise ValueError("Archive reader is closed")
+            if expect is not None and reader.index_sha256 != expect.hex():
+                raise IntegrityError("Index does not match its trusted SHA-256")
+            path = None
+            file = reader._raw_file
+            if isinstance(file, StreamRegion):
+                file = file.source
+            initial = _binary_file_stat(file)
+        else:
+            _check_plaintext_output(key, plaintext_output)
+            path = Path(source)
+            if destination is not None:
+                _separate_paths(path, destination)
+            file, initial = _open_local(path)
+            resources.enter_context(file)
+            reader = resources.enter_context(
+                ArchiveReader._from_stream(
+                    file, key, expected_index_sha256=expected_index_sha256
+                )
+            )
+
+        output_stat = _binary_file_stat(stream)
+        if (
+            initial is not None
+            and output_stat is not None
+            and os.path.samestat(initial, output_stat)
+        ):
+            raise ValueError("Input and output must be separate files")
+
+        def check():
+            if path is not None:
+                _verify_source(file, path, initial)
+                if destination is not None:
+                    _separate_paths(path, destination)
+            else:
+                if initial is not None and _revision(
+                    _binary_file_stat(file)
+                ) != _revision(initial):
+                    raise IntegrityError("Input file changed during conversion")
+                if destination is not None:
+                    _check_output_file(file, destination)
+
+        check()
+        yield reader, check
+
+
 def export_safetensors(
     source,
     destination,
@@ -655,19 +726,17 @@ def export_safetensors(
     chunk_bytes=CHUNK_BYTES,
     expected_index_sha256=None,
 ):
-    """Write verified little-endian values to an atomically replaced Safetensors file."""
-    _check_plaintext_output(source_encryption_key, plaintext_output)
+    """Stream selected tensors from a path or an open reader to an atomic file."""
     chunk_bytes = _chunk_size(chunk_bytes)
-    source, destination = Path(source), Path(destination)
-    _separate_paths(source, destination)
-    file, initial = _open_local(source)
+    destination = Path(destination)
     with ExitStack() as inputs:
-        inputs.enter_context(file)
-        reader = inputs.enter_context(
-            ArchiveReader._from_stream(
-                file,
+        reader, check = inputs.enter_context(
+            _archive_export_source(
+                source,
                 source_encryption_key,
-                expected_index_sha256=expected_index_sha256,
+                plaintext_output,
+                expected_index_sha256,
+                destination=destination,
             )
         )
         selected, output_metadata = _export_selection(reader, names, metadata)
@@ -676,8 +745,7 @@ def export_safetensors(
             _write_checkpoint(
                 output.file, reader, selected, header, chunk_bytes
             )
-            _verify_source(file, source, initial)
-            _separate_paths(source, destination)
+            check()
             inputs.close()
             output.commit()
     return destination
@@ -694,43 +762,33 @@ def export_safetensors_stream(
     chunk_bytes=CHUNK_BYTES,
     expected_index_sha256=None,
 ):
-    """Verify a local archive and emit selected tensors to a blocking binary stream.
+    """Verify a path or an open archive reader and emit a Safetensors frame.
 
-    The writer checks the selected payloads before emitting the header and
-    checks the input revision during replay. It returns the physical byte
-    count and leaves the output stream open.
+    The writer checks every selected payload before emitting the header.
+    It returns the physical byte count and leaves the streams open.
     """
     output = BlockingOutput(stream, "Safetensors")
-    _check_plaintext_output(source_encryption_key, plaintext_output)
     chunk_bytes = _chunk_size(chunk_bytes)
-    source = Path(source)
-    _check_output_file(stream, source)
-    file, initial = _open_local(source)
-    with (
-        file,
-        ArchiveReader._from_stream(
-            file,
-            source_encryption_key,
-            expected_index_sha256=expected_index_sha256,
-        ) as reader,
-    ):
+    with _archive_export_source(
+        source,
+        source_encryption_key,
+        plaintext_output,
+        expected_index_sha256,
+        stream=stream,
+    ) as (reader, check):
         selected, output_metadata = _export_selection(reader, names, metadata)
         header = _output_header(reader, selected, output_metadata)
         reader.verify(selected)
-
-        def verify_source():
-            _verify_source(file, source, initial)
-
-        verify_source()
+        check()
         _write_checkpoint(
             output,
             reader,
             selected,
             header,
             chunk_bytes,
-            check_cancel=verify_source,
+            check_cancel=check,
         )
-        verify_source()
+        check()
         output.flush()
         return (
             _HEADER_BYTES.size

@@ -196,3 +196,55 @@ def test_safetensors_stream_rejects_buffered_output_sharing_source_inode(
             export_safetensors_stream(source, output)
         assert output.tell() == len(original) and not output.closed
     assert source.read_bytes() == original
+
+
+def test_open_encrypted_embedded_reader_stays_open_and_rejects_peer_destination(
+    tmp_path,
+):
+    official = pytest.importorskip("safetensors.torch")
+    pytest.importorskip("cryptography")
+    from tensorizer import ArchiveWriter
+
+    source = tmp_path / "container.bin"
+    prefix = b"outer data"
+    key = bytes(range(32))
+    values = torch.arange(64, dtype=torch.int16)
+    with source.open("wb") as file:
+        file.write(prefix)
+        with ArchiveWriter.append_to(file, encryption_key=key) as writer:
+            writer.add("a", values)
+    path = tmp_path / "output.safetensors"
+    with (
+        source.open("rb") as file,
+        ArchiveReader.from_file(
+            file, offset=len(prefix), encryption_key=key
+        ) as reader,
+    ):
+        baseline = source.read_bytes()
+        with pytest.raises(ValueError, match="plaintext_output=True"):
+            export_safetensors(reader, path)
+        with pytest.raises(IntegrityError, match="trusted SHA-256"):
+            export_safetensors_stream(
+                reader,
+                io.BytesIO(),
+                plaintext_output=True,
+                expected_index_sha256="0" * 64,
+            )
+        with pytest.raises(ValueError, match="must be separate files"):
+            export_safetensors(reader, source, plaintext_output=True)
+        with source.open("ab") as sink:
+            with pytest.raises(ValueError, match="must be separate files"):
+                export_safetensors_stream(reader, sink, plaintext_output=True)
+        count = export_safetensors_stream(
+            reader,
+            output := io.BytesIO(),
+            names="a",
+            plaintext_output=True,
+            expected_index_sha256=reader.index_sha256.upper(),
+        )
+        export_safetensors(reader, path, names="a", plaintext_output=True)
+        assert count == len(output.getvalue()) and not output.closed
+        assert output.getvalue() == path.read_bytes()
+        assert official.load_file(path)["a"].equal(values)
+        assert reader["a"].equal(values) and not file.closed
+        assert source.read_bytes() == baseline
