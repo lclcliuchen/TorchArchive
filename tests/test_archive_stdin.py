@@ -205,3 +205,46 @@ def test_pack_stdout_rejects_invalid_state_and_input_descriptor(
         )
     assert failed.returncode == 1 and b"separate files" in failed.stderr
     assert source.read_bytes() == original
+
+
+def test_convert_bounded_native_stdin_to_safetensors_stdout(archive, tmp_path):
+    safe_torch = pytest.importorskip("safetensors.torch")
+    path, values = archive
+    wire = path.read_bytes()
+    digest = hashlib.sha256(wire).hexdigest()
+    with ArchiveReader(path) as reader:
+        index = reader.index_sha256
+    verified = _run(
+        [
+            "export-safetensors",
+            "-",
+            "-",
+            "weight",
+            "--stream-bytes",
+            str(len(wire)),
+            "--stream-sha256",
+            digest,
+            "--expected-index-sha256",
+            index,
+        ],
+        wire + b"later frame",
+    )
+    result = safe_torch.load(verified.stdout)
+    assert list(result) == ["weight"] and result["weight"].equal(
+        values["weight"]
+    )
+    target = tmp_path / "preserved.safetensors"
+    target.write_bytes(verified.stdout)
+    failed = _run(
+        [
+            "export-safetensors",
+            "-",
+            str(target),
+            "--max-stream-bytes",
+            str(len(wire) - 1),
+        ],
+        wire,
+        check=False,
+    )
+    assert failed.returncode == 1 and b"byte limit" in failed.stderr
+    assert target.read_bytes() == verified.stdout

@@ -64,18 +64,22 @@ def _keygen(args):
         raise
 
 
+def _archive_stream_settings(args):
+    return {
+        "max_archive_bytes": args.max_stream_bytes,
+        "length": args.stream_bytes,
+        "spool_dir": args.spool_dir,
+        "expected_archive_sha256": args.stream_sha256,
+    }
+
+
 def _reader(args, *, output=None):
     options = {
         "encryption_key": _key_file(args.key_file, output=output),
         "prefetch_workers": getattr(args, "prefetch_workers", 1),
         "expected_index_sha256": args.expected_index_sha256,
     }
-    stream_options = {
-        "max_archive_bytes": args.max_stream_bytes,
-        "length": args.stream_bytes,
-        "spool_dir": args.spool_dir,
-        "expected_archive_sha256": args.stream_sha256,
-    }
+    stream_options = _archive_stream_settings(args)
     if args.archive == "-":
         if args.http or args.s3 or args.redis or args.max_range_retries:
             raise ValueError("Standard input is a local archive stream")
@@ -748,17 +752,37 @@ def _import_safetensors(args):
 def _export_safetensors(args):
     from .safetensors_io import export_safetensors, export_safetensors_stream
 
-    destination = None if str(args.destination) == "-" else args.destination
+    destination = None if args.destination == "-" else Path(args.destination)
+    if destination is None:
+        output = sys.stdout.buffer
+        if args.key_file is not None:
+            _check_output_file(output, args.key_file)
+        export = export_safetensors_stream
+    else:
+        output = destination
+        export = export_safetensors
     options = {
         "names": args.names or None,
-        "source_encryption_key": _key_file(args.key_file, output=destination),
         "plaintext_output": args.plaintext_output,
-        "expected_index_sha256": args.expected_index_sha256,
     }
-    if destination is None:
-        export_safetensors_stream(args.source, sys.stdout.buffer, **options)
+    if args.archive == "-" or args.http or args.s3 or args.redis:
+        with _reader(args, output=destination) as reader:
+            export(reader, output, **options)
     else:
-        export_safetensors(args.source, destination, **options)
+        if any(
+            value is not None
+            for value in _archive_stream_settings(args).values()
+        ):
+            raise ValueError("Stream options require '-' as the archive source")
+        if args.max_range_retries:
+            raise ValueError("Range retries require an HTTP or S3 archive")
+        export(
+            args.archive,
+            output,
+            source_encryption_key=_key_file(args.key_file, output=destination),
+            expected_index_sha256=args.expected_index_sha256,
+            **options,
+        )
 
 
 def _import_safetensors_index(args):
@@ -1331,11 +1355,15 @@ def main(argv=None):
         "export-safetensors",
         help="stream an archive into a Safetensors file or standard output",
     )
-    for command in (safe_import, safe_export):
-        command.add_argument("source", type=Path)
-        command.add_argument("destination", type=Path)
-        command.add_argument("names", nargs="*")
-        _key_option(command)
+    safe_import.add_argument("source", type=Path)
+    safe_import.add_argument("destination", type=Path)
+    safe_import.add_argument("names", nargs="*")
+    _key_option(safe_import)
+    _archive_input(safe_export)
+    safe_export.add_argument(
+        "destination", help="Safetensors path or '-' for binary standard output"
+    )
+    safe_export.add_argument("names", nargs="*")
     safe_import.add_argument("--compression", choices=CODECS, default="raw")
     _frame_size_options(safe_import)
     _tensor_digest_option(safe_import)
@@ -1353,6 +1381,8 @@ def main(argv=None):
         "--expected-index-sha256",
         help="trusted SHA-256 of the source archive index",
     )
+    _range_retry_option(safe_export)
+    _archive_stream_options(safe_export)
     safe_export.set_defaults(run=_export_safetensors)
 
     index_import = commands.add_parser(

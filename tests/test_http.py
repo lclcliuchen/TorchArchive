@@ -1203,3 +1203,29 @@ def test_safetensors_export_from_open_http_reader_only_fetches_selected_payloads
                 reader, output := io.BytesIO(), names=("weight",)
             )
         assert not output.getvalue()
+
+
+def test_safetensors_export_cli_checks_http_index_before_publication(
+    tmp_path, endpoint
+):
+    safe_torch = pytest.importorskip("safetensors.torch")
+    output = tmp_path / "selected.safetensors"
+    output.write_bytes(b"prior output")
+    with ArchiveReader(endpoint.url, http=True) as reader:
+        anchor = reader.index_sha256
+        info = reader.info("weight")
+    endpoint.requests.clear()
+    argv = [
+        "export-safetensors",
+        endpoint.url,
+        str(output),
+        "weight",
+        "--http",
+        "--expected-index-sha256",
+    ]
+    with pytest.raises(SystemExit) as failed:
+        main([*argv, "0" * 64])
+    assert failed.value.code == 1 and output.read_bytes() == b"prior output"
+    assert all(start != info.offset for start, *_ in endpoint.requests)
+    main([*argv, anchor])
+    assert safe_torch.load_file(output)["weight"].equal(torch.arange(4))
