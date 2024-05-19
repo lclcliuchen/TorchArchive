@@ -471,7 +471,8 @@ def _write_checkpoint(
 ):
     _write(file, _HEADER_BYTES.pack(len(header)))
     _write(file, header)
-    for name in names:
+
+    def write_payload(name):
         with closing(
             reader.iter_bytes(name, chunk_bytes=chunk_bytes)
         ) as chunks:
@@ -479,6 +480,12 @@ def _write_checkpoint(
                 if check_cancel is not None:
                     check_cancel()
                 _write(file, chunk)
+
+    if isinstance(reader, ArchiveReader) and chunk_bytes == CHUNK_BYTES:
+        reader._visit_payloads(names, write_payload)
+    else:
+        for name in names:
+            write_payload(name)
 
 
 def import_safetensors(

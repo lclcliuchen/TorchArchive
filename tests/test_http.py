@@ -1229,3 +1229,49 @@ def test_safetensors_export_cli_checks_http_index_before_publication(
     assert all(start != info.offset for start, *_ in endpoint.requests)
     main([*argv, anchor])
     assert safe_torch.load_file(output)["weight"].equal(torch.arange(4))
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_safetensors_export_coalesces_adjacent_remote_tensors_in_wire_order(
+    tmp_path, endpoint, workers
+):
+    import io
+
+    from tensorizer import export_safetensors, export_safetensors_stream
+
+    official = pytest.importorskip("safetensors.torch")
+    names = ("linear.weight", "linear.bias", "head.weight")
+    state = {
+        names[0]: torch.arange(128, dtype=torch.bfloat16).reshape(16, 8),
+        names[1]: torch.arange(16, dtype=torch.bfloat16),
+        "unused": torch.ones(65536, dtype=torch.uint8),
+        names[2]: torch.arange(64, dtype=torch.bfloat16).reshape(4, 16),
+    }
+    native, target = (
+        tmp_path / name for name in ("model.tza", "model.safetensors")
+    )
+    save_state_dict(state, native)
+    endpoint.archive = native.read_bytes()
+    with ArchiveReader(
+        endpoint.url, http=True, prefetch_workers=workers, max_tensor_bytes=1
+    ) as reader:
+        first, second, third = (reader.info(name) for name in names)
+        extents = [
+            (first.offset, second.offset + second.nbytes - 1, endpoint.etag),
+            (third.offset, third.offset + third.nbytes - 1, endpoint.etag),
+        ]
+        endpoint.requests.clear()
+        export_safetensors(reader, target, names=names)
+        assert sorted(request[:3] for request in endpoint.requests) == sorted(
+            extents
+        )
+        endpoint.requests.clear()
+        output = io.BytesIO()
+        export_safetensors_stream(reader, output, names=names)
+        assert sorted(request[:3] for request in endpoint.requests) == sorted(
+            extents * 2
+        )
+        assert output.getvalue() == target.read_bytes()
+    actual = official.load_file(target)
+    assert set(actual) == set(names)
+    assert all(actual[name].equal(state[name]) for name in names)
