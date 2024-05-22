@@ -1275,3 +1275,62 @@ def test_safetensors_export_coalesces_adjacent_remote_tensors_in_wire_order(
     actual = official.load_file(target)
     assert set(actual) == set(names)
     assert all(actual[name].equal(state[name]) for name in names)
+
+
+def test_native_http_archive_exports_verified_hf_shards_without_reading_skipped_tensor(
+    tmp_path, endpoint
+):
+    from tensorizer import export_safetensors_index
+
+    official = pytest.importorskip("safetensors.torch")
+    native, index = (
+        tmp_path / name
+        for name in ("source.tza", "model.safetensors.index.json")
+    )
+    state = {
+        "a": torch.arange(31, dtype=torch.float32),
+        "unused": torch.ones(1 << 20, dtype=torch.uint8),
+        "b": torch.arange(23, dtype=torch.float32),
+    }
+    save_state_dict(state, native)
+    endpoint.archive = native.read_bytes()
+    with ArchiveReader(endpoint.url, http=True, max_tensor_bytes=1) as reader:
+        endpoint.requests.clear()
+        with pytest.raises(IntegrityError, match="trusted SHA-256"):
+            export_safetensors_index(
+                reader,
+                index,
+                names=("a", "b"),
+                max_shard_bytes=124,
+                expected_index_sha256="0" * 64,
+            )
+        assert not endpoint.requests and not index.exists()
+        export_safetensors_index(
+            reader,
+            index,
+            names=("a", "b"),
+            max_shard_bytes=124,
+            expected_index_sha256=reader.index_sha256,
+        )
+        verified = index.read_bytes()
+        entries = json.loads(verified)["weight_map"]
+        assert set(entries) == {"a", "b"} and len(set(entries.values())) == 2
+        assert all(
+            official.load_file(index.parent / member)[name].equal(state[name])
+            for name, member in entries.items()
+        )
+        a, b = reader.info("a"), reader.info("b")
+        assert [request[:3] for request in endpoint.requests] == [
+            (a.offset, a.offset + a.nbytes - 1, endpoint.etag),
+            (b.offset, b.offset + b.nbytes - 1, endpoint.etag),
+        ]
+        generations = set(tmp_path.iterdir())
+        damaged = bytearray(endpoint.archive)
+        damaged[b.offset + b.nbytes - 1] ^= 1
+        endpoint.archive = damaged
+        with pytest.raises(IntegrityError, match="b.*SHA-256"):
+            export_safetensors_index(
+                reader, index, names=("a", "b"), max_shard_bytes=124
+            )
+        assert index.read_bytes() == verified
+        assert set(tmp_path.iterdir()) == generations

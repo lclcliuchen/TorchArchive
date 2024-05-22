@@ -18,7 +18,6 @@ from ._http import DEFAULT_HTTP_TIMEOUT
 from ._ranges import _check_range_retries
 from .archive import (
     CHUNK_BYTES,
-    ArchiveReader,
     ArchiveWriter,
     _AtomicFile,
     _positive_integer,
@@ -34,6 +33,7 @@ from .format import (
 )
 from .safetensors_io import (
     _append_range,
+    _archive_export_source,
     _check_plaintext_output,
     _check_utf8,
     _chunk_size,
@@ -657,8 +657,10 @@ class _ShardExport:
 
 
 @contextmanager
-def _export_source(source, index, key, plaintext_output):
+def _export_source(source, index, key, plaintext_output, expected_index_sha256):
     if isinstance(source, ShardedArchiveReader):
+        if expected_index_sha256 is not None:
+            raise ValueError("An index pin requires a single native archive")
         if key is not None:
             raise ValueError(
                 "An open shard reader already has its source encryption key"
@@ -672,17 +674,10 @@ def _export_source(source, index, key, plaintext_output):
             yield _ShardExport(source, shards), check
         return
 
-    _check_plaintext_output(key, plaintext_output)
-    source = Path(source)
-    _separate_paths(source, index)
-    file, initial = _open_local(source)
-
-    def check():
-        _verify_source(file, source, initial)
-        _separate_paths(source, index)
-
-    with file, ArchiveReader._from_stream(file, key) as reader:
-        yield reader, check
+    with _archive_export_source(
+        source, key, plaintext_output, expected_index_sha256, destination=index
+    ) as opened:
+        yield opened
 
 
 def export_safetensors_index(
@@ -695,8 +690,9 @@ def export_safetensors_index(
     plaintext_output=False,
     metadata=None,
     chunk_bytes=CHUNK_BYTES,
+    expected_index_sha256=None,
 ):
-    """Export a native archive or open shard reader through an atomic Safetensors index."""
+    """Publish a Safetensors index and shards from a native path or reader."""
     chunk_bytes = _chunk_size(chunk_bytes)
     budget = _positive_integer(max_shard_bytes, "Safetensors shard byte budget")
     if budget > MAX_OFFSET:
@@ -709,7 +705,11 @@ def export_safetensors_index(
     with ExitStack() as inputs:
         reader, check_source = inputs.enter_context(
             _export_source(
-                source, index, source_encryption_key, plaintext_output
+                source,
+                index,
+                source_encryption_key,
+                plaintext_output,
+                expected_index_sha256,
             )
         )
         selected, strings = _export_selection(reader, names, metadata)
