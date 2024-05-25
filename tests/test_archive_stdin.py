@@ -248,3 +248,32 @@ def test_convert_bounded_native_stdin_to_safetensors_stdout(archive, tmp_path):
     )
     assert failed.returncode == 1 and b"byte limit" in failed.stderr
     assert target.read_bytes() == verified.stdout
+
+
+def test_convert_native_stdin_to_hugging_face_safetensors_index(
+    archive, tmp_path
+):
+    safe_torch = pytest.importorskip("safetensors.torch")
+    import json
+
+    source, weights = archive
+    wire = source.read_bytes()
+    index = tmp_path / "model.safetensors.index.json"
+    _run(
+        [
+            "export-safetensors-index",
+            "-",
+            str(index),
+            "--max-shard-bytes",
+            "80",
+            "--max-stream-bytes",
+            str(len(wire)),
+        ],
+        wire,
+    )
+    files = json.loads(index.read_bytes())["weight_map"]
+    assert set(files) == set(weights) and len(set(files.values())) == 2
+    assert all(
+        safe_torch.load_file(index.parent / file)[name].equal(weights[name])
+        for name, file in files.items()
+    )

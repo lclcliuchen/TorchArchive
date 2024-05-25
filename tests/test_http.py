@@ -1334,3 +1334,36 @@ def test_native_http_archive_exports_verified_hf_shards_without_reading_skipped_
             )
         assert index.read_bytes() == verified
         assert set(tmp_path.iterdir()) == generations
+
+
+def test_export_safetensors_index_cli_reads_single_remote_native_archive(
+    tmp_path, endpoint
+):
+    official = pytest.importorskip("safetensors.torch")
+    output = tmp_path / "model.safetensors.index.json"
+    with ArchiveReader(endpoint.url, http=True) as reader:
+        anchor = reader.index_sha256
+        info = reader.info("weight")
+    endpoint.requests.clear()
+    main(
+        [
+            "export-safetensors-index",
+            endpoint.url,
+            str(output),
+            "weight",
+            "--http",
+            "--expected-index-sha256",
+            anchor,
+            "--max-shard-bytes",
+            "32",
+        ]
+    )
+    member = json.loads(output.read_bytes())["weight_map"]["weight"]
+    assert official.load_file(output.parent / member)["weight"].equal(
+        torch.arange(4)
+    )
+    assert [
+        request[:3]
+        for request in endpoint.requests
+        if request[0] == info.offset
+    ] == [(info.offset, info.offset + info.nbytes - 1, endpoint.etag)]

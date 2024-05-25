@@ -188,6 +188,8 @@ def test_cli_exports_local_and_remote_native_shards(tmp_path):
                     "--http",
                     "--max-shard-bytes",
                     "12",
+                    "--manifest-sha256",
+                    anchor,
                 ]
             )
         assert not requests

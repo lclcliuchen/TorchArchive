@@ -749,22 +749,10 @@ def _import_safetensors(args):
         import_safetensors(args.source, args.destination, **options)
 
 
-def _export_safetensors(args):
-    from .safetensors_io import export_safetensors, export_safetensors_stream
-
-    destination = None if args.destination == "-" else Path(args.destination)
-    if destination is None:
-        output = sys.stdout.buffer
-        if args.key_file is not None:
-            _check_output_file(output, args.key_file)
-        export = export_safetensors_stream
-    else:
-        output = destination
-        export = export_safetensors
-    options = {
-        "names": args.names or None,
-        "plaintext_output": args.plaintext_output,
-    }
+def _export_native_safetensors(args, export, output, **options):
+    destination = output if isinstance(output, Path) else None
+    if destination is None and args.key_file is not None:
+        _check_output_file(output, args.key_file)
     if args.archive == "-" or args.http or args.s3 or args.redis:
         with _reader(args, output=destination) as reader:
             export(reader, output, **options)
@@ -783,6 +771,24 @@ def _export_safetensors(args):
             expected_index_sha256=args.expected_index_sha256,
             **options,
         )
+
+
+def _export_safetensors(args):
+    from .safetensors_io import export_safetensors, export_safetensors_stream
+
+    if args.destination == "-":
+        output = sys.stdout.buffer
+        export = export_safetensors_stream
+    else:
+        output = Path(args.destination)
+        export = export_safetensors
+    _export_native_safetensors(
+        args,
+        export,
+        output,
+        names=args.names or None,
+        plaintext_output=args.plaintext_output,
+    )
 
 
 def _import_safetensors_index(args):
@@ -818,28 +824,29 @@ def _tensor_digests(args):
 def _export_safetensors_index(args):
     from .safetensors_index import export_safetensors_index
 
-    key = _key_file(args.key_file, output=args.index)
     options = {
         "max_shard_bytes": args.max_shard_bytes,
         "names": args.names or None,
         "plaintext_output": args.plaintext_output,
     }
     if args.sharded_source:
-        with _shard_reader(args.source, args, key) as source:
+        if args.expected_index_sha256 is not None:
+            raise ValueError("Use --manifest-sha256 with a sharded source")
+        if args.archive == "-" or any(
+            value is not None
+            for value in _archive_stream_settings(args).values()
+        ):
+            raise ValueError("Standard input requires a single native archive")
+        key = _key_file(args.key_file, output=args.index)
+        with _shard_reader(args.archive, args, key) as source:
             export_safetensors_index(source, args.index, **options)
     else:
-        if (
-            args.http
-            or args.s3
-            or args.range_only
-            or args.manifest_sha256 is not None
-            or args.max_range_retries
-        ):
+        if args.range_only or args.manifest_sha256 is not None:
             raise ValueError(
                 "Native shard source options require --sharded-source"
             )
-        export_safetensors_index(
-            args.source, args.index, source_encryption_key=key, **options
+        _export_native_safetensors(
+            args, export_safetensors_index, args.index, **options
         )
 
 
@@ -1078,13 +1085,14 @@ def _merge_shards(args):
         )
 
 
-def _shard_source_options(parser):
+def _shard_source_options(parser, *, allow_single_archive=False):
+    source = "archive or manifest" if allow_single_archive else "manifest"
     transport = parser.add_mutually_exclusive_group()
     transport.add_argument(
-        "--http", action="store_true", help="read an HTTP(S) manifest URL"
+        "--http", action="store_true", help=f"read an HTTP(S) {source} URL"
     )
     transport.add_argument(
-        "--s3", action="store_true", help="read an S3 manifest URI"
+        "--s3", action="store_true", help=f"read an S3 {source} URI"
     )
     parser.add_argument(
         "--manifest-sha256", help="trusted SHA-256 of the manifest file"
@@ -1410,7 +1418,7 @@ def main(argv=None):
         "export-safetensors-index",
         help="publish content-addressed shards and a local Safetensors index",
     )
-    index_export.add_argument("source")
+    index_export.add_argument("archive")
     index_export.add_argument("index", type=Path)
     index_export.add_argument("names", nargs="*")
     index_export.add_argument(
@@ -1425,8 +1433,13 @@ def main(argv=None):
         action="store_true",
         help="read a native shard manifest as the source",
     )
-    _shard_source_options(index_export)
-    index_export.set_defaults(run=_export_safetensors_index)
+    _shard_source_options(index_export, allow_single_archive=True)
+    index_export.add_argument(
+        "--expected-index-sha256",
+        help="trusted SHA-256 of a single native source archive index",
+    )
+    _archive_stream_options(index_export)
+    index_export.set_defaults(run=_export_safetensors_index, redis=False)
 
     publish_safetensors = commands.add_parser(
         "publish-s3-safetensors",
