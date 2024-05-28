@@ -42,10 +42,11 @@ to read or create the native encrypted archive. Export from an encrypted
 archive requires `--plaintext-output`. The Python equivalents are
 `import_safetensors_index` and `export_safetensors_index`.
 
-The exporter also accepts an open native shard reader. It streams selected
-tensors directly into Safetensors files and verifies the completed generation
-before publishing its index. Consecutive tensors from one source shard share
-the same open reader, even when they go to different output files.
+The exporter accepts an open `ArchiveReader` for a native archive or an
+open native shard reader. It streams selected tensors directly into
+Safetensors files and verifies the completed generation before publishing its
+index. Consecutive tensors from one source shard share the same open reader,
+even when they go to different output files.
 
 ```python
 from tensorizer import ShardedArchiveReader, export_safetensors_index
@@ -71,6 +72,21 @@ tensorizer export-safetensors-index https://storage.example/model.tzm encoder.sa
 
 Use `--s3` for an S3 manifest. An encrypted native source requires its key
 and the same explicit plaintext-output option as a single native archive.
+
+For a single remote native archive, use `--http` or `--s3` with
+`--expected-index-sha256` to check the exact native index. Only selected
+payload ranges are fetched. The exporter keeps the existing index in place if
+a selected member fails verification.
+
+```sh
+tensorizer export-safetensors-index https://storage.example/model.tza encoder.safetensors.index.json \
+  encoder.weight encoder.bias --http --expected-index-sha256 "$TRUSTED_INDEX_SHA256" \
+  --max-shard-bytes 67108864
+```
+
+Both Safetensors exporters accept a native archive on standard input. The
+reader spools one bounded native frame. Use `--stream-bytes` for an exact
+frame or `--max-stream-bytes` for input ending at EOF.
 
 #### Import a partially downloaded local checkpoint
 
@@ -108,17 +124,29 @@ either `import-safetensors` or `import-safetensors-index`.
 
 #### Export Safetensors to a writable stream
 
-Use `export_safetensors_stream` with a local native archive and a blocking
-binary output. It verifies the requested tensor payloads before writing the
-Safetensors header, then rereads bounded chunks from the same source revision.
-The call returns the bytes written and leaves the stream open. Standard
-output uses the same path when the destination is `-`. Use the file export
-when the consumer needs an atomically replaced output path.
+Use `export_safetensors_stream` with a native archive path or an open
+`ArchiveReader` and a blocking binary output. HTTP and S3 readers fetch
+ranges from the pinned source revision. The exporter verifies the selected
+payloads before writing the Safetensors header, then reads them again to
+transfer them. Adjacent ranges share requests when they fit the read bound.
+The call returns the number of bytes written and keeps a borrowed reader
+and output stream open. Standard output uses the same path when the
+destination is `-`. Use file export to stage and verify the output in a
+single source pass before replacing the destination.
 
 ```sh
 tensorizer export-safetensors model.tza - encoder.weight \
   | tensorizer import-safetensors - encoder.tza encoder.weight --max-stream-bytes 67108864
 ```
+
+```sh
+tensorizer pack model.pt - | tensorizer export-safetensors - encoder.safetensors \
+  encoder.weight --max-stream-bytes 67108864
+```
+
+Use `--max-range-retries` to retry interrupted HTTP or S3 reads against the
+same pinned representation. A payload digest mismatch or source revision
+change fails the export.
 
 Supply `expected_index_sha256` or `--expected-index-sha256` to select a
 trusted native archive revision. An encrypted native input requires explicit

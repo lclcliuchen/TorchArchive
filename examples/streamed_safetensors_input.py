@@ -1,4 +1,4 @@
-"""Import chosen values from an official Safetensors file sent through a pipe."""
+"""Exchange selected official Safetensors values across binary pipes."""
 
 import hashlib
 import json
@@ -84,29 +84,34 @@ def main():
             assert restored[name].equal(expected)
             assert restored.info(name).sha256 == selected_digest
 
-        read_end, write_end = os.pipe()
-        emitted_sizes = []
+            read_end, write_end = os.pipe()
+            emitted_sizes = []
 
-        def emit():
+            def emit():
+                try:
+                    with os.fdopen(write_end, "wb", buffering=0) as target:
+                        emitted_sizes.append(
+                            export_safetensors_stream(
+                                restored,
+                                target,
+                                expected_index_sha256=restored.index_sha256,
+                            )
+                        )
+                except Exception as error:
+                    errors.append(error)
+
+            sender = Thread(target=emit)
+            sender.start()
             try:
-                with os.fdopen(write_end, "wb", buffering=0) as target:
-                    emitted_sizes.append(
-                        export_safetensors_stream(output, target)
-                    )
-            except OSError as error:
-                errors.append(error)
-
-        sender = Thread(target=emit)
-        sender.start()
-        try:
-            with os.fdopen(read_end, "rb") as pipe:
-                wire = pipe.read()
-        finally:
-            sender.join(timeout=5)
-        assert not sender.is_alive()
-        if errors:
-            raise errors[0]
-        assert emitted_sizes == [len(wire)]
+                with os.fdopen(read_end, "rb") as pipe:
+                    wire = pipe.read()
+            finally:
+                sender.join(timeout=5)
+            assert not sender.is_alive()
+            if errors:
+                raise errors[0]
+            assert emitted_sizes == [len(wire)]
+            assert restored[name].equal(expected)
         checked = load(wire)
         assert list(checked) == [name] and checked[name].equal(expected)
         print(
