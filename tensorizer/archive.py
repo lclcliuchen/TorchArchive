@@ -1300,6 +1300,35 @@ class ArchiveReader(Mapping):
         self._read_numpy_data(info, raw, swap_lane)
         return destination
 
+    def map_numpy(self, name, *, allow_opaque=False):
+        """Verify and map a raw tensor from an unencrypted local file.
+
+        The returned NumPy array is read-only and retains the mapping after
+        the reader closes. Keep the backing file unchanged while mapping or
+        using the array and any views of it.
+        """
+        from ._mapped_numpy import map_raw_numpy
+
+        if not isinstance(allow_opaque, bool):
+            raise TypeError("allow_opaque must be a boolean")
+        with self._lock:
+            if self._file.closed:
+                raise ValueError("Archive reader is closed")
+            info = self.info(name)
+            if self._encrypted or info.codec != "raw":
+                raise ArchiveError(
+                    "NumPy mapping requires an unencrypted raw tensor"
+                )
+            file = self._raw_file
+            if not isinstance(
+                file, (io.FileIO, io.BufferedReader, io.BufferedRandom)
+            ):
+                raise ArchiveError(
+                    "NumPy mapping requires a local regular archive file"
+                )
+            dtype, _ = _numpy_format(info, allow_opaque=allow_opaque)
+            return map_raw_numpy(file, info, dtype.newbyteorder("<"))
+
     def _read_numpy_data(self, info, raw, swap_lane):
         def fill(name):
             with contextlib.closing(self.iter_bytes(name)) as chunks:

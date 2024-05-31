@@ -1,0 +1,122 @@
+import io
+import mmap
+import os
+
+import numpy as np
+import pytest
+import torch
+
+from tensorizer import (
+    ArchiveError,
+    ArchiveReader,
+    IntegrityError,
+    save_state_dict,
+)
+from test_http import endpoint as _http_endpoint
+
+endpoint = _http_endpoint
+
+
+def test_raw_numpy_mapping_is_read_only_and_outlives_archive_reader(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "tensor.tza"
+    expected = torch.arange(1 << 18, dtype=torch.float32).reshape(512, 512)
+    save_state_dict(
+        {"prefix": torch.arange(7, dtype=torch.uint8), "data": expected}, source
+    )
+    with ArchiveReader(source, max_tensor_bytes=1) as reader:
+        offset = reader.info("data").offset
+        assert offset % mmap.ALLOCATIONGRANULARITY
+        position = reader._raw_file.tell()
+
+        def unexpected_read(*args, **kwargs):
+            pytest.fail("direct mapping called the standard payload reader")
+
+        monkeypatch.setattr(reader, "iter_bytes", unexpected_read)
+        monkeypatch.setattr(reader, "_read_at", unexpected_read)
+        observed = reader.map_numpy("data")
+        assert reader._raw_file.tell() == position
+        assert not observed.flags.owndata and not observed.flags.writeable
+        with pytest.raises(ValueError, match="WRITEABLE"):
+            observed.setflags(write=True)
+    np.testing.assert_array_equal(observed, expected.numpy())
+    assert observed[7][8] == expected[7][8].item()
+    np.testing.assert_array_equal(observed[:, ::17], expected.numpy()[:, ::17])
+
+
+def test_mapping_preserves_opaque_empty_and_scalar_values(tmp_path):
+    source = tmp_path / "tensor.tza"
+    state = {
+        "scalar": torch.tensor(-71, dtype=torch.int16),
+        "empty": torch.empty((1, 0, 3), dtype=torch.float64),
+        "opaque": torch.arange(6, dtype=torch.bfloat16),
+    }
+    save_state_dict(state, source)
+    with ArchiveReader(source) as reader:
+        with pytest.raises(ArchiveError, match="allow_opaque"):
+            reader.map_numpy("opaque")
+        opaque = reader.map_numpy("opaque", allow_opaque=True)
+        assert opaque.dtype == np.dtype("V2")
+        assert opaque.tobytes() == b"".join(reader.iter_bytes("opaque"))
+        scalar, empty = (reader.map_numpy(name) for name in ("scalar", "empty"))
+        assert scalar.shape == () and scalar.item() == -71
+        assert empty.shape == (1, 0, 3) and empty.dtype == np.dtype("<f8")
+        assert not empty.flags.writeable
+
+
+def test_mapping_rejects_corrupt_payload_and_truncated_file_before_returning(
+    tmp_path,
+):
+    source = tmp_path / "tensor.tza"
+    values = torch.arange(87, dtype=torch.int16)
+    save_state_dict({"weight": values}, source)
+    with ArchiveReader(source) as reader, source.open("r+b") as edit:
+        offset = reader.info("weight").offset
+        edit.seek(offset)
+        good = edit.read(1)
+        edit.seek(offset)
+        edit.write(bytes([good[0] ^ 1]))
+        edit.flush()
+        with pytest.raises(IntegrityError, match="weight.*SHA-256"):
+            reader.map_numpy("weight")
+        edit.seek(offset)
+        edit.write(good)
+        edit.flush()
+        np.testing.assert_array_equal(
+            reader.map_numpy("weight"), values.numpy()
+        )
+        os.ftruncate(edit.fileno(), offset + 1)
+        with pytest.raises(IntegrityError, match="extent"):
+            reader.map_numpy("weight")
+
+
+def test_mapping_rejects_nonlocal_and_encoded_sources_before_payload_read(
+    tmp_path, endpoint
+):
+    path = tmp_path / "model.tza"
+    values = {"weight": torch.ones(256)}
+    save_state_dict(values, path, compression="zlib")
+    with ArchiveReader(path) as compressed:
+        with pytest.raises(ArchiveError, match="unencrypted raw"):
+            compressed.map_numpy("weight")
+    save_state_dict(values, path)
+    endpoint.archive = path.read_bytes()
+    with ArchiveReader(endpoint.url, http=True) as replica:
+        endpoint.requests.clear()
+        with pytest.raises(ArchiveError, match="local regular"):
+            replica.map_numpy("weight")
+        assert not endpoint.requests
+    with ArchiveReader.from_file(io.BytesIO(endpoint.archive)) as embedded:
+        with pytest.raises(ArchiveError, match="local regular"):
+            embedded.map_numpy("weight")
+
+
+def test_mapping_rejects_a_protected_archive(tmp_path):
+    pytest.importorskip("cryptography")
+    path = tmp_path / "model.tze"
+    key = bytes(range(32))
+    save_state_dict({"weight": torch.ones(8)}, path, encryption_key=key)
+    with ArchiveReader(path, encryption_key=key) as reader:
+        with pytest.raises(ArchiveError, match="unencrypted raw"):
+            reader.map_numpy("weight")
