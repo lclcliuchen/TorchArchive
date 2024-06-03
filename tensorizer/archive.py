@@ -1320,14 +1320,22 @@ class ArchiveReader(Mapping):
                     "NumPy mapping requires an unencrypted raw tensor"
                 )
             file = self._raw_file
-            if not isinstance(
-                file, (io.FileIO, io.BufferedReader, io.BufferedRandom)
-            ):
+            archive_offset = 0
+            if isinstance(file, StreamRegion):
+                archive_offset, file = file._offset, file.source
+            if type(file) in (io.BufferedReader, io.BufferedRandom):
+                file = file.raw
+            if type(file) is not io.FileIO:
                 raise ArchiveError(
                     "NumPy mapping requires a local regular archive file"
                 )
             dtype, _ = _numpy_format(info, allow_opaque=allow_opaque)
-            return map_raw_numpy(file, info, dtype.newbyteorder("<"))
+            return map_raw_numpy(
+                file,
+                info,
+                dtype.newbyteorder("<"),
+                archive_offset=archive_offset,
+            )
 
     def _read_numpy_data(self, info, raw, swap_lane):
         def fill(name):

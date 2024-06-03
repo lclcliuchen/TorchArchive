@@ -120,3 +120,47 @@ def test_mapping_rejects_a_protected_archive(tmp_path):
     with ArchiveReader(path, encryption_key=key) as reader:
         with pytest.raises(ArchiveError, match="unencrypted raw"):
             reader.map_numpy("weight")
+
+
+def test_raw_mapping_honors_regular_file_region_and_preserves_the_caller_cursor(
+    tmp_path,
+):
+    from tensorizer import ArchiveWriter
+
+    path = tmp_path / "container.bin"
+    values = torch.arange(1 << 17, dtype=torch.int16)
+    first = b"another record" * 31
+    trailing = b"this is outside the archive"
+    with path.open("w+b") as file:
+        file.write(first)
+        start = file.tell()
+        with ArchiveWriter.append_to(file) as archive:
+            archive.add("mapped", values)
+        length = file.tell() - start
+        file.write(trailing)
+        file.flush()
+        file.seek(4)
+        with ArchiveReader.from_file(
+            file, offset=start, length=length, max_tensor_bytes=1
+        ) as reader:
+            opened_position = file.tell()
+            mapped = reader.map_numpy("mapped")
+            assert file.tell() == opened_position
+        assert file.tell() == 4
+        file.seek(start + length)
+        assert file.read() == trailing
+    np.testing.assert_array_equal(mapped, values.numpy())
+
+
+def test_numpy_mapping_rejects_transformed_wrappers_even_with_a_descriptor(
+    tmp_path,
+):
+    class Wrapper(io.BufferedReader):
+        pass
+
+    path = tmp_path / "archive.tza"
+    save_state_dict({"value": torch.arange(8)}, path)
+    with Wrapper(path.open("rb", buffering=0)) as wrapper:
+        with ArchiveReader.from_file(wrapper) as reader:
+            with pytest.raises(ArchiveError, match="local regular"):
+                reader.map_numpy("value")
