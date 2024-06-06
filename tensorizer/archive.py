@@ -1300,24 +1300,39 @@ class ArchiveReader(Mapping):
         self._read_numpy_data(info, raw, swap_lane)
         return destination
 
-    def map_numpy(self, name, *, allow_opaque=False):
+    def map_numpy(self, name, *, allow_opaque=False, max_mapping_bytes=None):
         """Verify and map a raw tensor from an unencrypted local file.
 
         The returned NumPy array is read-only and retains the mapping after
         the reader closes. Keep the backing file unchanged while mapping or
         using the array and any views of it.
         """
+        return self.map_numpy_many(
+            (name,),
+            allow_opaque=allow_opaque,
+            max_mapping_bytes=max_mapping_bytes,
+        )[name]
+
+    def map_numpy_many(
+        self, names=None, *, allow_opaque=False, max_mapping_bytes=None
+    ):
+        """Verify selected raw tensors and share one read-only local mapping.
+
+        The optional limit counts the page-aligned span, including any gaps
+        between selected tensors. Names determine the output order.
+        """
         from ._mapped_numpy import map_raw_numpy
 
         if not isinstance(allow_opaque, bool):
             raise TypeError("allow_opaque must be a boolean")
+        if isinstance(names, str):
+            names = (names,)
         with self._lock:
             if self._file.closed:
                 raise ValueError("Archive reader is closed")
-            info = self.info(name)
-            if self._encrypted or info.codec != "raw":
+            if self._encrypted:
                 raise ArchiveError(
-                    "NumPy mapping requires an unencrypted raw tensor"
+                    "NumPy mapping requires unencrypted raw tensors"
                 )
             file = self._raw_file
             archive_offset = 0
@@ -1329,12 +1344,25 @@ class ArchiveReader(Mapping):
                 raise ArchiveError(
                     "NumPy mapping requires a local regular archive file"
                 )
-            dtype, _ = _numpy_format(info, allow_opaque=allow_opaque)
+            selected = {}
+            for name in self if names is None else names:
+                check_name(name)
+                if name in selected:
+                    raise ArchiveError(
+                        f"Tensor {name!r} was selected more than once"
+                    )
+                info = self.info(name)
+                if info.codec != "raw":
+                    raise ArchiveError(
+                        "NumPy mapping requires unencrypted raw tensors"
+                    )
+                dtype, _ = _numpy_format(info, allow_opaque=allow_opaque)
+                selected[name] = info, dtype.newbyteorder("<")
             return map_raw_numpy(
                 file,
-                info,
-                dtype.newbyteorder("<"),
+                selected.values(),
                 archive_offset=archive_offset,
+                max_mapping_bytes=max_mapping_bytes,
             )
 
     def _read_numpy_data(self, info, raw, swap_lane):

@@ -164,3 +164,101 @@ def test_numpy_mapping_rejects_transformed_wrappers_even_with_a_descriptor(
         with ArchiveReader.from_file(wrapper) as reader:
             with pytest.raises(ArchiveError, match="local regular"):
                 reader.map_numpy("value")
+
+
+def test_numpy_batch_maps_one_aligned_span_and_only_checks_selected_tensors(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "batch.tza"
+    states = {
+        "first": torch.arange(128, dtype=torch.int16),
+        "skipped": torch.ones(1 << 17, dtype=torch.uint8),
+        "last": torch.arange(20, dtype=torch.float32).reshape(4, 5),
+        "empty": torch.empty(0, dtype=torch.int32),
+    }
+    save_state_dict(states, source)
+    original = mmap.mmap
+    observations = []
+
+    def track(file_descriptor, length, *, access, offset):
+        observations.append((offset, length, access))
+        return original(file_descriptor, length, access=access, offset=offset)
+
+    monkeypatch.setattr(mmap, "mmap", track)
+    with ArchiveReader(source) as reader:
+        start = reader.info("first").offset
+        stop = reader.info("last").offset + reader.info("last").nbytes
+        base = start - start % mmap.ALLOCATIONGRANULARITY
+        span = stop - base
+        with pytest.raises(ArchiveError, match="exceeding the limit"):
+            reader.map_numpy_many(("first", "last"), max_mapping_bytes=span - 1)
+        assert not observations
+        with pytest.raises(ArchiveError, match="more than once"):
+            reader.map_numpy_many(("first", "first"))
+        with pytest.raises(ValueError, match="mapping byte limit"):
+            reader.map_numpy_many(("first",), max_mapping_bytes=-1)
+        assert not observations
+
+        assert reader.map_numpy_many((), max_mapping_bytes=0) == {}
+        empty = reader.map_numpy_many("empty", max_mapping_bytes=0)["empty"]
+        assert not empty.flags.writeable and not observations
+
+        with source.open("r+b") as edit:
+            edit.seek(reader.info("skipped").offset)
+            edit.write(b"\x05")
+        names = ("last", "first", "empty")
+        selected = reader.map_numpy_many(names, max_mapping_bytes=span)
+        assert list(selected) == list(names)
+        assert observations == [(base, span, mmap.ACCESS_READ)]
+    for name in names:
+        np.testing.assert_array_equal(selected[name], states[name].numpy())
+
+
+def test_numpy_batch_closes_failed_mapping_on_last_selected_digest(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "batch.tza"
+    values = torch.arange(41, dtype=torch.int32)
+    save_state_dict({"first": values, "last": values + 7}, source)
+    mappings = []
+    original = mmap.mmap
+
+    def track(*args, **kwargs):
+        opened = original(*args, **kwargs)
+        mappings.append(opened)
+        return opened
+
+    monkeypatch.setattr(mmap, "mmap", track)
+    with ArchiveReader(source) as reader:
+        end = reader.info("last").offset + reader.info("last").nbytes
+        with source.open("r+b") as edited:
+            edited.seek(end - 1)
+            changed = edited.read(1)
+            edited.seek(end - 1)
+            edited.write(bytes([changed[0] ^ 1]))
+        with pytest.raises(IntegrityError, match="last.*SHA-256"):
+            reader.map_numpy_many()
+        assert len(mappings) == 1 and mappings[0].closed
+        assert reader.map_numpy("first").sum() == values.sum()
+
+
+def test_numpy_mapping_rejects_an_inode_revision_change_during_verification(
+    tmp_path, monkeypatch
+):
+    from tensorizer import _mapped_numpy
+
+    source = tmp_path / "batch.tza"
+    save_state_dict({"data": torch.arange(7)}, source)
+    original = _mapped_numpy._check_digest
+
+    def change_revision(info, data):
+        original(info, data)
+        observed = source.stat()
+        os.utime(
+            source, ns=(observed.st_atime_ns, observed.st_mtime_ns + 2000000000)
+        )
+
+    with ArchiveReader(source) as reader:
+        monkeypatch.setattr(_mapped_numpy, "_check_digest", change_revision)
+        with pytest.raises(IntegrityError, match="changed while mapping"):
+            reader.map_numpy("data")
