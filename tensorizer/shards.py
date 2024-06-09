@@ -48,6 +48,7 @@ from .format import (
     ArchiveError,
     IntegrityError,
     _finite_float,
+    _integer,
     _no_duplicate_fields,
     _reject_constant,
     check_name,
@@ -636,6 +637,57 @@ class ShardedArchiveReader(Mapping):
             ordered = tuple(name for name in self if name in targets)
             self._visit_module_payloads(ordered, fill)
         return destinations
+
+    def map_numpy(self, name, *, allow_opaque=False, max_mapping_bytes=None):
+        """Verify and map one tensor in an immutable local raw shard."""
+        return self.map_numpy_many(
+            (name,),
+            allow_opaque=allow_opaque,
+            max_shard_mapping_bytes=max_mapping_bytes,
+        )[name]
+
+    def map_numpy_many(
+        self, names=None, *, allow_opaque=False, max_shard_mapping_bytes=None
+    ):
+        """Return read-only arrays, sharing one admitted mapping per local shard.
+
+        The optional byte limit applies to each selected shard mapping. Keep
+        backing shard files unchanged while using any of the arrays.
+        """
+        from ._mapped_numpy import mapping_selection
+
+        if not isinstance(allow_opaque, bool):
+            raise TypeError("allow_opaque must be a boolean")
+        if max_shard_mapping_bytes is not None:
+            _integer(max_shard_mapping_bytes, "Shard mapping byte limit")
+        with self._lock:
+            if self._closed:
+                raise ValueError("Sharded archive reader is closed")
+            if self._manifest_path is None:
+                raise ArchiveError("NumPy mapping requires local shard files")
+            if self._encrypted:
+                raise ArchiveError(
+                    "NumPy mapping requires unencrypted raw tensors"
+                )
+            selected = mapping_selection(self, names)
+            grouped = {}
+            for info in selected.values():
+                grouped.setdefault(info.shard, []).append(info.name)
+            arrays = {}
+            try:
+                for filename, group in grouped.items():
+                    with self._open(filename) as archive:
+                        arrays.update(
+                            archive.map_numpy_many(
+                                group,
+                                allow_opaque=allow_opaque,
+                                max_mapping_bytes=max_shard_mapping_bytes,
+                            )
+                        )
+            except BaseException:
+                arrays.clear()
+                raise
+            return {name: arrays[name] for name in selected}
 
     def read_into(
         self,

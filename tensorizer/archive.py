@@ -1321,12 +1321,10 @@ class ArchiveReader(Mapping):
         The optional limit counts the page-aligned span, including any gaps
         between selected tensors. Names determine the output order.
         """
-        from ._mapped_numpy import map_raw_numpy
+        from ._mapped_numpy import map_raw_numpy, mapping_selection
 
         if not isinstance(allow_opaque, bool):
             raise TypeError("allow_opaque must be a boolean")
-        if isinstance(names, str):
-            names = (names,)
         with self._lock:
             if self._file.closed:
                 raise ValueError("Archive reader is closed")
@@ -1344,23 +1342,17 @@ class ArchiveReader(Mapping):
                 raise ArchiveError(
                     "NumPy mapping requires a local regular archive file"
                 )
-            selected = {}
-            for name in self if names is None else names:
-                check_name(name)
-                if name in selected:
-                    raise ArchiveError(
-                        f"Tensor {name!r} was selected more than once"
-                    )
-                info = self.info(name)
+            selected = []
+            for info in mapping_selection(self, names).values():
                 if info.codec != "raw":
                     raise ArchiveError(
                         "NumPy mapping requires unencrypted raw tensors"
                     )
                 dtype, _ = _numpy_format(info, allow_opaque=allow_opaque)
-                selected[name] = info, dtype.newbyteorder("<")
+                selected.append((info, dtype.newbyteorder("<")))
             return map_raw_numpy(
                 file,
-                selected.values(),
+                selected,
                 archive_offset=archive_offset,
                 max_mapping_bytes=max_mapping_bytes,
             )

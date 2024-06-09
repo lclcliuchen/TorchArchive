@@ -7,7 +7,19 @@ import stat
 from contextlib import ExitStack
 
 from ._prefetch import _file_revision
-from .format import ArchiveError, IntegrityError, _integer
+from .format import ArchiveError, IntegrityError, _integer, check_name
+
+
+def mapping_selection(reader, names):
+    if isinstance(names, str):
+        names = (names,)
+    selected = {}
+    for name in reader if names is None else names:
+        check_name(name)
+        if name in selected:
+            raise ArchiveError(f"Tensor {name!r} was selected more than once")
+        selected[name] = reader.info(name)
+    return selected
 
 
 def _verify_mapping(mapping, records, base, initial, descriptor):

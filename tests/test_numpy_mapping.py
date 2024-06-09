@@ -262,3 +262,49 @@ def test_numpy_mapping_rejects_an_inode_revision_change_during_verification(
         monkeypatch.setattr(_mapped_numpy, "_check_digest", change_revision)
         with pytest.raises(IntegrityError, match="changed while mapping"):
             reader.map_numpy("data")
+
+
+def test_local_shards_open_each_selected_file_once_and_preserve_requested_order(
+    tmp_path, monkeypatch
+):
+    from contextlib import contextmanager
+
+    from tensorizer import ShardedArchiveReader, split_archive
+
+    source, manifest = tmp_path / "state.tza", tmp_path / "state.tzm"
+    values = {
+        "first": torch.arange(32, dtype=torch.int16),
+        "second": torch.arange(16, dtype=torch.float32),
+        "separate": torch.arange(20, dtype=torch.int32),
+        "unspecified": torch.ones(128, dtype=torch.uint8),
+    }
+    save_state_dict(values, source)
+    split_archive(source, manifest, max_shard_bytes=128)
+    names = ("separate", "second", "first")
+    opened = []
+    with ShardedArchiveReader(manifest, max_tensor_bytes=1) as reader:
+        assert len(reader.shard_files) == 3
+        reader.shard_files[-1].write_bytes(b"unselected shard is truncated")
+        original = reader._open
+
+        @contextmanager
+        def count(filename):
+            opened.append(filename)
+            with original(filename) as admitted:
+                yield admitted
+
+        monkeypatch.setattr(reader, "_open", count)
+        mapped = reader.map_numpy_many(names, max_shard_mapping_bytes=1024)
+        assert opened == [
+            reader.info("separate").shard,
+            reader.info("second").shard,
+        ]
+        assert not reader._open_archives
+        assert list(mapped) == list(names)
+        with pytest.raises(ArchiveError, match="exceeding the limit"):
+            reader.map_numpy("first", max_mapping_bytes=8)
+        with pytest.raises(IntegrityError, match="SHA-256"):
+            reader.map_numpy_many(names + ("unspecified",))
+    for name, value in mapped.items():
+        assert not value.flags.writeable
+        np.testing.assert_array_equal(value, values[name].numpy())
