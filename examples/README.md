@@ -217,3 +217,13 @@ a larger unused tensor. The example reads the file through an OS pipe,
 verifies the selected wire header and tensor digest, and restores the
 selected values from the new native archive. It then exports those values
 over a second pipe and checks them with the official Safetensors loader.
+
+## Run inference with read-only mapped NumPy weights
+
+```sh
+python examples/mapped_numpy_archive.py
+```
+
+The example checks inference from verified array views of a native archive
+and a two-shard checkpoint. It uses the views after closing their readers
+and checks that a changed payload fails verification.

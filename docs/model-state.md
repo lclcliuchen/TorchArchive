@@ -77,6 +77,37 @@ with ArchiveWriter("weights.tza") as archive:
 The [strided NumPy example](../examples/strided_numpy_checkpoint.py) writes a
 big-endian map, retries after a digest failure, and checks the restored values.
 
+### Map verified local tensors as NumPy views
+
+Use `map_numpy` or `map_numpy_many` to check raw tensor SHA-256 digests
+and expose their existing bytes as read-only NumPy arrays. The views also
+work with archives opened in a regular file region with
+`ArchiveReader.from_file`. They keep the OS mapping alive after the archive
+reader closes.
+
+```python
+from tensorizer import ArchiveReader
+
+with ArchiveReader("model.tza") as checkpoint:
+    parameters = checkpoint.map_numpy_many(
+        ["weight", "bias"], max_mapping_bytes=8 << 20
+    )
+```
+
+The batch reserves one page-aligned file span, including gaps between the
+selected tensors, and checks only the selected payload digests. The mapping
+limit bounds that span. Keep the underlying checkpoint file stable while
+verifying or accessing any returned view. Read-only access controls writes
+through the array. External modification or truncation of the file still
+affects its backing pages. Choose `read_numpy_into` when you need separate
+storage, writable arrays, or remote, encrypted, or compressed inputs.
+Set `allow_opaque=True` to view fixed-width little-endian bytes of types
+such as bfloat16.
+
+The [mapped NumPy example](../examples/mapped_numpy_archive.py) checks
+inference over local archive and shard views and verifies that altered
+payloads are rejected.
+
 ### Limit state dictionary allocations
 
 Pass `max_selection_bytes` to `ArchiveReader.load_state_dict` to cap the

@@ -91,6 +91,26 @@ index at a time and streams tensor ranges into the existing transactional
 loader. The default uses one worker. Measure the effect on your filesystem,
 since hashing in parallel uses more CPU and may slow down already-cached reads.
 
+### Map selected local shard tensors
+
+Use `ShardedArchiveReader.map_numpy_many` with raw, unencrypted local shards.
+The reader verifies each selected shard before mapping it and checks the
+selected tensor digests. Arrays within a shard share one mapping. Unselected
+shard files stay unopened. The returned arrays retain their read-only
+mappings after the reader closes.
+
+```python
+from tensorizer import ShardedArchiveReader
+
+with ShardedArchiveReader("model.tzm") as checkpoint:
+    parameters = checkpoint.map_numpy_many(
+        ["weight", "bias"], max_shard_mapping_bytes=8 << 20
+    )
+```
+
+The byte limit applies to the mapped page-aligned span within each shard.
+Keep mapped shard files unchanged while any view is in use.
+
 ### Open a sharded checkpoint over HTTP or S3
 
 ```python
