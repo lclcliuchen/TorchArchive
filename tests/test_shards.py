@@ -635,3 +635,54 @@ def test_split_native_index_pin_checks_local_path_and_borrowed_reader(
             with ShardedArchiveReader(output) as shards:
                 assert shards.load_state_dict()["left"].equal(expected["left"])
         assert not opened._file.closed
+
+
+def test_shard_digest_reuses_one_readinto_buffer_and_checks_block_cancellation(
+    tmp_path,
+):
+    import hashlib
+    import os
+    from threading import Event
+
+    from tensorizer import ShardPublicationCancelled
+    from tensorizer.archive import CHUNK_BYTES
+    from tensorizer.shards import _file_digest
+
+    path = tmp_path / "local-shard.tza"
+    body = b"abcdef" * (2 * CHUNK_BYTES // 6) + b"final"
+    path.write_bytes(body)
+
+    class CapturedFile:
+        def __init__(self, opened, cancel=None):
+            self.source = opened
+            self.cancel = cancel
+            self.blocks = []
+
+        def fileno(self):
+            return self.source.fileno()
+
+        def readinto(self, buffer):
+            self.blocks.append((id(buffer.obj), len(buffer)))
+            if self.cancel is not None:
+                self.cancel.set()
+            return self.source.readinto(buffer)
+
+    with path.open("rb") as file:
+        captured = CapturedFile(file)
+        metadata = os.fstat(captured.fileno())
+        assert (
+            _file_digest(captured, metadata) == hashlib.sha256(body).hexdigest()
+        )
+        assert len({buffer_id for buffer_id, _ in captured.blocks}) == 1
+        assert [width for _, width in captured.blocks] == [
+            CHUNK_BYTES,
+            CHUNK_BYTES,
+            len(body) - 2 * CHUNK_BYTES,
+        ]
+
+        file.seek(0)
+        cancel = Event()
+        stopped = CapturedFile(file, cancel)
+        with pytest.raises(ShardPublicationCancelled):
+            _file_digest(stopped, metadata, cancel)
+        assert len(stopped.blocks) == 1

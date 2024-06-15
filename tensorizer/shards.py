@@ -200,14 +200,15 @@ class _ShardDirectory:
 def _file_digest(file, metadata, cancel=None):
     digest = hashlib.sha256()
     remaining = metadata.st_size
-    while remaining:
-        _cancel_if_requested(cancel)
-        width = min(remaining, CHUNK_BYTES)
-        data = file.read(width)
-        if len(data) != width:
-            raise IntegrityError("Truncated shard file")
-        digest.update(data)
-        remaining -= width
+    with memoryview(bytearray(min(remaining, CHUNK_BYTES))) as buffer:
+        while remaining:
+            _cancel_if_requested(cancel)
+            width = min(remaining, CHUNK_BYTES)
+            with buffer[:width] as block:
+                if file.readinto(block) != width:
+                    raise IntegrityError("Truncated shard file")
+                digest.update(block)
+            remaining -= width
     _assert_unchanged(
         file, metadata, "Shard changed during SHA-256 verification"
     )
