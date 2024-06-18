@@ -8,7 +8,7 @@ import re
 import stat
 import struct
 import sys
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -17,6 +17,7 @@ import numpy as np
 import torch
 
 from ._http import HTTPRangeFile
+from ._mapped_numpy import _array_view, _mapping_budget, _open_mapping
 from ._prefetch import coalesce_ranges, sequential_ranges
 from ._ranges import MAX_RANGE_BYTES, RangeFile
 from ._s3 import S3RangeFile
@@ -24,6 +25,7 @@ from .archive import (
     ArchiveReader,
     _AtomicFile,
     _encrypted_archive,
+    _numpy_format,
     _positive_integer,
     _separate_paths,
     _write,
@@ -499,6 +501,10 @@ class TensorRowReader:
         if read_at is None:
             read_at = self._archive._read_at
         data = read_at(info.offset + offset, width)
+        self._verify_page(info, page, data)
+        return memoryview(data)
+
+    def _verify_page(self, info, page, data):
         index = self._locations[info.name] + page * _DIGEST_BYTES
         if (
             hashlib.sha256(data).digest()
@@ -507,7 +513,6 @@ class TensorRowReader:
             raise IntegrityError(
                 f"Tensor {info.name!r} row page {page} SHA-256 verification failed"
             )
-        return memoryview(data)
 
     def _copy_rows(self, info, first, stop, destination):
         page_bytes = self._page_bytes
@@ -530,15 +535,20 @@ class TensorRowReader:
                 f"Tensor {info.name!r} row selection exceeds the materialization limit"
             )
 
-    def read_rows(self, name, start, stop):
-        """Return a contiguous CPU tensor for the half-open range [start, stop)."""
-        info = self._row_info(name)
+    @staticmethod
+    def _row_range(info, start, stop):
         first, last = _row_index(start), _row_index(stop)
         if not 0 <= first <= last <= info.shape[0]:
             raise ValueError(
                 f"Tensor row bounds must be between 0 and {info.shape[0]} in order"
             )
-        row_bytes = info.nbytes // info.shape[0] if info.shape[0] else 0
+        width = info.nbytes // info.shape[0] if info.shape[0] else 0
+        return first, last, width
+
+    def read_rows(self, name, start, stop):
+        """Return a contiguous CPU tensor for the half-open range [start, stop)."""
+        info = self._row_info(name)
+        first, last, row_bytes = self._row_range(info, start, stop)
         byte_count = (last - first) * row_bytes
         self._check_row_bytes(info, byte_count)
         return self._materialize_rows(
@@ -547,6 +557,57 @@ class TensorRowReader:
             byte_count,
             partial(self._copy_rows, info, first * row_bytes, last * row_bytes),
         )
+
+    def map_numpy_rows(
+        self, name, start, stop, *, allow_opaque=False, max_mapping_bytes=None
+    ):
+        """Map local raw rows after checking each intersecting trusted page.
+
+        Keep the backing archive unchanged while mapping or using the
+        returned read-only view. The view retains its mapping independently
+        of the borrowed reader.
+        """
+        if not isinstance(allow_opaque, bool):
+            raise TypeError("allow_opaque must be a boolean")
+        budget = _mapping_budget(max_mapping_bytes)
+        archive = self._archive
+        with archive._lock, ExitStack() as resources:
+            if archive._file.closed:
+                raise ValueError("Archive reader is closed")
+            if archive._encrypted or self._revision is None:
+                raise ArchiveError(
+                    "NumPy row mapping requires a local unencrypted archive"
+                )
+            info = self._row_info(name)
+            dtype, _ = _numpy_format(info, allow_opaque=allow_opaque)
+            dtype = dtype.newbyteorder("<")
+            first, last, row_bytes = self._row_range(info, start, stop)
+            shape = (last - first, *info.shape[1:])
+            _check_revision(self._source, self._revision)
+            if first == last or not row_bytes:
+                return _array_view(None, dtype, shape)
+            first_page = first * row_bytes // self._page_bytes
+            last_page = (last * row_bytes - 1) // self._page_bytes
+            aligned_start = info.offset + first_page * self._page_bytes
+            aligned_end = info.offset + min(
+                info.nbytes, (last_page + 1) * self._page_bytes
+            )
+            mapping, base = _open_mapping(
+                self._source.fileno(), aligned_start, aligned_end, budget
+            )
+            resources.callback(mapping.close)
+            with memoryview(mapping) as view:
+                for page in range(first_page, last_page + 1):
+                    position = info.offset + page * self._page_bytes
+                    end = min(position + self._page_bytes, aligned_end)
+                    with view[position - base : end - base] as data:
+                        self._verify_page(info, page, data)
+            _check_revision(self._source, self._revision)
+            result = _array_view(
+                mapping, dtype, shape, info.offset + first * row_bytes - base
+            )
+            resources.pop_all()
+            return result
 
     def gather_rows(self, name, indices):
         """Return rows in input order, verifying each contributing page once."""

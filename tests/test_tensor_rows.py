@@ -325,3 +325,117 @@ def test_sparse_row_cli_keeps_encryption_and_preserves_output_on_corruption(
         main(args)
     assert output.read_bytes() == original
     assert "authentication" in capsys.readouterr().err.lower()
+
+
+def test_map_numpy_rows_checks_only_intersecting_pages_and_remains_read_only(
+    tmp_path, monkeypatch
+):
+    import mmap
+
+    import numpy as np
+
+    source, index = tmp_path / "model.tza", tmp_path / "rows.tzr"
+    values = torch.arange(2048 * 37, dtype=torch.int16).reshape(2048, 37)
+    save_state_dict({"weights": values}, source)
+    anchor = build_row_index(source, index, page_bytes=4096)
+    selected = (47, 69)
+    with ArchiveReader(source, max_tensor_bytes=1) as archive:
+        rows = TensorRowReader(archive, index, expected_sha256=anchor)
+        assert rows.map_numpy_rows(
+            "weights", 4, 4, max_mapping_bytes=0
+        ).shape == (0, 37)
+        with pytest.raises(ValueError, match="row bounds"):
+            rows.map_numpy_rows("weights", 7, 4)
+        with pytest.raises(ArchiveError, match="exceeding the limit"):
+            rows.map_numpy_rows("weights", *selected, max_mapping_bytes=1)
+        verified = []
+        original = rows._verify_page
+
+        def track(info, page, data):
+            verified.append((page, len(data)))
+            original(info, page, data)
+
+        def no_copy(*args, **kwargs):
+            pytest.fail("mapped row selection used ordinary tensor reads")
+
+        monkeypatch.setattr(rows, "_verify_page", track)
+        monkeypatch.setattr(rows, "_read_page", no_copy)
+        observed = rows.map_numpy_rows(
+            "weights",
+            *selected,
+            max_mapping_bytes=mmap.ALLOCATIONGRANULARITY + 8192,
+        )
+        assert verified == [(0, 4096), (1, 4096)]
+    assert not observed.flags.owndata and not observed.flags.writeable
+    np.testing.assert_array_equal(observed, values[slice(*selected)].numpy())
+
+
+def test_map_numpy_rows_reports_corrupt_selected_pages_and_skips_other_payloads(
+    tmp_path,
+):
+    import numpy as np
+
+    source, index = tmp_path / "model.tza", tmp_path / "model.tzr"
+    values = torch.arange(8000, dtype=torch.int32).reshape(2000, 4)
+    save_state_dict({"weights": values}, source)
+    anchor = build_row_index(source, index, page_bytes=4096)
+    with ArchiveReader(source) as archive:
+        offset = archive.info("weights").offset
+    with source.open("r+b") as file:
+        file.seek(offset + 4096)
+        initial = file.read(1)
+        file.seek(offset + 4096)
+        file.write(bytes([initial[0] ^ 1]))
+    with ArchiveReader(source) as archive:
+        rows = TensorRowReader(archive, index, expected_sha256=anchor)
+        np.testing.assert_array_equal(
+            rows.map_numpy_rows("weights", 7, 11), values[7:11].numpy()
+        )
+        with pytest.raises(IntegrityError, match="row page 1 SHA-256"):
+            rows.map_numpy_rows("weights", 255, 259)
+
+
+def test_map_numpy_rows_rejects_an_open_source_revision_change_and_supports_opaque(
+    tmp_path, monkeypatch
+):
+    import numpy as np
+
+    source, index = tmp_path / "model.tza", tmp_path / "model.tzr"
+    values = torch.arange(1200, dtype=torch.bfloat16).reshape(200, 6)
+    save_state_dict({"weights": values}, source)
+    anchor = build_row_index(source, index)
+    with ArchiveReader(source) as archive:
+        rows = TensorRowReader(archive, index, expected_sha256=anchor)
+        with pytest.raises(ArchiveError, match="allow_opaque"):
+            rows.map_numpy_rows("weights", 1, 3)
+        opaque = rows.map_numpy_rows("weights", 1, 3, allow_opaque=True)
+        assert opaque.dtype == np.dtype("V2") and opaque.shape == (2, 6)
+        assert (
+            opaque.tobytes() == values[1:3].view(torch.uint8).numpy().tobytes()
+        )
+        del opaque
+
+        original = source.stat()
+        os.utime(
+            source, ns=(original.st_atime_ns, original.st_mtime_ns + 2000000000)
+        )
+        monkeypatch.setattr(
+            "tensorizer.rows._open_mapping",
+            lambda *args: pytest.fail("a changed source reached the OS mapper"),
+        )
+        with pytest.raises(IntegrityError, match="source changed"):
+            rows.map_numpy_rows("weights", 1, 3, allow_opaque=True)
+
+
+def test_map_numpy_rows_does_not_expose_an_encrypted_source(tmp_path):
+    pytest.importorskip("cryptography")
+    source, index = tmp_path / "model.tze", tmp_path / "model.tzr"
+    key = bytes(range(32))
+    save_state_dict({"weights": torch.arange(48)}, source, encryption_key=key)
+    anchor = build_row_index(source, index, encryption_key=key)
+    with ArchiveReader(source, encryption_key=key) as archive:
+        rows = TensorRowReader(
+            archive, index, expected_sha256=anchor, encryption_key=key
+        )
+        with pytest.raises(ArchiveError, match="local unencrypted archive"):
+            rows.map_numpy_rows("weights", 1, 3)

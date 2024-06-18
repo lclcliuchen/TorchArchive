@@ -1,6 +1,7 @@
 """Expose verified raw tensor storage as read-only NumPy views."""
 
 import hashlib
+import math
 import mmap
 import os
 import stat
@@ -46,23 +47,38 @@ def _check_digest(info, data):
         )
 
 
-def _array(mapping, info, dtype, offset):
+def _array_view(mapping, dtype, shape, offset=0):
     import numpy as np
 
-    count = info.nbytes // dtype.itemsize
+    count = math.prod(shape)
     if not count:
-        return np.frombuffer(b"", dtype=dtype).reshape(info.shape)
+        return np.frombuffer(b"", dtype=dtype).reshape(shape)
     return np.frombuffer(
         mapping, dtype=dtype, offset=offset, count=count
-    ).reshape(info.shape)
+    ).reshape(shape)
+
+
+def _mapping_budget(value):
+    return (
+        None if value is None else _integer(value, "NumPy mapping byte limit")
+    )
+
+
+def _open_mapping(descriptor, beginning, ending, budget):
+    base = beginning - beginning % mmap.ALLOCATIONGRANULARITY
+    length = ending - base
+    if budget is not None and length > budget:
+        raise ArchiveError(
+            f"Selected tensors require a {length}-byte mapping, exceeding the limit of {budget}"
+        )
+    return (
+        mmap.mmap(descriptor, length, access=mmap.ACCESS_READ, offset=base),
+        base,
+    )
 
 
 def map_raw_numpy(file, tensors, *, archive_offset, max_mapping_bytes):
-    budget = (
-        None
-        if max_mapping_bytes is None
-        else _integer(max_mapping_bytes, "NumPy mapping byte limit")
-    )
+    budget = _mapping_budget(max_mapping_bytes)
     descriptor = file.fileno()
     initial = os.fstat(descriptor)
     if not stat.S_ISREG(initial.st_mode):
@@ -79,27 +95,18 @@ def map_raw_numpy(file, tensors, *, archive_offset, max_mapping_bytes):
         for info, _, _ in records:
             _check_digest(info, b"")
         return {
-            info.name: _array(None, info, dtype, 0)
+            info.name: _array_view(None, dtype, info.shape)
             for info, dtype, _ in records
         }
 
     beginning = min(start for _, _, start in payloads)
     ending = max(start + info.nbytes for info, _, start in payloads)
-    base = beginning - beginning % mmap.ALLOCATIONGRANULARITY
-    length = ending - base
-    if budget is not None and length > budget:
-        raise ArchiveError(
-            f"Selected tensors require a {length}-byte mapping, exceeding the limit of {budget}"
-        )
-
     with ExitStack() as resources:
-        mapping = mmap.mmap(
-            descriptor, length, access=mmap.ACCESS_READ, offset=base
-        )
+        mapping, base = _open_mapping(descriptor, beginning, ending, budget)
         resources.callback(mapping.close)
         _verify_mapping(mapping, records, base, initial, descriptor)
         resources.pop_all()
     return {
-        info.name: _array(mapping, info, dtype, start - base)
+        info.name: _array_view(mapping, dtype, info.shape, start - base)
         for info, dtype, start in records
     }
