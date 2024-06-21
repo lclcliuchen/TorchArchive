@@ -60,20 +60,18 @@ def main():
                 pass
             else:
                 raise AssertionError("Invalid payload was mapped")
-        print(
-            json.dumps(
-                {
-                    "one_file_views": len(views),
-                    "verified_shard_views": len(shard_views),
-                    "selected_payload_bytes": weight.nbytes + bias.nbytes,
-                    "read_only": True,
-                    "inference_matches": True,
-                    "corrupt_tensor_rejected": True,
-                    "math_threads": torch.get_num_threads(),
-                },
-                indent=2,
-            )
-        )
+        result = {
+            "one_file_views": len(views),
+            "verified_shard_views": len(shard_views),
+            "selected_payload_bytes": weight.nbytes + bias.nbytes,
+            "read_only": True,
+            "inference_matches": True,
+            "corrupt_tensor_rejected": True,
+            "math_threads": torch.get_num_threads(),
+        }
+        views.clear()
+        shard_views.clear()
+        print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":
