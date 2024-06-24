@@ -108,7 +108,7 @@ with ShardedArchiveReader("model.tzm") as checkpoint:
     )
 ```
 
-The byte limit applies to the mapped page-aligned span within each shard.
+The byte limit applies to each mapped span from its aligned start.
 Keep mapped shard files unchanged while any view is in use.
 
 ### Open a sharded checkpoint over HTTP or S3

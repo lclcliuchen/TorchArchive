@@ -69,6 +69,29 @@ blocks needed to authenticate the selected pages.
 In Python, pass `encryption_key=` to `build_row_index`, `ArchiveReader`,
 and `TensorRowReader` for encrypted row access.
 
+### Map contiguous local row ranges
+
+Use `TensorRowReader.map_numpy_rows` to expose a read-only NumPy view of
+contiguous rows in a raw, unencrypted local archive. The reader checks the
+trusted digests of every index page intersecting the selection. It maps the
+byte range containing those pages, beginning at the operating system's
+aligned offset, and returns only the requested rows. Use `max_mapping_bytes`
+to cap the span. The returned view stays valid after the reader closes while
+the backing file stays unchanged.
+
+```python
+from tensorizer import ArchiveReader, TensorRowReader, build_row_index
+
+index_sha256 = build_row_index("model.tza", "model.tzr", names=["embedding.weight"])
+with ArchiveReader("model.tza") as archive:
+    rows = TensorRowReader(archive, "model.tzr", expected_sha256=index_sha256)
+    subset = rows.map_numpy_rows("embedding.weight", 127, 130, max_mapping_bytes=65536)
+```
+
+Distribute a trusted index digest separately for an existing checkpoint. The
+[gathered embedding example](../examples/gather_embedding_rows.py) maps
+local rows and also checks sparse reads over HTTP.
+
 ### Read sparse rows for embedding lookups
 
 `TensorRowReader.gather_rows(name, indices)` accepts a sized collection of

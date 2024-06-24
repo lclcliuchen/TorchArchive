@@ -94,8 +94,8 @@ with ArchiveReader("model.tza") as checkpoint:
     )
 ```
 
-The batch reserves one page-aligned file span, including gaps between the
-selected tensors, and checks only the selected payload digests. The mapping
+The batch reserves one file span from an aligned offset, including gaps
+between selected tensors, and checks only the selected payload digests. The mapping
 limit bounds that span. Keep the underlying checkpoint file stable while
 verifying or accessing any returned view. Read-only access controls writes
 through the array. External modification or truncation of the file still

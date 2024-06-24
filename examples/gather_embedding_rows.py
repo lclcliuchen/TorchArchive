@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import numpy as np
 import torch
 from measure_lazy_checkpoint import _serve_archive, _traffic
 
@@ -60,6 +61,15 @@ def main():
                     file.seek(location)
                     file.write(old)
                 assert rows.gather_rows(name, requested).equal(expected)
+        with ArchiveReader(source, max_tensor_bytes=1) as archive:
+            rows = TensorRowReader(archive, index, expected_sha256=anchor)
+            mapped = rows.map_numpy_rows(
+                name, 63, 66, max_mapping_bytes=1 << 16
+            )
+        local_expected = embedding(torch.arange(63, 66)).detach().numpy()
+        np.testing.assert_array_equal(mapped, local_expected)
+        assert not mapped.flags.writeable
+        del mapped
         print(
             json.dumps(
                 {
@@ -68,6 +78,7 @@ def main():
                     "returned_bytes": expected.nbytes,
                     "verified_payload_traffic": traffic,
                     "same_shape_and_values": True,
+                    "verified_local_mapped_rows": len(local_expected),
                     "changed_page_rejected_and_retry_matches": True,
                     "math_threads": torch.get_num_threads(),
                 },
