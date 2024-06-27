@@ -439,3 +439,31 @@ def test_map_numpy_rows_does_not_expose_an_encrypted_source(tmp_path):
         )
         with pytest.raises(ArchiveError, match="local unencrypted archive"):
             rows.map_numpy_rows("weights", 1, 3)
+
+
+def test_read_numpy_rows_into_reuses_caller_storage_and_handles_byte_order(
+    tmp_path, monkeypatch
+):
+    import numpy as np
+
+    source, index = tmp_path / "table.tza", tmp_path / "table.tzr"
+    values = torch.arange(2087 * 37, dtype=torch.int32).reshape(2087, 37)
+    save_state_dict({"weights": values}, source)
+    anchor = build_row_index(source, index, page_bytes=4096)
+    out = np.full((22, 37), -15, dtype=">i4")
+    expected = values[21:41].numpy()
+    target = out[1:-1]
+
+    def no_tensor_allocation(*args, **kwargs):
+        pytest.fail("NumPy row output unexpectedly allocated a tensor")
+
+    with ArchiveReader(source, max_tensor_bytes=1) as archive:
+        rows = TensorRowReader(archive, index, expected_sha256=anchor)
+        monkeypatch.setattr(torch, "empty", no_tensor_allocation)
+        assert rows.read_numpy_rows_into("weights", 21, 41, target) is target
+        with pytest.raises(ArchiveError, match="C-contiguous"):
+            rows.read_numpy_rows_into("weights", 21, 41, target[:, ::-1])
+        with pytest.raises(ArchiveError, match="shape or dtype"):
+            rows.read_numpy_rows_into("weights", 21, 41, target[:-1])
+    np.testing.assert_array_equal(target, expected)
+    assert target.dtype == np.dtype(">i4") and (out[[0, -1]] == -15).all()

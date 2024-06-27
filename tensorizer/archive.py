@@ -296,7 +296,7 @@ def _numpy_format(info, *, allow_opaque):
     return np.dtype(f"V{width}"), 1
 
 
-def _numpy_destination(info, destination, *, allow_opaque):
+def _numpy_destination(info, destination, *, allow_opaque, shape=None):
     import numpy as np
 
     if not isinstance(allow_opaque, bool):
@@ -309,7 +309,9 @@ def _numpy_destination(info, destination, *, allow_opaque):
             "NumPy destination must be writable and C-contiguous"
         )
     dtype, lane = _numpy_format(info, allow_opaque=allow_opaque)
-    if array.shape != info.shape or array.dtype.newbyteorder("=") != dtype:
+    if shape is None:
+        shape = info.shape
+    if array.shape != shape or array.dtype.newbyteorder("=") != dtype:
         raise ArchiveError(
             f"NumPy destination shape or dtype differs from {info.name!r}"
         )

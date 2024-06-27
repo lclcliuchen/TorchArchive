@@ -25,6 +25,7 @@ from .archive import (
     ArchiveReader,
     _AtomicFile,
     _encrypted_archive,
+    _numpy_destination,
     _numpy_format,
     _positive_integer,
     _separate_paths,
@@ -558,6 +559,41 @@ class TensorRowReader:
             partial(self._copy_rows, info, first * row_bytes, last * row_bytes),
         )
 
+    def read_numpy_rows_into(
+        self, name, start, stop, destination, *, allow_opaque=False
+    ):
+        """Verify contiguous rows into a caller-owned writable NumPy array.
+
+        The destination must be C-contiguous and independent of the archive.
+        Discard or refill it if reading fails after verification has started.
+        """
+        info = self._row_info(name)
+        first, last, row_bytes = self._row_range(info, start, stop)
+        return self._fill_numpy_rows(
+            info,
+            last - first,
+            destination,
+            allow_opaque,
+            partial(self._copy_rows, info, first * row_bytes, last * row_bytes),
+        )
+
+    def _fill_numpy_rows(
+        self, info, count, destination, allow_opaque, copy_rows
+    ):
+        raw, swap_lane = _numpy_destination(
+            info,
+            destination,
+            allow_opaque=allow_opaque,
+            shape=(count, *info.shape[1:]),
+        )
+        with self._payload_access():
+            if raw.nbytes:
+                with memoryview(raw) as output:
+                    copy_rows(output)
+                if swap_lane > 1:
+                    raw.view(f"u{swap_lane}").byteswap(inplace=True)
+        return destination
+
     def map_numpy_rows(
         self, name, start, stop, *, allow_opaque=False, max_mapping_bytes=None
     ):
@@ -653,14 +689,9 @@ class TensorRowReader:
                 order=order,
             )
 
-    def _materialize_rows(self, info, count, byte_count, copy_rows):
+    @contextmanager
+    def _payload_access(self):
         archive = self._archive
-        shape = (count, *info.shape[1:])
-        dtype = getattr(torch, info.dtype, None)
-        if not isinstance(dtype, torch.dtype):
-            raise ArchiveError(
-                f"This PyTorch build does not support dtype {info.dtype!r}"
-            )
         with archive._lock:
             file = archive._file
             if file.closed:
@@ -671,6 +702,18 @@ class TensorRowReader:
                 )
             if self._revision is not None:
                 _check_revision(self._source, self._revision)
+            yield
+            if self._revision is not None:
+                _check_revision(self._source, self._revision)
+
+    def _materialize_rows(self, info, count, byte_count, copy_rows):
+        shape = (count, *info.shape[1:])
+        dtype = getattr(torch, info.dtype, None)
+        if not isinstance(dtype, torch.dtype):
+            raise ArchiveError(
+                f"This PyTorch build does not support dtype {info.dtype!r}"
+            )
+        with self._payload_access():
             try:
                 tensor = torch.empty(shape, dtype=dtype, device="cpu")
             except (RuntimeError, OverflowError) as error:
@@ -684,6 +727,4 @@ class TensorRowReader:
                 lane = DTYPES[info.dtype][1]
                 if sys.byteorder != "little" and lane > 1:
                     raw.view(f"u{lane}").byteswap(inplace=True)
-            if self._revision is not None:
-                _check_revision(self._source, self._revision)
         return tensor

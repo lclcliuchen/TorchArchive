@@ -1367,3 +1367,44 @@ def test_export_safetensors_index_cli_reads_single_remote_native_archive(
         for request in endpoint.requests
         if request[0] == info.offset
     ] == [(info.offset, info.offset + info.nbytes - 1, endpoint.etag)]
+
+
+def test_remote_numpy_row_buffer_preflights_and_can_be_refilled_after_bad_page(
+    tmp_path, endpoint
+):
+    import numpy as np
+
+    from tensorizer import TensorRowReader, build_row_index
+
+    source, index = tmp_path / "weights.tza", tmp_path / "model.tzr"
+    weight = torch.arange(2400 * 18, dtype=torch.int16).reshape(2400, 18)
+    save_state_dict({"weights": weight}, source)
+    anchor = build_row_index(source, index, page_bytes=4096)
+    original = source.read_bytes()
+    endpoint.archive = original
+    with ArchiveReader(endpoint.url, http=True, max_tensor_bytes=1) as archive:
+        rows = TensorRowReader(archive, index, expected_sha256=anchor)
+        selected = np.full((21, 18), -17, dtype=np.int16)
+        endpoint.requests.clear()
+        with pytest.raises(ArchiveError, match="shape or dtype"):
+            rows.read_numpy_rows_into(
+                "weights", 101, 122, selected.astype(np.uint16)
+            )
+        assert not endpoint.requests
+        offset = archive.info("weights").offset
+        corrupted = bytearray(original)
+        corrupted[offset + 4096 + 1] ^= 1
+        endpoint.archive = corrupted
+        with pytest.raises(IntegrityError, match="row page 1 SHA-256"):
+            rows.read_numpy_rows_into("weights", 101, 122, selected)
+        assert selected[0].tolist() == weight[101].tolist()
+        assert (selected[-1] == -17).all()
+        endpoint.archive = original
+        assert (
+            rows.read_numpy_rows_into("weights", 101, 122, selected) is selected
+        )
+        np.testing.assert_array_equal(selected, weight[101:122].numpy())
+        assert [
+            (start - offset, end - offset, tag)
+            for start, end, tag, *_ in endpoint.requests
+        ] == [(0, 4095, endpoint.etag), (4096, 8191, endpoint.etag)] * 2
