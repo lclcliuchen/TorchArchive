@@ -1408,3 +1408,38 @@ def test_remote_numpy_row_buffer_preflights_and_can_be_refilled_after_bad_page(
             (start - offset, end - offset, tag)
             for start, end, tag, *_ in endpoint.requests
         ] == [(0, 4095, endpoint.etag), (4096, 8191, endpoint.etag)] * 2
+
+
+def test_sparse_numpy_row_buffer_keeps_duplicate_order_and_bounds_http_ranges(
+    tmp_path, endpoint
+):
+    import numpy as np
+
+    from tensorizer import TensorRowReader, build_row_index
+
+    source, index = tmp_path / "sparse.tza", tmp_path / "rows.tzr"
+    values = torch.arange(1800 * 64, dtype=torch.int16).reshape(1800, 64)
+    indices = [70, 1, 32, 70, 1025, 4]
+    save_state_dict({"values": values}, source)
+    anchor = build_row_index(source, index, page_bytes=4096)
+    endpoint.archive = source.read_bytes()
+    with ArchiveReader(endpoint.url, http=True, max_tensor_bytes=1) as archive:
+        rows = TensorRowReader(archive, index, expected_sha256=anchor)
+        destination = np.full((len(indices), 64), -1, dtype=">i2")
+        endpoint.requests.clear()
+        with pytest.raises(ValueError, match="row index"):
+            rows.gather_numpy_rows_into(
+                "values", [*indices[:-1], -1], destination
+            )
+        assert not endpoint.requests and (destination == -1).all()
+
+        assert (
+            rows.gather_numpy_rows_into("values", indices, destination)
+            is destination
+        )
+        offset = archive.info("values").offset
+        assert [request[:3] for request in endpoint.requests] == [
+            (offset, offset + 3 * 4096 - 1, endpoint.etag),
+            (offset + 32 * 4096, offset + 33 * 4096 - 1, endpoint.etag),
+        ]
+    np.testing.assert_array_equal(destination, values[indices].numpy())

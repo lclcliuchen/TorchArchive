@@ -467,3 +467,51 @@ def test_read_numpy_rows_into_reuses_caller_storage_and_handles_byte_order(
             rows.read_numpy_rows_into("weights", 21, 41, target[:-1])
     np.testing.assert_array_equal(target, expected)
     assert target.dtype == np.dtype(">i4") and (out[[0, -1]] == -15).all()
+
+
+def test_gather_numpy_rows_into_handles_encrypted_pages_opaque_values_and_empty_targets(
+    tmp_path, monkeypatch
+):
+    import numpy as np
+
+    pytest.importorskip("cryptography")
+    source, index = tmp_path / "weights.tze", tmp_path / "index.tzr"
+    key = bytes(range(32))
+    weights = torch.arange(129 * 61, dtype=torch.bfloat16).reshape(129, 61)
+    save_state_dict(
+        {"weights": weights, "empty": torch.empty((5, 0, 2))},
+        source,
+        encryption_key=key,
+    )
+    anchor = build_row_index(source, index, page_bytes=4096, encryption_key=key)
+    indices = [67, 12, 0, 67, 96, 2]
+    expected = weights[indices].view(torch.uint8).numpy().tobytes()
+    target = np.zeros((len(indices), 61), dtype="V2")
+
+    def reject_alloc(*args, **kwargs):
+        pytest.fail(
+            "caller NumPy destination must not allocate a PyTorch tensor"
+        )
+
+    with ArchiveReader(
+        source, encryption_key=key, max_tensor_bytes=1
+    ) as archive:
+        rows = TensorRowReader(
+            archive, index, expected_sha256=anchor, encryption_key=key
+        )
+        monkeypatch.setattr(torch, "empty", reject_alloc)
+        assert (
+            rows.gather_numpy_rows_into(
+                "weights", indices, target, allow_opaque=True
+            )
+            is target
+        )
+        assert target.tobytes() == expected
+        no_width = np.empty((2, 0, 2), dtype=np.float32)
+        assert (
+            rows.gather_numpy_rows_into("empty", [4, 2], no_width) is no_width
+        )
+        with pytest.raises(ValueError, match="row index"):
+            rows.gather_numpy_rows_into("empty", [5, 1], no_width)
+        with pytest.raises(TypeError):
+            rows.gather_numpy_rows_into("empty", [True, 1], no_width)

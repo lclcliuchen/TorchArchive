@@ -569,30 +569,26 @@ class TensorRowReader:
         """
         info = self._row_info(name)
         first, last, row_bytes = self._row_range(info, start, stop)
-        return self._fill_numpy_rows(
-            info,
-            last - first,
-            destination,
-            allow_opaque,
-            partial(self._copy_rows, info, first * row_bytes, last * row_bytes),
-        )
-
-    def _fill_numpy_rows(
-        self, info, count, destination, allow_opaque, copy_rows
-    ):
         raw, swap_lane = _numpy_destination(
             info,
             destination,
             allow_opaque=allow_opaque,
-            shape=(count, *info.shape[1:]),
+            shape=(last - first, *info.shape[1:]),
         )
+        self._fill_numpy_rows(
+            raw,
+            swap_lane,
+            partial(self._copy_rows, info, first * row_bytes, last * row_bytes),
+        )
+        return destination
+
+    def _fill_numpy_rows(self, raw, swap_lane, copy_rows):
         with self._payload_access():
             if raw.nbytes:
                 with memoryview(raw) as output:
                     copy_rows(output)
                 if swap_lane > 1:
                     raw.view(f"u{swap_lane}").byteswap(inplace=True)
-        return destination
 
     def map_numpy_rows(
         self, name, start, stop, *, allow_opaque=False, max_mapping_bytes=None
@@ -661,6 +657,33 @@ class TensorRowReader:
             byte_count,
             partial(self._copy_gather, info, row_bytes, selected),
         )
+
+    def gather_numpy_rows_into(
+        self, name, indices, destination, *, allow_opaque=False
+    ):
+        """Verify sparse rows into a writable NumPy array in request order.
+
+        The destination must be C-contiguous and independent of the archive.
+        Discard or refill it if a page check or transfer fails.
+        """
+        info = self._row_info(name)
+        count = len(indices)
+        raw, swap_lane = _numpy_destination(
+            info,
+            destination,
+            allow_opaque=allow_opaque,
+            shape=(count, *info.shape[1:]),
+        )
+        row_bytes = info.nbytes // info.shape[0] if info.shape[0] else 0
+        selected = _gather_indices(
+            indices, count, info.shape[0], materialize=bool(raw.nbytes)
+        )
+        self._fill_numpy_rows(
+            raw,
+            swap_lane,
+            partial(self._copy_gather, info, row_bytes, selected),
+        )
+        return destination
 
     def _copy_gather(self, info, row_bytes, indices, target):
         file = self._archive._file
