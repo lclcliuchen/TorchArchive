@@ -643,11 +643,13 @@ def test_verified_http_rows_transfer_only_covering_pages_and_pin_revision(
         torch.testing.assert_close(
             rows.read_rows("rows", 15, 18), tensor[15:18]
         )
-        first, second = endpoint.requests[begin:]
+        (request,) = endpoint.requests[begin:]
         offset = archive.info("rows").offset
-        assert first[:2] == (offset, offset + page_bytes - 1)
-        assert second[:2] == (offset + page_bytes, offset + 2 * page_bytes - 1)
-        assert first[2] == second[2] == endpoint.etag
+        assert request[:3] == (
+            offset,
+            offset + 2 * page_bytes - 1,
+            endpoint.etag,
+        )
 
         begin = len(endpoint.requests)
         assert rows.read_rows("rows", 4, 4).shape == (0, 1024)
@@ -1407,7 +1409,7 @@ def test_remote_numpy_row_buffer_preflights_and_can_be_refilled_after_bad_page(
         assert [
             (start - offset, end - offset, tag)
             for start, end, tag, *_ in endpoint.requests
-        ] == [(0, 4095, endpoint.etag), (4096, 8191, endpoint.etag)] * 2
+        ] == [(0, 8191, endpoint.etag)] * 2
 
 
 def test_sparse_numpy_row_buffer_keeps_duplicate_order_and_bounds_http_ranges(

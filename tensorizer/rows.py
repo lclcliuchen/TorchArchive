@@ -515,15 +515,31 @@ class TensorRowReader:
                 f"Tensor {info.name!r} row page {page} SHA-256 verification failed"
             )
 
+    def _page_window(self, ranges):
+        if not isinstance(self._source, RangeFile):
+            return nullcontext(None)
+        if self._archive._encrypted:
+            return self._archive._file._read_range_windows(ranges)
+        return sequential_ranges(coalesce_ranges(ranges), self._source)
+
     def _copy_rows(self, info, first, stop, destination):
         page_bytes = self._page_bytes
-        for page in range(first // page_bytes, (stop - 1) // page_bytes + 1):
-            offset = page * page_bytes
-            data = self._read_page(info, page)
-            left, right = max(first, offset), min(stop, offset + len(data))
-            destination[left - first : right - first] = data[
-                left - offset : right - offset
-            ]
+        pages = range(first // page_bytes, (stop - 1) // page_bytes + 1)
+        ranges = (
+            (
+                info.offset + page * page_bytes,
+                info.offset + min((page + 1) * page_bytes, info.nbytes),
+            )
+            for page in pages
+        )
+        with self._page_window(ranges) as read_at:
+            for page in pages:
+                offset = page * page_bytes
+                data = self._read_page(info, page, read_at=read_at)
+                left, right = max(first, offset), min(stop, offset + len(data))
+                destination[left - first : right - first] = data[
+                    left - offset : right - offset
+                ]
 
     def _row_info(self, name):
         if name not in self._locations:
@@ -686,23 +702,16 @@ class TensorRowReader:
         return destination
 
     def _copy_gather(self, info, row_bytes, indices, target):
-        file = self._archive._file
         order = indices.argsort()
-        window = nullcontext(None)
-        if isinstance(self._source, RangeFile):
-            ranges = _sparse_byte_ranges(
-                indices,
-                order,
-                row_bytes,
-                self._page_bytes,
-                info.offset,
-                info.nbytes,
-            )
-            if self._archive._encrypted:
-                window = file._read_range_windows(ranges)
-            else:
-                window = sequential_ranges(coalesce_ranges(ranges), file)
-        with window as read_at:
+        ranges = _sparse_byte_ranges(
+            indices,
+            order,
+            row_bytes,
+            self._page_bytes,
+            info.offset,
+            info.nbytes,
+        )
+        with self._page_window(ranges) as read_at:
             _copy_sparse_rows(
                 row_bytes,
                 indices,

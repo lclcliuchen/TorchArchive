@@ -379,7 +379,23 @@ def test_real_loopback_encrypted_slice_uses_less_transfer_than_full_read(
                 rows = TensorRowReader(
                     remote, index, expected_sha256=anchor, encryption_key=_KEY
                 )
+                boundary = len(requests)
+                info = remote.info(_NAME)
                 result = rows.read_rows(_NAME, *_RANGE)
+            (payload_request,) = requests[boundary:]
+            frame_bytes = _aead.BLOCK_BYTES + _aead.TAG_BYTES
+            width = state[_NAME][0].nbytes
+            first_page = _RANGE[0] * width // _PAGE
+            last_page = (_RANGE[1] * width - 1) // _PAGE
+            begin = _physical_block_position(info.offset + first_page * _PAGE)
+            end = (
+                _physical_block_position(
+                    info.offset + (last_page + 1) * _PAGE - 1
+                )
+                + frame_bytes
+            )
+            assert payload_request[2] == f"bytes={begin}-{end - 1}"
+            assert payload_request[4] == end - begin == 2 * frame_bytes
             selected_bytes = sum(row[4] for row in requests)
             already = len(requests)
             with ArchiveReader(
@@ -394,8 +410,7 @@ def test_real_loopback_encrypted_slice_uses_less_transfer_than_full_read(
             )
             assert selected_bytes < len(objects[paths[0]]) // 2
             assert full_bytes >= len(objects[paths[0]])
-            frame_bytes = _aead.BLOCK_BYTES + _aead.TAG_BYTES
-            assert all(row[4] <= frame_bytes for row in requests[:already])
+            assert all(row[4] <= MAX_RANGE_BYTES for row in requests[:already])
             assert any(frame_bytes < row[4] for row in requests[already:])
             assert all(row[4] <= MAX_RANGE_BYTES for row in requests[already:])
 
