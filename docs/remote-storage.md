@@ -125,6 +125,36 @@ A bad selected page prevents the output archive from being published.
 The runnable example measures ranged reads and checks recovery after page
 corruption. [Gather remote embedding rows](../examples/gather_embedding_rows.py)
 
+### Reuse a NumPy buffer for row reads
+
+Use `read_numpy_rows_into` for contiguous rows and
+`gather_numpy_rows_into` for an indexed selection. The destination is a
+writable, C-contiguous array with the matching shape and dtype. Both
+methods validate tensor pages as they fill the caller's existing buffer.
+Adjacent pages share bounded HTTP or S3 requests. For encrypted archives,
+adjacent ciphertext frames share requests and are authenticated before the
+selected page digests are checked.
+
+```python
+import numpy as np
+from tensorizer import ArchiveReader, TensorRowReader
+
+with ArchiveReader("model.tza") as archive:
+    rows = TensorRowReader(archive, "model.tzr", expected_sha256=index_sha256)
+    name = "embedding.weight"
+    take = [2051, 9, 2051, 256]
+    info = archive.info(name)
+    batch = np.empty((len(take), *info.shape[1:]), dtype=info.dtype)
+    rows.gather_numpy_rows_into(name, take, batch)
+    rows.read_numpy_rows_into(name, 30, 34, batch)
+```
+
+Repeated indices retain their request order. Both methods accept a
+C-contiguous slice of a larger array or memory map. For types such as
+bfloat16, use a fixed-width NumPy void dtype with `allow_opaque=True`.
+If a read raises, discard or refill the buffer because some verified pages
+may already have been copied.
+
 ### Prefetch ranges in parallel
 
 Bulk loading, verification, and meta model hydration support opt-in range

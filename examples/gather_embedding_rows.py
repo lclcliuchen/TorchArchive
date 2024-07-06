@@ -43,6 +43,15 @@ def main():
                 traffic = _traffic(bodies, start)
                 assert traffic == {"requests": 2, "body_bytes": 4 * page_bytes}
 
+                reused = np.empty(expected.shape, dtype=np.float32)
+                start = len(bodies)
+                assert (
+                    rows.gather_numpy_rows_into(name, requested, reused)
+                    is reused
+                )
+                np.testing.assert_array_equal(reused, expected.numpy())
+                assert _traffic(bodies, start) == traffic
+
                 location = archive.info(name).offset + 8 * page_bytes
                 with source.open("r+b") as file:
                     file.seek(location)
@@ -79,6 +88,7 @@ def main():
                     "verified_payload_traffic": traffic,
                     "same_shape_and_values": True,
                     "verified_local_mapped_rows": len(local_expected),
+                    "remote_numpy_destination_reused": True,
                     "changed_page_rejected_and_retry_matches": True,
                     "math_threads": torch.get_num_threads(),
                 },
