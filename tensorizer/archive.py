@@ -46,7 +46,12 @@ from ._redis import (
     put_verified_redis_archive,
 )
 from ._s3 import S3RangeFile
-from ._stream_region import AppendedArchive, ForwardArchive, StreamRegion
+from ._stream_region import (
+    AppendedArchive,
+    BlockingInput,
+    ForwardArchive,
+    StreamRegion,
+)
 from ._tensor_out import read_into as _read_into
 from ._tensor_out import read_into_many as _read_into_many
 from .format import (
@@ -180,19 +185,13 @@ def _spool_archive_stream(source, destination, limit, length, expected_digest):
     remaining = limit if length is None else length
     while remaining or length is None:
         size = min(CHUNK_BYTES, remaining + (length is None))
-        block = source.read(size)
-        if not isinstance(block, bytes):
-            raise TypeError("Archive stream reads must return bytes")
+        block = source.read_block(size)
         if not block:
             if length is not None:
                 raise ArchiveError(
                     f"Truncated archive stream with {remaining} bytes left in the frame"
                 )
             break
-        if len(block) > size:
-            raise ArchiveError(
-                "Archive stream returned more bytes than requested"
-            )
         if len(block) > remaining:
             raise ArchiveError(f"Archive stream exceeds its {limit}-byte limit")
         _write(destination, block)
@@ -985,10 +984,9 @@ class ArchiveReader(Mapping):
             raise ArchiveError("Archive stream length exceeds its byte limit")
         if not isinstance(close_stream, bool):
             raise TypeError("close_stream must be a boolean")
-        if isinstance(stream, io.TextIOBase) or not callable(
-            getattr(stream, "read", None)
-        ):
-            raise TypeError("Archive input must be a blocking binary stream")
+        buffered_source = BlockingInput(
+            stream, min(CHUNK_BYTES, limit + (length is None)), "Archive"
+        )
         if close_stream and not callable(getattr(stream, "close", None)):
             raise TypeError("An owned archive stream must support close")
         prefetch_workers, max_index_bytes = _archive_read_limits(
@@ -1008,7 +1006,7 @@ class ArchiveReader(Mapping):
                 if close_stream:
                     input_scope.callback(stream.close)
                 _spool_archive_stream(
-                    stream, temporary, limit, length, expected
+                    buffered_source, temporary, limit, length, expected
                 )
             reader = cls._from_stream(
                 temporary,

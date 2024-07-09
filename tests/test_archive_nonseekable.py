@@ -204,3 +204,56 @@ def test_nonseekable_exact_frame_is_checked_before_read_and_on_early_eof(
             source, length=len(wire) + 3, close_stream=True
         )
     assert source.closed and source.position == len(wire)
+
+
+def test_nonseekable_readinto_reuses_buffer_and_preserves_following_frame(
+    tmp_path,
+):
+    path = tmp_path / "weights.tza"
+    original = torch.arange(CHUNK_BYTES + 113, dtype=torch.uint8)
+    save_state_dict({"weights": original}, path)
+    frame = path.read_bytes()
+    wire = io.BytesIO(frame + b"next frame")
+
+    class ReadInto:
+        def __init__(self):
+            self.blocks = []
+
+        def readinto(self, destination):
+            self.blocks.append((id(destination.obj), len(destination)))
+            return wire.readinto(destination[:65536])
+
+    source = ReadInto()
+    with ArchiveReader.from_stream(
+        source,
+        length=len(frame),
+        expected_archive_sha256=hashlib.sha256(frame).hexdigest(),
+    ) as reader:
+        assert reader["weights"].equal(original)
+    assert len(source.blocks) > 16
+    assert len({address for address, _ in source.blocks}) == 1
+    assert max(size for _, size in source.blocks) == CHUNK_BYTES
+    assert wire.read() == b"next frame"
+
+
+def test_nonseekable_readinto_handles_unsupported_and_invalid_count(tmp_path):
+    path = tmp_path / "weights.tza"
+    original = torch.arange(21)
+    save_state_dict({"weights": original}, path)
+    frame = path.read_bytes()
+
+    class ReadFallback(io.BytesIO):
+        def readinto(self, destination):
+            raise io.UnsupportedOperation("reads supported via read(size)")
+
+    with ArchiveReader.from_stream(
+        ReadFallback(frame), max_archive_bytes=len(frame)
+    ) as reader:
+        assert reader["weights"].equal(original)
+
+    class BadCount:
+        def readinto(self, destination):
+            return len(destination) + 1
+
+    with pytest.raises(ArchiveError, match="invalid read count"):
+        ArchiveReader.from_stream(BadCount(), length=len(frame))

@@ -17,6 +17,50 @@ def _stream_extent(source):
         source.seek(initial)
 
 
+class BlockingInput:
+    """Read bounded binary blocks, reusing a buffer when readinto is available."""
+
+    def __init__(self, stream, block_bytes, label):
+        self._read = getattr(stream, "read", None)
+        self._readinto = getattr(stream, "readinto", None)
+        if isinstance(stream, io.TextIOBase) or not (
+            callable(self._read) or callable(self._readinto)
+        ):
+            raise TypeError(f"{label} input must be a blocking binary stream")
+        self._block_bytes = block_bytes
+        self._buffer = None
+        self._label = label
+
+    def read_block(self, size):
+        if callable(self._readinto):
+            if self._buffer is None:
+                self._buffer = bytearray(self._block_bytes)
+            with memoryview(self._buffer)[:size] as target:
+                try:
+                    count = self._readinto(target)
+                except (io.UnsupportedOperation, NotImplementedError):
+                    self._readinto = None
+                    self._buffer = None
+                else:
+                    if type(count) is not int or not 0 <= count <= size:
+                        raise ArchiveError(
+                            f"{self._label} stream returned an invalid read count"
+                        )
+                    return target[:count]
+        if not callable(self._read):
+            raise TypeError(
+                f"{self._label} input must support read or readinto"
+            )
+        data = self._read(size)
+        if not isinstance(data, bytes):
+            raise TypeError(f"{self._label} stream reads must return bytes")
+        if len(data) > size:
+            raise ArchiveError(
+                f"{self._label} stream returned more bytes than requested"
+            )
+        return data
+
+
 class BlockingOutput:
     """Write an entire byte buffer to a blocking output that may write short."""
 
