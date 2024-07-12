@@ -11,7 +11,7 @@ from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from ._stream_region import BlockingOutput, StreamRegion
+from ._stream_region import BlockingInput, BlockingOutput, StreamRegion
 from .archive import (
     CHUNK_BYTES,
     ArchiveReader,
@@ -375,6 +375,16 @@ def _payload_chunks(file, length, chunk_bytes):
         length -= size
 
 
+def _forward_payload_chunks(source, length, chunk_bytes):
+    while length:
+        size = min(length, chunk_bytes)
+        block = source.read_block(size, full=True)
+        if len(block) != size:
+            raise ArchiveError("Truncated Safetensors payload")
+        yield block
+        length -= size
+
+
 def _native_metadata(metadata):
     if metadata is None:
         return None
@@ -615,10 +625,14 @@ def import_safetensors_stream(
         order = sorted(
             records.items(), key=lambda item: (item[1].start, item[1].end)
         )
-        if order and base + order[-1][1].end > limit:
+        span = order[-1][1].end if order else 0
+        if base + span > limit:
             raise ArchiveError(
                 "Safetensors header declares a payload beyond the stream byte limit"
             )
+        forward = BlockingInput(
+            stream, max(1, min(span, chunk_bytes)), "Safetensors"
+        )
         with ArchiveWriter(
             destination,
             compression=compression,
@@ -626,8 +640,8 @@ def import_safetensors_stream(
             state_metadata=_native_metadata(metadata),
         ) as writer:
             for name, record in order:
-                chunks = _payload_chunks(
-                    stream, record.end - record.start, chunk_bytes
+                chunks = _forward_payload_chunks(
+                    forward, record.end - record.start, chunk_bytes
                 )
                 if name in selected:
                     writer.add_bytes(
@@ -641,12 +655,7 @@ def import_safetensors_stream(
                     for _ in chunks:
                         pass
             if length is None:
-                trailing = stream.read(1)
-                if not isinstance(trailing, bytes):
-                    raise TypeError(
-                        "Safetensors stream reads must return bytes"
-                    )
-                if trailing:
+                if forward.read_block(1):
                     raise IntegrityError(
                         "Trailing bytes after the Safetensors stream payload"
                     )

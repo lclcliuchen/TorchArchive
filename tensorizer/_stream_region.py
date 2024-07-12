@@ -31,22 +31,26 @@ class BlockingInput:
         self._buffer = None
         self._label = label
 
-    def read_block(self, size):
-        if callable(self._readinto):
-            if self._buffer is None:
-                self._buffer = bytearray(self._block_bytes)
-            with memoryview(self._buffer)[:size] as target:
+    def _fill(self, target, full):
+        total = 0
+        while total < len(target):
+            with target[total:] as block:
                 try:
-                    count = self._readinto(target)
+                    count = self._readinto(block)
                 except (io.UnsupportedOperation, NotImplementedError):
-                    self._readinto = None
-                    self._buffer = None
-                else:
-                    if type(count) is not int or not 0 <= count <= size:
-                        raise ArchiveError(
-                            f"{self._label} stream returned an invalid read count"
-                        )
-                    return target[:count]
+                    if total:
+                        raise
+                    return None
+                if type(count) is not int or not 0 <= count <= len(block):
+                    raise ArchiveError(
+                        f"{self._label} stream returned an invalid read count"
+                    )
+            total += count
+            if not full or not count:
+                break
+        return total
+
+    def _read_bytes(self, size):
         if not callable(self._read):
             raise TypeError(
                 f"{self._label} input must support read or readinto"
@@ -59,6 +63,27 @@ class BlockingInput:
                 f"{self._label} stream returned more bytes than requested"
             )
         return data
+
+    def read_block(self, size, *, full=False):
+        if callable(self._readinto):
+            if self._buffer is None:
+                self._buffer = bytearray(self._block_bytes)
+            with memoryview(self._buffer)[:size] as target:
+                count = self._fill(target, full)
+                if count is not None:
+                    return target[:count]
+            self._readinto = None
+            self._buffer = None
+        data = self._read_bytes(size)
+        if not full or not data or len(data) == size:
+            return data
+        complete = bytearray(data)
+        while len(complete) < size:
+            block = self._read_bytes(size - len(complete))
+            if not block:
+                break
+            complete.extend(block)
+        return complete
 
 
 class BlockingOutput:

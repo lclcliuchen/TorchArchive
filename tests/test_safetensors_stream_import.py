@@ -322,3 +322,80 @@ def test_local_cli_accepts_payload_pins_and_rejects_duplicates(
     assert output.read_bytes() == before
     with ArchiveReader(output) as archive:
         assert archive["middle"].equal(values["middle"])
+
+
+@pytest.mark.parametrize("codec", ["raw", "zlib"])
+def test_safetensors_stream_reuses_one_payload_buffer_across_selected_and_skipped_tensors(
+    tmp_path, safetensors_frame, codec
+):
+    import io
+
+    path, wire, values, _, base, header, order = safetensors_frame
+
+    class SmallReadInto(io.BytesIO):
+        def __init__(self, data):
+            super().__init__(data)
+            self.payload_reads = []
+            self.byte_reads = []
+
+        def read(self, size):
+            self.byte_reads.append(self.tell())
+            return super().read(size)
+
+        def readinto(self, block):
+            self.payload_reads.append((id(block.obj), len(block)))
+            return super().readinto(block[:8191])
+
+    output, direct = tmp_path / "streamed.tza", tmp_path / "regular.tza"
+    selected = tuple(name for name in order if name != "middle")
+    reader = SmallReadInto(wire + b"next-frame")
+    import_safetensors_stream(
+        reader,
+        output,
+        length=len(wire),
+        names=selected,
+        chunk_bytes=32768,
+        compression=codec,
+        expected_header_sha256=header,
+    )
+    assert len(reader.payload_reads) > 125
+    assert max(size for _, size in reader.payload_reads) == 32768
+    assert len({address for address, _ in reader.payload_reads}) == 1
+    assert max(reader.byte_reads) < base
+    assert reader.read(10) == b"next-frame"
+    import_safetensors(
+        path, direct, names=selected, compression=codec, chunk_bytes=32768
+    )
+    assert direct.read_bytes() == output.read_bytes()
+    with ArchiveReader(output) as archive:
+        assert all(archive[name].equal(values[name]) for name in selected)
+
+
+def test_safetensors_readinto_rejects_midstream_invalid_count_without_publishing(
+    tmp_path, safetensors_frame
+):
+    import io
+
+    _, data, _, _, _, _, _ = safetensors_frame
+    target = tmp_path / "archive.tza"
+    target.write_bytes(b"previous archive")
+
+    class Interrupted(io.BytesIO):
+        calls = 0
+
+        def readinto(self, block):
+            self.calls += 1
+            if self.calls == 4:
+                return None
+            return super().readinto(block)
+
+    source = Interrupted(data)
+    with pytest.raises(ArchiveError, match="invalid read count"):
+        import_safetensors_stream(
+            source,
+            target,
+            length=len(data),
+            chunk_bytes=4096,
+            close_stream=True,
+        )
+    assert target.read_bytes() == b"previous archive" and source.closed
