@@ -248,3 +248,53 @@ def test_open_encrypted_embedded_reader_stays_open_and_rejects_peer_destination(
         assert official.load_file(path)["a"].equal(values)
         assert reader["a"].equal(values) and not file.closed
         assert source.read_bytes() == baseline
+
+
+def test_one_pass_export_never_completes_a_frame_after_a_final_chunk_digest_failure(
+    tmp_path,
+):
+    safe = pytest.importorskip("safetensors")
+    official = pytest.importorskip("safetensors.torch")
+    source = tmp_path / "source.tza"
+    expected = torch.arange((1 << 20) + 41, dtype=torch.uint8)
+    save_state_dict({"weight": expected}, source)
+    good = io.BytesIO()
+    export_safetensors_stream(source, good, preverify=False)
+    wire = good.getvalue()
+    assert official.load(wire)["weight"].equal(expected)
+    with ArchiveReader(source) as archive:
+        body = archive.info("weight")
+    with source.open("r+b") as edit:
+        edit.seek(body.offset + body.nbytes - 1)
+        old = edit.read(1)
+        edit.seek(body.offset + body.nbytes - 1)
+        edit.write(bytes([old[0] ^ 1]))
+    interrupted = io.BytesIO()
+    with pytest.raises(IntegrityError, match="weight.*SHA-256"):
+        export_safetensors_stream(source, interrupted, preverify=False)
+    assert interrupted.getvalue() == wire[:-41]
+    with pytest.raises(safe.SafetensorError):
+        official.load(interrupted.getvalue())
+
+
+def test_one_pass_export_checks_empty_tensor_before_writing_anything(tmp_path):
+    import hashlib
+
+    from tensorizer.format import FOOTER
+
+    source = tmp_path / "empty.tza"
+    save_state_dict({"empty": torch.empty((0, 17), dtype=torch.int32)}, source)
+    good = source.read_bytes()
+    magic, start, count, _ = FOOTER.unpack_from(good, len(good) - FOOTER.size)
+    changed = good[start : start + count].replace(
+        hashlib.sha256().hexdigest().encode("ascii"), b"0" * 64
+    )
+    source.write_bytes(
+        good[:start]
+        + changed
+        + FOOTER.pack(magic, start, count, hashlib.sha256(changed).digest())
+    )
+    output = io.BytesIO()
+    with pytest.raises(IntegrityError, match="empty.*SHA-256"):
+        export_safetensors_stream(source, output, preverify=False)
+    assert not output.getvalue()

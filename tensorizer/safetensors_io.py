@@ -476,8 +476,25 @@ def _output_header(reader, names, metadata):
     return header
 
 
+def _hold_final_chunk(chunks):
+    previous = None
+    for chunk in chunks:
+        if previous is not None:
+            yield previous
+        previous = chunk
+    if previous is not None:
+        yield previous
+
+
 def _write_checkpoint(
-    file, reader, names, header, chunk_bytes, *, check_cancel=None
+    file,
+    reader,
+    names,
+    header,
+    chunk_bytes,
+    *,
+    check_cancel=None,
+    hold_final_chunk=False,
 ):
     _write(file, _HEADER_BYTES.pack(len(header)))
     _write(file, header)
@@ -486,7 +503,8 @@ def _write_checkpoint(
         with closing(
             reader.iter_bytes(name, chunk_bytes=chunk_bytes)
         ) as chunks:
-            for chunk in chunks:
+            payload = _hold_final_chunk(chunks) if hold_final_chunk else chunks
+            for chunk in payload:
                 if check_cancel is not None:
                     check_cancel()
                 _write(file, chunk)
@@ -777,12 +795,16 @@ def export_safetensors_stream(
     metadata=None,
     chunk_bytes=CHUNK_BYTES,
     expected_index_sha256=None,
+    preverify=True,
 ):
     """Verify a path or an open archive reader and emit a Safetensors frame.
 
-    The writer checks every selected payload before emitting the header.
-    It returns the physical byte count and leaves the streams open.
+    The default verifies every selected payload before emitting the header.
+    With preverify disabled, a failed tensor digest leaves an incomplete
+    frame. The byte count is returned and both streams stay open.
     """
+    if not isinstance(preverify, bool):
+        raise TypeError("preverify must be a boolean")
     output = BlockingOutput(stream, "Safetensors")
     chunk_bytes = _chunk_size(chunk_bytes)
     with _archive_export_source(
@@ -794,15 +816,26 @@ def export_safetensors_stream(
     ) as (reader, check):
         selected, output_metadata = _export_selection(reader, names, metadata)
         header = _output_header(reader, selected, output_metadata)
-        reader.verify(selected)
+        if preverify:
+            reader.verify(selected)
+            payloads = selected
+        else:
+            empty = tuple(
+                name for name in selected if not reader.info(name).nbytes
+            )
+            reader.verify(empty)
+            payloads = tuple(
+                name for name in selected if reader.info(name).nbytes
+            )
         check()
         _write_checkpoint(
             output,
             reader,
-            selected,
+            payloads,
             header,
             chunk_bytes,
             check_cancel=check,
+            hold_final_chunk=not preverify,
         )
         check()
         output.flush()

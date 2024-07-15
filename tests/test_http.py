@@ -1445,3 +1445,35 @@ def test_sparse_numpy_row_buffer_keeps_duplicate_order_and_bounds_http_ranges(
             (offset + 32 * 4096, offset + 33 * 4096 - 1, endpoint.etag),
         ]
     np.testing.assert_array_equal(destination, values[indices].numpy())
+
+
+def test_one_pass_safetensors_stream_verifies_remote_payload_in_a_single_range(
+    tmp_path, endpoint
+):
+    import io
+
+    from tensorizer import export_safetensors_stream
+
+    official = pytest.importorskip("safetensors.torch")
+    source = tmp_path / "archive.tza"
+    state = {
+        "a": torch.arange(321, dtype=torch.float16),
+        "b": torch.arange(13, dtype=torch.int32),
+        "empty": torch.empty(0, dtype=torch.float32),
+        "spare": torch.ones(1 << 20, dtype=torch.uint8),
+    }
+    save_state_dict(state, source)
+    endpoint.archive = source.read_bytes()
+    with ArchiveReader(endpoint.url, http=True) as archive:
+        endpoint.requests.clear()
+        target = io.BytesIO()
+        export_safetensors_stream(
+            archive, target, names=("a", "empty", "b"), preverify=False
+        )
+        first, second = archive.info("a"), archive.info("b")
+        assert [request[:3] for request in endpoint.requests] == [
+            (first.offset, second.offset + second.nbytes - 1, endpoint.etag)
+        ]
+    values = official.load(target.getvalue())
+    assert set(values) == {"a", "b", "empty"}
+    assert all(values[name].equal(state[name]) for name in values)
