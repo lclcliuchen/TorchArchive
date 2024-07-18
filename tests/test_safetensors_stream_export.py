@@ -298,3 +298,55 @@ def test_one_pass_export_checks_empty_tensor_before_writing_anything(tmp_path):
     with pytest.raises(IntegrityError, match="empty.*SHA-256"):
         export_safetensors_stream(source, output, preverify=False)
     assert not output.getvalue()
+
+
+def test_cli_single_pass_stdout_writes_an_incomplete_frame_on_corrupt_source(
+    tmp_path,
+):
+    safe = pytest.importorskip("safetensors")
+    official = pytest.importorskip("safetensors.torch")
+    source = tmp_path / "model.tza"
+    value = torch.arange((1 << 20) + 57, dtype=torch.int8)
+    save_state_dict({"weight": value}, source)
+    command = [
+        sys.executable,
+        "-m",
+        "tensorizer",
+        "export-safetensors",
+        str(source),
+    ]
+    wire = subprocess.check_output(
+        [*command, "-", "weight", "--single-pass"], timeout=15
+    )
+    assert official.load(wire)["weight"].equal(value)
+
+    with ArchiveReader(source) as reader:
+        position = reader.info("weight").offset + value.nbytes - 1
+    with source.open("r+b") as changed:
+        changed.seek(position)
+        original = changed.read(1)
+        changed.seek(position)
+        changed.write(bytes([original[0] ^ 1]))
+    bad = subprocess.run(
+        [*command, "-", "--single-pass"], capture_output=True, timeout=15
+    )
+    assert (
+        bad.returncode == 1
+        and b"weight" in bad.stderr
+        and b"SHA-256" in bad.stderr
+    )
+    assert bad.stdout == wire[:-57]
+    with pytest.raises(safe.SafetensorError):
+        official.load(bad.stdout)
+    normal = subprocess.run([*command, "-"], capture_output=True, timeout=15)
+    assert normal.returncode == 1 and normal.stdout == b""
+
+    target = tmp_path / "old.safetensors"
+    target.write_bytes(wire)
+    invalid = subprocess.run(
+        [*command, str(target), "--single-pass"],
+        capture_output=True,
+        timeout=15,
+    )
+    assert invalid.returncode == 1 and b"requires" in invalid.stderr
+    assert target.read_bytes() == wire

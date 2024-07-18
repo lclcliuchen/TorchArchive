@@ -776,6 +776,13 @@ def _export_native_safetensors(args, export, output, **options):
 def _export_safetensors(args):
     from .safetensors_io import export_safetensors, export_safetensors_stream
 
+    options = {}
+    if args.single_pass:
+        if args.destination != "-":
+            raise ValueError(
+                "--single-pass requires Safetensors output on stdout"
+            )
+        options["preverify"] = False
     if args.destination == "-":
         output = sys.stdout.buffer
         export = export_safetensors_stream
@@ -788,6 +795,7 @@ def _export_safetensors(args):
         output,
         names=args.names or None,
         plaintext_output=args.plaintext_output,
+        **options,
     )
 
 
@@ -1388,6 +1396,11 @@ def main(argv=None):
     safe_export.add_argument(
         "--expected-index-sha256",
         help="trusted SHA-256 of the source archive index",
+    )
+    safe_export.add_argument(
+        "--single-pass",
+        action="store_true",
+        help="verify stdout payloads during transfer without a separate preflight",
     )
     _range_retry_option(safe_export)
     _archive_stream_options(safe_export)
