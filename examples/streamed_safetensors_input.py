@@ -95,6 +95,7 @@ def main():
                                 restored,
                                 target,
                                 expected_index_sha256=restored.index_sha256,
+                                preverify=False,
                             )
                         )
                 except Exception as error:
@@ -121,6 +122,7 @@ def main():
                     "selected_payload_bytes": expected.nbytes,
                     "native_archive_bytes": output.stat().st_size,
                     "exported_frame_bytes": len(wire),
+                    "single_pass_stream": True,
                     "selected_values_and_digest_match": True,
                     "math_threads": torch.get_num_threads(),
                 },

@@ -109,7 +109,9 @@ can convert selected tensors during one forward pass. The output follows
 the physical tensor order and is published only after the complete source
 frame is checked. Give `length` for one exact frame or `max_archive_bytes`
 for an input ending at EOF. Supply trusted header and selected tensor hashes
-when available. The [pipe example](../examples/streamed_safetensors_input.py)
+when available. A stream with `readinto` lets the importer reuse its
+bounded payload buffer across tensors. The
+[pipe example](../examples/streamed_safetensors_input.py)
 checks a file written by the official Safetensors library.
 
 ```sh
@@ -147,6 +149,18 @@ tensorizer pack model.pt - | tensorizer export-safetensors - encoder.safetensors
 Use `--max-range-retries` to retry interrupted HTTP or S3 reads against the
 same pinned representation. A payload digest mismatch or source revision
 change fails the export.
+
+A consumer that checks the complete binary frame can opt into one-pass
+streaming with `preverify=False` or `--single-pass`. The exporter checks
+empty tensors before it emits the header and holds the last block of each
+data-bearing tensor until its digest verifies. A failed digest leaves an
+incomplete Safetensors frame. Use the default preflight to withhold all
+output when the source fails its initial verification.
+
+```sh
+tensorizer export-safetensors model.tza - encoder.weight --single-pass \
+  | tensorizer import-safetensors - encoder.tza encoder.weight --max-stream-bytes 67108864
+```
 
 Supply `expected_index_sha256` or `--expected-index-sha256` to select a
 trusted native archive revision. An encrypted native input requires explicit

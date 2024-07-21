@@ -77,7 +77,9 @@ bounded chunks into a private temporary file. Supply `max_archive_bytes` for
 an input ending at EOF, or `length` to read exactly one frame and leave later
 bytes available. Set `spool_dir` to choose the scratch filesystem. Closing the
 reader releases its scratch file. The caller retains the source unless it
-passes `close_stream=True`.
+passes `close_stream=True`. A binary input with
+`readinto` lets the reader reuse one bounded buffer while writing the spool.
+A stream that only implements `read` also works.
 
 `expected_archive_sha256` checks the entire physical frame, which includes
 the encryption envelope when present. `expected_index_sha256` checks the
