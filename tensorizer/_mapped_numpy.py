@@ -1,4 +1,4 @@
-"""Expose verified raw tensor storage as read-only NumPy views."""
+"""Verify and map shared byte ranges for local tensor views."""
 
 import hashlib
 import math
@@ -25,7 +25,7 @@ def mapping_selection(reader, names):
 
 def _verify_mapping(mapping, records, base, initial, descriptor):
     with memoryview(mapping) as view:
-        for info, _, start in records:
+        for info, start in records:
             if info.nbytes:
                 offset = start - base
                 with view[offset : offset + info.nbytes] as data:
@@ -60,53 +60,65 @@ def _array_view(mapping, dtype, shape, offset=0):
 
 def _mapping_budget(value):
     return (
-        None if value is None else _integer(value, "NumPy mapping byte limit")
+        None if value is None else _integer(value, "Tensor mapping byte limit")
     )
 
 
-def _open_mapping(descriptor, beginning, ending, budget):
+def _open_mapping(
+    descriptor, beginning, ending, budget, *, copy_on_write=False
+):
     base = beginning - beginning % mmap.ALLOCATIONGRANULARITY
     length = ending - base
     if budget is not None and length > budget:
         raise ArchiveError(
             f"Selected tensors require a {length}-byte mapping, exceeding the limit of {budget}"
         )
+    access = mmap.ACCESS_COPY if copy_on_write else mmap.ACCESS_READ
     return (
-        mmap.mmap(descriptor, length, access=mmap.ACCESS_READ, offset=base),
+        mmap.mmap(descriptor, length, access=access, offset=base),
         base,
     )
 
 
-def map_raw_numpy(file, tensors, *, archive_offset, max_mapping_bytes):
+def _map_verified_storage(
+    file, tensors, *, archive_offset, max_mapping_bytes, copy_on_write=False
+):
     budget = _mapping_budget(max_mapping_bytes)
     descriptor = file.fileno()
     initial = os.fstat(descriptor)
     if not stat.S_ISREG(initial.st_mode):
         raise ArchiveError(
-            "NumPy mapping requires a local regular archive file"
+            "Tensor mapping requires a local regular archive file"
         )
-    records = tuple(
-        (info, dtype, archive_offset + info.offset) for info, dtype in tensors
-    )
-    if any(start + info.nbytes > initial.st_size for info, _, start in records):
+    records = tuple((info, archive_offset + info.offset) for info in tensors)
+    if any(start + info.nbytes > initial.st_size for info, start in records):
         raise IntegrityError("Tensor extent exceeds the opened archive file")
     payloads = tuple(record for record in records if record[0].nbytes)
     if not payloads:
-        for info, _, _ in records:
+        for info, _ in records:
             _check_digest(info, b"")
-        return {
-            info.name: _array_view(None, dtype, info.shape)
-            for info, dtype, _ in records
-        }
+        return None, 0
 
-    beginning = min(start for _, _, start in payloads)
-    ending = max(start + info.nbytes for info, _, start in payloads)
+    beginning = min(start for _, start in payloads)
+    ending = max(start + info.nbytes for info, start in payloads)
     with ExitStack() as resources:
-        mapping, base = _open_mapping(descriptor, beginning, ending, budget)
+        mapping, base = _open_mapping(
+            descriptor, beginning, ending, budget, copy_on_write=copy_on_write
+        )
         resources.callback(mapping.close)
         _verify_mapping(mapping, records, base, initial, descriptor)
         resources.pop_all()
+    return mapping, archive_offset - base
+
+
+def map_raw_numpy(file, tensors, *, archive_offset, max_mapping_bytes):
+    mapping, bias = _map_verified_storage(
+        file,
+        (info for info, _ in tensors),
+        archive_offset=archive_offset,
+        max_mapping_bytes=max_mapping_bytes,
+    )
     return {
-        info.name: _array_view(mapping, dtype, info.shape, start - base)
-        for info, dtype, start in records
+        info.name: _array_view(mapping, dtype, info.shape, info.offset + bias)
+        for info, dtype in tensors
     }

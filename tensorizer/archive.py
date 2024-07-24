@@ -1321,33 +1321,14 @@ class ArchiveReader(Mapping):
         The optional limit counts the page-aligned span, including any gaps
         between selected tensors. Names determine the output order.
         """
-        from ._mapped_numpy import map_raw_numpy, mapping_selection
+        from ._mapped_numpy import map_raw_numpy
 
         if not isinstance(allow_opaque, bool):
             raise TypeError("allow_opaque must be a boolean")
         with self._lock:
-            if self._file.closed:
-                raise ValueError("Archive reader is closed")
-            if self._encrypted:
-                raise ArchiveError(
-                    "NumPy mapping requires unencrypted raw tensors"
-                )
-            file = self._raw_file
-            archive_offset = 0
-            if isinstance(file, StreamRegion):
-                archive_offset, file = file._offset, file.source
-            if type(file) in (io.BufferedReader, io.BufferedRandom):
-                file = file.raw
-            if type(file) is not io.FileIO:
-                raise ArchiveError(
-                    "NumPy mapping requires a local regular archive file"
-                )
+            file, archive_offset = self._mapping_file()
             selected = []
-            for info in mapping_selection(self, names).values():
-                if info.codec != "raw":
-                    raise ArchiveError(
-                        "NumPy mapping requires unencrypted raw tensors"
-                    )
+            for info in self._mapping_selection(names):
                 dtype, _ = _numpy_format(info, allow_opaque=allow_opaque)
                 selected.append((info, dtype.newbyteorder("<")))
             return map_raw_numpy(
@@ -1356,6 +1337,87 @@ class ArchiveReader(Mapping):
                 archive_offset=archive_offset,
                 max_mapping_bytes=max_mapping_bytes,
             )
+
+    def map_tensor(self, name, *, max_mapping_bytes=None):
+        """Return a verified CPU tensor backed by a private file mapping."""
+        return self.map_state_dict(
+            (name,), max_mapping_bytes=max_mapping_bytes
+        )[name]
+
+    def map_state_dict(self, names=None, *, max_mapping_bytes=None):
+        """Verify raw tensors and return an ordered CPU state dictionary.
+
+        The tensors share one copy-on-write mapping of a stable local archive.
+        Tensor writes change private pages. The backing file must stay
+        unchanged while verification or mapped views are in use.
+        """
+        from ._mapped_numpy import _map_verified_storage
+
+        if sys.byteorder != "little":
+            raise ArchiveError("PyTorch mapping requires a little-endian CPU")
+        with self._lock:
+            file, archive_offset = self._mapping_file()
+            selected = {}
+            for info in self._mapping_selection(names):
+                dtype = getattr(torch, info.dtype, None)
+                if not isinstance(dtype, torch.dtype):
+                    raise ArchiveError(
+                        f"This PyTorch build does not support dtype {info.dtype!r}"
+                    )
+                selected[info.name] = info, dtype
+            mapping, bias = _map_verified_storage(
+                file,
+                (info for info, _ in selected.values()),
+                archive_offset=archive_offset,
+                max_mapping_bytes=max_mapping_bytes,
+                copy_on_write=True,
+            )
+            result = OrderedDict()
+            for name, (info, dtype) in selected.items():
+                if info.nbytes:
+                    count = info.nbytes // DTYPES[info.dtype][0]
+                    result[name] = torch.frombuffer(
+                        mapping,
+                        dtype=dtype,
+                        count=count,
+                        offset=info.offset + bias,
+                    ).reshape(info.shape)
+                else:
+                    result[name] = torch.empty(
+                        info.shape, dtype=dtype, device="cpu"
+                    )
+            if self._metadata is not None:
+                result._metadata = self.state_metadata
+            return result
+
+    def _mapping_file(self):
+        if self._file.closed:
+            raise ValueError("Archive reader is closed")
+        if self._encrypted:
+            raise ArchiveError(
+                "Tensor mapping requires unencrypted raw tensors"
+            )
+        file = self._raw_file
+        archive_offset = 0
+        if isinstance(file, StreamRegion):
+            archive_offset, file = file._offset, file.source
+        if type(file) in (io.BufferedReader, io.BufferedRandom):
+            file = file.raw
+        if type(file) is not io.FileIO:
+            raise ArchiveError(
+                "Tensor mapping requires a local regular archive file"
+            )
+        return file, archive_offset
+
+    def _mapping_selection(self, names):
+        from ._mapped_numpy import mapping_selection
+
+        selected = mapping_selection(self, names).values()
+        if any(info.codec != "raw" for info in selected):
+            raise ArchiveError(
+                "Tensor mapping requires unencrypted raw tensors"
+            )
+        return selected
 
     def _read_numpy_data(self, info, raw, swap_lane):
         def fill(name):
