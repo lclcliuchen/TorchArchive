@@ -109,3 +109,65 @@ def test_copy_on_write_mapping_fails_when_last_selected_payload_is_damaged(
         with pytest.raises(IntegrityError, match="last.*SHA-256"):
             archive.map_state_dict(("first", "last"))
         assert archive.map_tensor("first").equal(state["first"])
+
+
+def test_mapped_sharded_state_dict_keeps_model_metadata_and_private_tensor_updates(
+    tmp_path, monkeypatch
+):
+    from contextlib import contextmanager
+
+    from tensorizer import ShardedArchiveReader, split_archive
+
+    torch.manual_seed(7)
+    source, manifest = tmp_path / "model.tza", tmp_path / "model.tzm"
+    model = torch.nn.Sequential(torch.nn.Linear(16, 4), torch.nn.BatchNorm1d(4))
+    model.eval()
+    state = model.state_dict()
+    save_state_dict(state, source)
+    split_archive(source, manifest, max_shard_bytes=256)
+    samples = torch.arange(48, dtype=torch.float32).reshape(3, 16)
+    expected = model(samples).detach()
+    with ShardedArchiveReader(manifest, max_tensor_bytes=1) as checkpoint:
+        assert len(checkpoint.shard_files) == 2
+        prior = {
+            file: hashlib.sha256(file.read_bytes()).hexdigest()
+            for file in checkpoint.shard_files
+        }
+        opened = []
+        original = checkpoint._open
+
+        @contextmanager
+        def counting(filename):
+            opened.append(filename)
+            with original(filename) as verified:
+                yield verified
+
+        monkeypatch.setattr(checkpoint, "_open", counting)
+        keys = tuple(reversed(state))
+        mapped = checkpoint.map_state_dict(keys, max_shard_mapping_bytes=65536)
+        assert list(mapped) == list(keys)
+        assert mapped._metadata == state._metadata
+        assert len(set(opened)) == len(opened) == 2
+        assert not checkpoint._open_archives
+        with pytest.raises(ArchiveError, match="exceeding the limit"):
+            checkpoint.map_tensor("0.weight", max_mapping_bytes=1)
+
+    restored = torch.nn.Sequential(
+        torch.nn.Linear(16, 4, device="meta"),
+        torch.nn.BatchNorm1d(4, device="meta"),
+    )
+    restored.load_state_dict(mapped, assign=True)
+    restored.eval()
+    assert restored(samples).detach().equal(expected)
+    assert restored[0].weight.data_ptr() == mapped["0.weight"].data_ptr()
+    with torch.no_grad():
+        restored[1].running_mean.add_(71)
+        restored[0].weight.add_(8)
+    assert all(
+        hashlib.sha256(file.read_bytes()).hexdigest() == digest
+        for file, digest in prior.items()
+    )
+    with ShardedArchiveReader(manifest) as checkpoint:
+        checkpoint.verify()
+        assert checkpoint["0.weight"].equal(state["0.weight"])
+        assert checkpoint["1.running_mean"].equal(state["1.running_mean"])

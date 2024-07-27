@@ -655,20 +655,53 @@ class ShardedArchiveReader(Mapping):
         The optional byte limit applies to each selected shard mapping. Keep
         backing shard files unchanged while using any of the arrays.
         """
-        from ._mapped_numpy import mapping_selection
-
         if not isinstance(allow_opaque, bool):
             raise TypeError("allow_opaque must be a boolean")
         if max_shard_mapping_bytes is not None:
             _integer(max_shard_mapping_bytes, "Shard mapping byte limit")
+        return self._map_local_shards(
+            names,
+            partial(
+                ArchiveReader.map_numpy_many,
+                allow_opaque=allow_opaque,
+                max_mapping_bytes=max_shard_mapping_bytes,
+            ),
+        )
+
+    def map_tensor(self, name, *, max_mapping_bytes=None):
+        """Return a CPU tensor backed by a private mapping of its local shard."""
+        return self.map_state_dict(
+            (name,), max_shard_mapping_bytes=max_mapping_bytes
+        )[name]
+
+    def map_state_dict(self, names=None, *, max_shard_mapping_bytes=None):
+        """Map selected local raw shards into a copy-on-write CPU state dictionary."""
+        if max_shard_mapping_bytes is not None:
+            _integer(max_shard_mapping_bytes, "Shard mapping byte limit")
+        result = OrderedDict(
+            self._map_local_shards(
+                names,
+                partial(
+                    ArchiveReader.map_state_dict,
+                    max_mapping_bytes=max_shard_mapping_bytes,
+                ),
+            )
+        )
+        if self._metadata is not None:
+            result._metadata = self.state_metadata
+        return result
+
+    def _map_local_shards(self, names, map_shard):
+        from ._mapped_numpy import mapping_selection
+
         with self._lock:
             if self._closed:
                 raise ValueError("Sharded archive reader is closed")
             if self._manifest_path is None:
-                raise ArchiveError("NumPy mapping requires local shard files")
+                raise ArchiveError("Tensor mapping requires local shard files")
             if self._encrypted:
                 raise ArchiveError(
-                    "NumPy mapping requires unencrypted raw tensors"
+                    "Tensor mapping requires unencrypted raw tensors"
                 )
             selected = mapping_selection(self, names)
             grouped = {}
@@ -678,13 +711,7 @@ class ShardedArchiveReader(Mapping):
             try:
                 for filename, group in grouped.items():
                     with self._open(filename) as archive:
-                        arrays.update(
-                            archive.map_numpy_many(
-                                group,
-                                allow_opaque=allow_opaque,
-                                max_mapping_bytes=max_shard_mapping_bytes,
-                            )
-                        )
+                        arrays.update(map_shard(archive, group))
             except BaseException:
                 arrays.clear()
                 raise
