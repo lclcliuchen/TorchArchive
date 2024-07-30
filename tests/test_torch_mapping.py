@@ -171,3 +171,81 @@ def test_mapped_sharded_state_dict_keeps_model_metadata_and_private_tensor_updat
         checkpoint.verify()
         assert checkpoint["0.weight"].equal(state["0.weight"])
         assert checkpoint["1.running_mean"].equal(state["1.running_mean"])
+
+
+class _TiedEmbedding(torch.nn.Module):
+    def __init__(self, device):
+        super().__init__()
+        self.embedding = torch.nn.Embedding(41, 11, device=device)
+        self.projection = torch.nn.Linear(11, 41, bias=False, device=device)
+        self.projection.weight = self.embedding.weight
+        self.register_buffer(
+            "offset", torch.arange(41, device=device, dtype=torch.float32)
+        )
+        self.register_buffer(
+            "scratch", torch.empty(5, device=device), persistent=False
+        )
+
+    def forward(self, inputs):
+        return self.projection(self.embedding(inputs)) + self.offset
+
+
+def test_mapped_meta_model_hydration_preserves_parameter_ties_and_private_buffer_writes(
+    tmp_path, monkeypatch
+):
+    torch.manual_seed(240)
+    normal = _TiedEmbedding("cpu")
+    normal.embedding.weight.requires_grad_(False)
+    checkpoint = tmp_path / "original.tza"
+    save_state_dict(normal.state_dict(), checkpoint)
+    sample = torch.tensor([0, 7, 2, 40])
+    expected = normal(sample)
+    initialized = _TiedEmbedding("meta")
+    initialized.embedding.weight.requires_grad_(False)
+    scratch = initialized.scratch
+    with ArchiveReader(checkpoint, max_tensor_bytes=1) as archive:
+
+        def unexpected_read(*args, **kwargs):
+            pytest.fail(
+                "mapped hydration attempted to allocate decoded tensors"
+            )
+
+        monkeypatch.setattr(archive, "read", unexpected_read)
+        assert (
+            archive.hydrate_mapped_module(
+                initialized, max_mapping_bytes=1 << 16
+            )
+            is initialized
+        )
+    assert initialized.embedding.weight is initialized.projection.weight
+    assert not initialized.embedding.weight.requires_grad
+    assert initialized.scratch is scratch and scratch.is_meta
+    assert initialized(sample).equal(expected)
+    initialized.offset.add_(1)
+    torch.testing.assert_close(initialized(sample), expected + 1)
+    with ArchiveReader(checkpoint) as archive:
+        assert archive["offset"].equal(normal.offset)
+
+
+def test_mapped_meta_model_stays_untouched_if_a_tied_payload_fails_its_digest(
+    tmp_path,
+):
+    checkpoint = tmp_path / "original.tza"
+    original = _TiedEmbedding("cpu")
+    save_state_dict(original.state_dict(), checkpoint)
+    target = _TiedEmbedding("meta")
+    state = target.state_dict(keep_vars=True)
+    with ArchiveReader(checkpoint) as archive:
+        damaged = archive.info("projection.weight")
+        with checkpoint.open("r+b") as source:
+            source.seek(damaged.offset + damaged.nbytes - 1)
+            value = source.read(1)
+            source.seek(damaged.offset + damaged.nbytes - 1)
+            source.write(bytes([value[0] ^ 1]))
+        with pytest.raises(IntegrityError, match="projection.weight.*SHA-256"):
+            archive.hydrate_mapped_module(target)
+    actual = target.state_dict(keep_vars=True)
+    assert all(
+        actual[name] is value and value.is_meta for name, value in state.items()
+    )
+    assert target.embedding.weight is target.projection.weight

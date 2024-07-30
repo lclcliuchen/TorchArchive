@@ -1865,6 +1865,16 @@ class ArchiveReader(Mapping):
         self.verify()
         _restore_values(self, targets, self, streaming=streaming)
 
+    def hydrate_mapped_module(self, module, *, max_mapping_bytes=None):
+        """Fill a meta model with verified CPU mappings and preserve tied slots."""
+        from ._module import hydrate_mapped_module
+
+        return hydrate_mapped_module(
+            self,
+            module,
+            partial(self.map_state_dict, max_mapping_bytes=max_mapping_bytes),
+        )
+
     def hydrate_module(
         self,
         module,

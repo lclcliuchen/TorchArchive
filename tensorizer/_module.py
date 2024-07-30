@@ -123,7 +123,7 @@ def _check_storage_aliases(slots, groups):
             )
 
 
-def _plan(reader, module, device, device_map):
+def _plan(reader, module, device, device_map, *, materializing=True):
     if not isinstance(module, torch.nn.Module):
         raise TypeError("Expected a torch.nn.Module initialized on meta")
     default_device = _destination(device)
@@ -166,7 +166,8 @@ def _plan(reader, module, device, device_map):
             )
         info = reader.info(name)
         _check_target(slot.tensor, info)
-        reader._check_materialization_limit(info)
+        if materializing:
+            reader._check_materialization_limit(info)
         groups.setdefault(
             id(slot.tensor), _TiedState(slot.tensor)
         ).names.append(name)
@@ -259,6 +260,35 @@ def _unchanged(module, previous):
     )
 
 
+def _publish_module(module, slots, groups, staged):
+    if not _unchanged(module, slots):
+        raise ArchiveError(
+            "Module registrations changed during archive hydration"
+        )
+    for identifier, group in groups.items():
+        for slot in group.registrations.values():
+            slot.registry[slot.key] = staged[identifier]
+    return module
+
+
+def hydrate_mapped_module(reader, module, map_state):
+    slots, groups = _plan(reader, module, "cpu", None, materializing=False)
+    mapped = {}
+    staged = {}
+    try:
+        with torch.inference_mode(False), torch.no_grad():
+            mapped = map_state()
+            for identifier, group in groups.items():
+                staged[identifier] = _replacement(
+                    group.original, mapped[group.names[0]]
+                )
+        return _publish_module(module, slots, groups, staged)
+    except BaseException:
+        mapped.clear()
+        staged.clear()
+        raise
+
+
 def hydrate_module(
     reader, module, *, device, device_map, cuda_staging_buffers, decode_workers
 ):
@@ -286,16 +316,7 @@ def hydrate_module(
             reader._visit_module_payloads(
                 reader, stage, decode_workers=decode_workers
             )
-        if not _unchanged(module, slots):
-            raise ArchiveError(
-                "Module registrations changed during archive hydration"
-            )
+        return _publish_module(module, slots, groups, staged)
     except BaseException:
         staged.clear()
         raise
-
-    # A module can be registered under multiple paths; each real slot is updated once.
-    for identifier, group in groups.items():
-        for slot in group.registrations.values():
-            slot.registry[slot.key] = staged[identifier]
-    return module
