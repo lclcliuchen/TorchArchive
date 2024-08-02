@@ -249,3 +249,51 @@ def test_mapped_meta_model_stays_untouched_if_a_tied_payload_fails_its_digest(
         actual[name] is value and value.is_meta for name, value in state.items()
     )
     assert target.embedding.weight is target.projection.weight
+
+
+def test_mapped_hydration_preserves_ties_across_separately_verified_local_shards(
+    tmp_path,
+):
+    from tensorizer import ShardedArchiveReader, split_archive
+
+    torch.manual_seed(37)
+    normal = _TiedEmbedding("cpu")
+    native, manifest = tmp_path / "complete.tza", tmp_path / "model.tzm"
+    save_state_dict(normal.state_dict(), native)
+    split_archive(
+        native, manifest, max_shard_bytes=normal.embedding.weight.nbytes
+    )
+    target = _TiedEmbedding("meta")
+    input_ids = torch.tensor([2, 32, 8, 4])
+    with ShardedArchiveReader(manifest, max_tensor_bytes=1) as checkpoint:
+        entry = checkpoint.info("projection.weight")
+        assert entry.shard != checkpoint.info("embedding.weight").shard
+        final_shard = next(
+            path for path in checkpoint.shard_files if path.name == entry.shard
+        )
+        with pytest.raises(ArchiveError, match="exceeding the limit"):
+            checkpoint.hydrate_mapped_module(target, max_shard_mapping_bytes=1)
+        assert all(value.is_meta for value in target.state_dict().values())
+        assert (
+            checkpoint.hydrate_mapped_module(
+                target, max_shard_mapping_bytes=1 << 16
+            )
+            is target
+        )
+        assert not checkpoint._open_archives
+    assert target.projection.weight is target.embedding.weight
+    assert target(input_ids).detach().equal(normal(input_ids).detach())
+    del target
+
+    prior = final_shard.read_bytes()
+    final_shard.write_bytes(prior[:-1] + bytes([prior[-1] ^ 1]))
+    untouched = _TiedEmbedding("meta")
+    before = untouched.state_dict(keep_vars=True)
+    with ShardedArchiveReader(manifest) as checkpoint:
+        with pytest.raises(IntegrityError, match="size or SHA-256"):
+            checkpoint.hydrate_mapped_module(untouched)
+    after = untouched.state_dict(keep_vars=True)
+    assert all(
+        after[name] is expected and expected.is_meta
+        for name, expected in before.items()
+    )

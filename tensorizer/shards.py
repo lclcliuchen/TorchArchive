@@ -691,6 +691,19 @@ class ShardedArchiveReader(Mapping):
             result._metadata = self.state_metadata
         return result
 
+    def hydrate_mapped_module(self, module, *, max_shard_mapping_bytes=None):
+        """Hydrate a tied meta model from private mappings of local shards."""
+        from ._module import hydrate_mapped_module
+
+        return hydrate_mapped_module(
+            self,
+            module,
+            partial(
+                self.map_state_dict,
+                max_shard_mapping_bytes=max_shard_mapping_bytes,
+            ),
+        )
+
     def _map_local_shards(self, names, map_shard):
         from ._mapped_numpy import mapping_selection
 
