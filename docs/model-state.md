@@ -330,6 +330,36 @@ index, for example when its identity has been verified separately. The report's
 `payloads_verified` field records that choice. Keep model values and
 registrations stable during verification.
 
+### Hydrate CPU models from private mapped weights
+
+Use `ArchiveReader.hydrate_mapped_module` with a meta model and a local
+raw, unencrypted checkpoint on a little-endian CPU. The reader checks the
+registered state, the archive metadata, and every tensor payload before
+replacing the model slots. It preserves tied parameters and registered
+buffers. One copy-on-write mapping backs the state, so writes made by the
+model become private pages. A model or tensor retains the mapping after
+the reader closes.
+
+```python
+import torch
+from tensorizer import ArchiveReader
+
+mapped_model = torch.nn.Linear(4, 2, device="meta")
+with ArchiveReader("model.tza") as checkpoint:
+    checkpoint.hydrate_mapped_module(mapped_model, max_mapping_bytes=8 << 20)
+```
+
+For direct access to mapped tensors, call `map_tensor(name)` or
+`map_state_dict(names)`. The dictionary preserves the selected name order and
+module version metadata. Set `max_mapping_bytes` to bound the mapped file
+span, including gaps and leading alignment. Keep backing files stable while
+mapped tensors or models are in use. Use `hydrate_module` for device
+placement or decoded storage.
+
+The [mapped model example](../examples/mapped_torch_checkpoint.py) verifies
+inference, tied identity, and private writes for standalone and sharded
+checkpoints.
+
 ### Select and load module weights
 
 Use `load_into_module` to initialize only a named part of an existing or

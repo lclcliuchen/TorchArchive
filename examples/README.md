@@ -227,3 +227,13 @@ python examples/mapped_numpy_archive.py
 The example checks inference from verified array views of a native archive
 and a two-shard checkpoint. It uses the views after closing their readers
 and checks that a changed payload fails verification.
+
+## Hydrate a model with private file mappings
+
+```sh
+python examples/mapped_torch_checkpoint.py
+```
+
+The same tied meta model is hydrated from a native archive and from local
+shards. The example runs both models after closing their readers and
+checks that mutating their mapped weights leaves checkpoint bytes intact.
