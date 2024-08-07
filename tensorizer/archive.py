@@ -1351,41 +1351,16 @@ class ArchiveReader(Mapping):
         Tensor writes change private pages. The backing file must stay
         unchanged while verification or mapped views are in use.
         """
-        from ._mapped_numpy import _map_verified_storage
+        from ._mapped_numpy import map_raw_torch
 
-        if sys.byteorder != "little":
-            raise ArchiveError("PyTorch mapping requires a little-endian CPU")
         with self._lock:
             file, archive_offset = self._mapping_file()
-            selected = {}
-            for info in self._mapping_selection(names):
-                dtype = getattr(torch, info.dtype, None)
-                if not isinstance(dtype, torch.dtype):
-                    raise ArchiveError(
-                        f"This PyTorch build does not support dtype {info.dtype!r}"
-                    )
-                selected[info.name] = info, dtype
-            mapping, bias = _map_verified_storage(
+            result = map_raw_torch(
                 file,
-                (info for info, _ in selected.values()),
+                self._mapping_selection(names),
                 archive_offset=archive_offset,
                 max_mapping_bytes=max_mapping_bytes,
-                copy_on_write=True,
             )
-            result = OrderedDict()
-            for name, (info, dtype) in selected.items():
-                if info.nbytes:
-                    count = info.nbytes // DTYPES[info.dtype][0]
-                    result[name] = torch.frombuffer(
-                        mapping,
-                        dtype=dtype,
-                        count=count,
-                        offset=info.offset + bias,
-                    ).reshape(info.shape)
-                else:
-                    result[name] = torch.empty(
-                        info.shape, dtype=dtype, device="cpu"
-                    )
             if self._metadata is not None:
                 result._metadata = self.state_metadata
             return result

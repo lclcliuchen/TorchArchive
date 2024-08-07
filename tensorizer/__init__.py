@@ -54,6 +54,7 @@ from .safetensors_io import (
     export_safetensors_stream,
     import_safetensors,
     import_safetensors_stream,
+    map_safetensors_state_dict,
 )
 from .safetensors_publish import (
     S3SafetensorsPublication,
@@ -142,6 +143,7 @@ __all__ = [
     "import_safetensors",
     "import_safetensors_index",
     "import_safetensors_stream",
+    "map_safetensors_state_dict",
     "import_torch_checkpoint",
     "load_s3_safetensors_receipt",
     "load_state_dict",

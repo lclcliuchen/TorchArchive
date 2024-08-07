@@ -5,10 +5,12 @@ import math
 import mmap
 import os
 import stat
+import sys
+from collections import OrderedDict
 from contextlib import ExitStack
 
 from ._prefetch import _file_revision
-from .format import ArchiveError, IntegrityError, _integer, check_name
+from .format import DTYPES, ArchiveError, IntegrityError, _integer, check_name
 
 
 def mapping_selection(reader, names):
@@ -122,3 +124,35 @@ def map_raw_numpy(file, tensors, *, archive_offset, max_mapping_bytes):
         info.name: _array_view(mapping, dtype, info.shape, info.offset + bias)
         for info, dtype in tensors
     }
+
+
+def map_raw_torch(file, tensors, *, archive_offset, max_mapping_bytes):
+    import torch
+
+    if sys.byteorder != "little":
+        raise ArchiveError("PyTorch mapping requires a little-endian CPU")
+    selected = {}
+    for info in tensors:
+        dtype = getattr(torch, info.dtype, None)
+        if not isinstance(dtype, torch.dtype):
+            raise ArchiveError(
+                f"This PyTorch build does not support dtype {info.dtype!r}"
+            )
+        selected[info.name] = info, dtype
+    mapping, bias = _map_verified_storage(
+        file,
+        (info for info, _ in selected.values()),
+        archive_offset=archive_offset,
+        max_mapping_bytes=max_mapping_bytes,
+        copy_on_write=True,
+    )
+    result = OrderedDict()
+    for name, (info, dtype) in selected.items():
+        if info.nbytes:
+            count = info.nbytes // DTYPES[info.dtype][0]
+            result[name] = torch.frombuffer(
+                mapping, dtype=dtype, count=count, offset=info.offset + bias
+            ).reshape(info.shape)
+        else:
+            result[name] = torch.empty(info.shape, dtype=dtype, device="cpu")
+    return result

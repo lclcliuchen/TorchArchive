@@ -11,6 +11,7 @@ from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from ._mapped_numpy import map_raw_torch
 from ._stream_region import BlockingInput, BlockingOutput, StreamRegion
 from .archive import (
     CHUNK_BYTES,
@@ -28,6 +29,7 @@ from .format import (
     MAX_OFFSET,
     ArchiveError,
     IntegrityError,
+    TensorInfo,
     _no_duplicate_fields,
     check_name,
     tensor_nbytes,
@@ -514,6 +516,60 @@ def _write_checkpoint(
     else:
         for name in names:
             write_payload(name)
+
+
+def _safetensors_mapping_infos(records, base, names, digests):
+    for name in names:
+        record = records[name]
+        width = record.end - record.start
+        yield TensorInfo(
+            name,
+            record.dtype,
+            record.shape,
+            base + record.start,
+            width,
+            width,
+            "raw",
+            digests[name],
+        )
+
+
+def map_safetensors_state_dict(
+    source,
+    *,
+    expected_header_sha256,
+    tensor_sha256,
+    names=None,
+    max_mapping_bytes=None,
+):
+    """Map trusted Safetensors data as copy-on-write CPU tensor storage.
+
+    Supply the expected wire-header digest and the payload digest of every
+    selected tensor. The file must remain stable while mappings are in use.
+    """
+    expected = _hex_digest(expected_header_sha256, "Safetensors header")
+    if expected is None:
+        raise ValueError("A trusted Safetensors header SHA-256 is required")
+    digests = _tensor_digest_map(tensor_sha256)
+    if digests is None:
+        raise ValueError("Trusted Safetensors tensor digests are required")
+    source = Path(source)
+    file, initial = _open_local(source)
+    with file:
+        records, _, base = _read_header(
+            file, initial.st_size, expected_header_sha256=expected.hex()
+        )
+        selected = tuple(_selected_names(records, names))
+        digests = _selected_tensor_digests(selected, digests)
+        _verify_source(file, source, initial)
+        mapped = map_raw_torch(
+            file,
+            _safetensors_mapping_infos(records, base, selected, digests),
+            archive_offset=0,
+            max_mapping_bytes=max_mapping_bytes,
+        )
+        _verify_source(file, source, initial)
+        return mapped
 
 
 def import_safetensors(
