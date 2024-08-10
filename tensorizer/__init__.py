@@ -48,6 +48,7 @@ from .s3_shards import S3ShardedPublication, publish_s3_shards
 from .safetensors_index import (
     export_safetensors_index,
     import_safetensors_index,
+    map_safetensors_index_state_dict,
 )
 from .safetensors_io import (
     export_safetensors,
@@ -143,6 +144,7 @@ __all__ = [
     "import_safetensors",
     "import_safetensors_index",
     "import_safetensors_stream",
+    "map_safetensors_index_state_dict",
     "map_safetensors_state_dict",
     "import_torch_checkpoint",
     "load_s3_safetensors_receipt",

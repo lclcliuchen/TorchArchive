@@ -114,3 +114,125 @@ def test_safetensors_mapping_checks_selected_bytes_and_skips_damaged_unused_payl
             tensor_sha256=digests,
             max_mapping_bytes=1,
         )
+
+
+@pytest.fixture
+def indexed_checkpoint(tmp_path):
+    import json
+
+    official = pytest.importorskip("safetensors.torch")
+    state = {
+        "linear.weight": torch.arange(48, dtype=torch.float32).reshape(4, 12),
+        "linear.bias": torch.arange(4, dtype=torch.float32),
+        "auxiliary": torch.arange(64, dtype=torch.bfloat16),
+        "omitted": torch.zeros(65536, dtype=torch.uint8),
+    }
+    members = (
+        ("retained/one.safetensors", ("linear.weight", "auxiliary")),
+        ("retained/two.safetensors", ("linear.bias",)),
+        ("not-downloaded/extra.safetensors", ("omitted",)),
+    )
+    booking = tmp_path / "model.safetensors.index.json"
+    headers, payloads, keys = {}, {}, {}
+    for member, names in members:
+        path = tmp_path / member
+        path.parent.mkdir(exist_ok=True)
+        official.save_file(
+            {name: state[name] for name in names},
+            path,
+            metadata={"format": "pt"},
+        )
+        with path.open("rb") as file:
+            items, _, base, headers[member] = _read_header(
+                file, path.stat().st_size, include_sha256=True
+            )
+            for name in names:
+                record = items[name]
+                file.seek(base + record.start)
+                payloads[name] = hashlib.sha256(
+                    file.read(record.end - record.start)
+                ).hexdigest()
+                keys[name] = member
+    booking.write_text(
+        json.dumps(
+            {
+                "weight_map": keys,
+                "metadata": {
+                    "total_size": sum(value.nbytes for value in state.values())
+                },
+            }
+        )
+    )
+    return booking, headers, payloads, keys, state
+
+
+def test_mapped_local_hugging_face_selection_omits_missing_shards_and_preserves_order(
+    tmp_path,
+    indexed_checkpoint,
+    monkeypatch,
+):
+    from tensorizer import map_safetensors_index_state_dict, safetensors_index
+
+    index, headers, digests, members, state = indexed_checkpoint
+    (tmp_path / members["omitted"]).unlink()
+    anchor = hashlib.sha256(index.read_bytes()).hexdigest()
+    names = ("auxiliary", "linear.bias", "linear.weight")
+    original_mapper = safetensors_index.map_raw_torch
+    mapped_calls = []
+
+    def track(file, tensors, **kwargs):
+        tensors = tuple(tensors)
+        mapped_calls.append(tuple(info.name for info in tensors))
+        return original_mapper(file, tensors, **kwargs)
+
+    monkeypatch.setattr(safetensors_index, "map_raw_torch", track)
+    values = map_safetensors_index_state_dict(
+        index,
+        names=names,
+        expected_index_sha256=anchor,
+        shard_header_sha256={
+            members[name]: headers[members[name]] for name in names
+        },
+        tensor_sha256={name: digests[name] for name in names},
+        max_shard_mapping_bytes=65536,
+    )
+    assert list(values) == list(names)
+    assert mapped_calls == [("auxiliary", "linear.weight"), ("linear.bias",)]
+    assert all(values[name].equal(state[name]) for name in names)
+    retained = tmp_path / members["linear.weight"]
+    file_before = retained.read_bytes()
+    values["linear.weight"].add_(7)
+    assert retained.read_bytes() == file_before
+
+
+def test_hugging_face_mapping_rejects_missing_headers_and_later_invalid_payload(
+    tmp_path,
+    indexed_checkpoint,
+):
+    from tensorizer import map_safetensors_index_state_dict
+
+    index, headers, digests, members, _ = indexed_checkpoint
+    anchor = hashlib.sha256(index.read_bytes()).hexdigest()
+    options = {"expected_index_sha256": anchor, "tensor_sha256": digests}
+    names = ("linear.weight", "linear.bias")
+    with pytest.raises(IntegrityError, match="header digest is missing"):
+        map_safetensors_index_state_dict(
+            index, names=names, shard_header_sha256={}, **options
+        )
+    with pytest.raises(IntegrityError, match="header SHA-256"):
+        map_safetensors_index_state_dict(
+            index,
+            names=names,
+            shard_header_sha256={**headers, members["linear.bias"]: "0" * 64},
+            **options,
+        )
+    corrupted = tmp_path / members["linear.bias"]
+    valid = corrupted.read_bytes()
+    corrupted.write_bytes(valid[:-1] + bytes([valid[-1] ^ 1]))
+    with pytest.raises(IntegrityError, match="linear.bias.*SHA-256"):
+        map_safetensors_index_state_dict(
+            index, names=names, shard_header_sha256=headers, **options
+        )
+    assert "linear.weight" in map_safetensors_index_state_dict(
+        index, names="linear.weight", shard_header_sha256=headers, **options
+    )

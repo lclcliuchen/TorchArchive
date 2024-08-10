@@ -7,7 +7,8 @@ import os
 import re
 import stat
 import tempfile
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
+from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -15,6 +16,7 @@ from itertools import groupby
 from pathlib import Path
 
 from ._http import DEFAULT_HTTP_TIMEOUT
+from ._mapped_numpy import map_raw_torch
 from ._ranges import _check_range_retries
 from .archive import (
     CHUNK_BYTES,
@@ -29,6 +31,7 @@ from .format import (
     MAX_OFFSET,
     ArchiveError,
     IntegrityError,
+    _integer,
     _no_duplicate_fields,
 )
 from .safetensors_io import (
@@ -48,6 +51,7 @@ from .safetensors_io import (
     _read_exact,
     _read_header,
     _revision,
+    _safetensors_mapping_infos,
     _selected_names,
     _selected_tensor_digests,
     _string_metadata,
@@ -311,7 +315,13 @@ def _combine_strings(index_strings, shard_strings):
 
 
 def _plan_import(
-    directory, sources, index_strings, total_size, *, complete=True
+    directory,
+    sources,
+    index_strings,
+    total_size,
+    *,
+    complete=True,
+    header_digests=None,
 ):
     remaining = _MAX_TOTAL_HEADERS
     shard_strings, identities, plans = None, set(), {}
@@ -324,7 +334,12 @@ def _plan_import(
                 raise ArchiveError("Safetensors index aliases a shard file")
             identities.add(identity)
             records, strings, start = _read_header(
-                file, metadata.st_size, remaining_header_bytes=remaining
+                file,
+                metadata.st_size,
+                remaining_header_bytes=remaining,
+                expected_header_sha256=(
+                    header_digests[path] if header_digests is not None else None
+                ),
             )
             if records.keys() != expected:
                 raise ArchiveError(
@@ -351,6 +366,94 @@ def _plan_import(
             "Safetensors index total_size disagrees with the shard payloads"
         )
     return plans, _combine_strings(index_strings, shard_strings)
+
+
+def map_safetensors_index_state_dict(
+    index,
+    *,
+    expected_index_sha256,
+    shard_header_sha256,
+    tensor_sha256,
+    names=None,
+    max_shard_mapping_bytes=None,
+):
+    """Map checked local Hugging Face Safetensors shards to CPU tensors.
+
+    Supply trusted index, selected shard header, and selected payload hashes.
+    A partial local cache can omit shards outside the requested selection.
+    """
+    anchor = _fingerprint(expected_index_sha256)
+    if not isinstance(shard_header_sha256, Mapping):
+        raise TypeError(
+            "Safetensors header digests must map shard paths to SHA-256 values"
+        )
+    header_digests = {
+        _shard_path(path): _fingerprint(digest)
+        for path, digest in shard_header_sha256.items()
+    }
+    digests = _tensor_digest_map(tensor_sha256)
+    if digests is None:
+        raise ValueError("Trusted Safetensors tensor digests are required")
+    if max_shard_mapping_bytes is not None:
+        _integer(max_shard_mapping_bytes, "Shard mapping byte limit")
+
+    index = Path(index)
+    directory = _CheckpointDirectory(index.parent.resolve(strict=True))
+    index_member = (index.name,)
+    file, initial = directory.open(index_member)
+    with file:
+        weights, sources, index_strings, total_size = _read_index(
+            file, initial, anchor
+        )
+
+    selected = tuple(_selected_names(weights, names))
+    _selected_tensor_digests(selected, digests)
+    grouped = defaultdict(list)
+    for name in selected:
+        grouped[weights[name]].append(name)
+    for path in grouped:
+        if path not in header_digests:
+            raise IntegrityError(
+                f"Trusted Safetensors header digest is missing for {'/'.join(path)!r}"
+            )
+    planned = {path: sources[path] for path in grouped}
+    shards, _ = _plan_import(
+        directory,
+        planned,
+        index_strings,
+        total_size,
+        complete=len(planned) == len(sources),
+        header_digests=header_digests,
+    )
+
+    mapped = {}
+    try:
+        for path, names_in_shard in grouped.items():
+            shard = shards[path]
+            with _require_member(directory, path, shard.snapshot) as file:
+                mapped.update(
+                    map_raw_torch(
+                        file,
+                        _safetensors_mapping_infos(
+                            shard.records, shard.start, names_in_shard, digests
+                        ),
+                        archive_offset=0,
+                        max_mapping_bytes=max_shard_mapping_bytes,
+                    )
+                )
+                _check_fstat(file, shard.snapshot)
+        for path, shard in shards.items():
+            with _require_member(directory, path, shard.snapshot):
+                pass
+        with _require_member(directory, index_member, initial):
+            if index.parent.resolve(strict=True) != directory.path:
+                raise IntegrityError(
+                    "Safetensors index directory changed during mapping"
+                )
+        return OrderedDict((name, mapped[name]) for name in selected)
+    except BaseException:
+        mapped.clear()
+        raise
 
 
 def import_safetensors_index(
