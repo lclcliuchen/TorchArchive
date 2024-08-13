@@ -111,6 +111,23 @@ class S3SafetensorsPublication:
             output.commit()
         return hashlib.sha256(data).hexdigest()
 
+    def map_local_state_dict(
+        self, local_index, *, names=None, max_shard_mapping_bytes=None
+    ):
+        """Map a local cache using the receipt's index, header, and tensor identities."""
+        from .safetensors_index import map_safetensors_index_state_dict
+
+        return map_safetensors_index_state_dict(
+            local_index,
+            expected_index_sha256=self.index.sha256,
+            shard_header_sha256={
+                shard.member: shard.header_sha256 for shard in self.shards
+            },
+            tensor_sha256=self.tensor_sha256,
+            names=names,
+            max_shard_mapping_bytes=max_shard_mapping_bytes,
+        )
+
     def open_reader(
         self,
         *,

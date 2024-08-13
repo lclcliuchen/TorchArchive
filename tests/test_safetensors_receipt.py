@@ -449,3 +449,51 @@ def test_cli_saves_inspects_and_restores_receipt(
     with ArchiveReader(destination) as actual:
         assert list(actual) == ["a.weight"]
         assert torch.equal(actual.read("a.weight"), expected["a.weight"])
+
+
+def test_published_receipt_maps_selected_cached_shards_without_remote_reads(
+    tmp_path, loopback, published
+):
+    official = pytest.importorskip("safetensors.torch")
+    receipt_path, checksum, _, expected = published
+    receipt = load_s3_safetensors_receipt(
+        receipt_path, expected_sha256=checksum
+    )
+    local = tmp_path / "cached"
+    local.mkdir()
+    server, _ = loopback
+    cached_index = local / "model.safetensors.index.json"
+    with server.lock:
+        index = server.object(INDEX_PATH)
+        historical_index = index.versions[receipt.index.version_id][1]
+        index.store(b"new current index")
+        paths = json.loads(historical_index)["weight_map"]
+        cached_index.write_bytes(historical_index)
+        name = "a.weight"
+        member = paths[name]
+        selected = next(
+            item for item in receipt.shards if item.member == member
+        )
+        cache_file = local / member
+        cache_file.parent.mkdir()
+        obj = server.object(f"{OBJECT_ROOT}/{member}")
+        cache_file.write_bytes(obj.versions[selected.publication.version_id][1])
+        obj.store(b"new current object")
+
+    prior = cache_file.read_bytes()
+    server.events.clear()
+    mapped = receipt.map_local_state_dict(
+        cached_index, names=[name], max_shard_mapping_bytes=1 << 16
+    )
+    assert list(mapped) == [name]
+    assert mapped[name].equal(expected[name])
+    assert mapped[name].equal(official.load_file(cache_file)[name])
+    mapped[name].fill_(10)
+    assert cache_file.read_bytes() == prior
+    del mapped
+    assert not server.events
+
+    cached_index.write_bytes(b"invalid new index")
+    with pytest.raises(IntegrityError, match="index SHA-256"):
+        receipt.map_local_state_dict(cached_index, names=[name])
+    assert not server.events
