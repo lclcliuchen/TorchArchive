@@ -88,6 +88,37 @@ Both Safetensors exporters accept a native archive on standard input. The
 reader spools one bounded native frame. Use `--stream-bytes` for an exact
 frame or `--max-stream-bytes` for input ending at EOF.
 
+#### Map verified local Safetensors for CPU inference
+
+Use `map_safetensors_state_dict` for one file or
+`map_safetensors_index_state_dict` for a local Hugging Face checkpoint. A
+copy-on-write file mapping backs the CPU tensors. Changes to the tensor use
+private pages while the file retains the original weights. Keep the
+underlying files stable while views are in use.
+
+Supply a trusted SHA-256 of each selected tensor's logical wire bytes.
+For a single file, also supply the digest of the 8-byte header length and
+JSON header together. For a sharded checkpoint, supply the exact index
+digest and the wire-header digests of each selected shard by relative
+filename. Shards outside the selection stay unopened, so they may be absent
+from the cache.
+
+```python
+from tensorizer import map_safetensors_index_state_dict
+
+weights = map_safetensors_index_state_dict(
+    "model.safetensors.index.json",
+    names=["encoder.weight", "encoder.bias"],
+    expected_index_sha256=trusted_index_digest,
+    shard_header_sha256=trusted_header_by_file,
+    tensor_sha256=trusted_digest_by_name,
+    max_shard_mapping_bytes=64 << 20,
+)
+```
+
+The [local Safetensors mapping example](../examples/mapped_safetensors_checkpoint.py)
+maps official Safetensors files and checks inference and private writes.
+
 #### Import a partially downloaded local checkpoint
 
 Pass `selected_shards_only=True` to `import_safetensors_index` or
@@ -209,6 +240,25 @@ SHA-256 of the exact wire header, including its length prefix. An index SHA-256 
 index bytes. Unopened shards and their contribution to the full checkpoint
 size remain outside a selective read's verification scope.
 [Hugging Face index format](https://huggingface.co/docs/huggingface_hub/en/package_reference/serialization#huggingface_hub.split_torch_state_dict_into_shards)
+
+#### Map a cached S3 publication offline
+
+Load a publication receipt with its trusted SHA-256 and use
+`receipt.map_local_state_dict` with the matching local index file. Keep cached
+members in their original relative paths. The receipt supplies the index,
+header, and tensor digests. The reader accesses local files and can map a
+selection even when other shards have not been downloaded.
+
+```python
+from tensorizer import load_s3_safetensors_receipt
+
+receipt = load_s3_safetensors_receipt(
+    "checkpoint.receipt.json", expected_sha256=trusted_receipt_digest
+)
+weights = receipt.map_local_state_dict(
+    "cache/model.safetensors.index.json", names=["encoder.weight"]
+)
+```
 
 #### Load directly into a PyTorch module
 

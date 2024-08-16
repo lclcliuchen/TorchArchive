@@ -237,3 +237,14 @@ python examples/mapped_torch_checkpoint.py
 The same tied meta model is hydrated from a native archive and from local
 shards. The example runs both models after closing their readers and
 checks that mutating their mapped weights leaves checkpoint bytes intact.
+
+## Map weights from a partial local Safetensors cache
+
+```sh
+python examples/mapped_safetensors_checkpoint.py
+```
+
+The example builds official Safetensors files, establishes trusted digests
+from the original tensors, and maps selected values from a one-file
+checkpoint and a partial Hugging Face cache. It compares CPU predictions
+and checks that mapped writes leave the original checkpoint bytes intact.
