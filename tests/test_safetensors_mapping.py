@@ -236,3 +236,58 @@ def test_hugging_face_mapping_rejects_missing_headers_and_later_invalid_payload(
     assert "linear.weight" in map_safetensors_index_state_dict(
         index, names="linear.weight", shard_header_sha256=headers, **options
     )
+
+
+def test_safetensors_fingerprint_reads_only_selected_payload_and_round_trips(
+    tmp_path, monkeypatch
+):
+    from tensorizer import fingerprint_safetensors, safetensors_io
+
+    source = tmp_path / "known.safetensors"
+    original, records, offset, header, expected = _checkpoint(source)
+    traces = []
+    original_chunks = safetensors_io._range_chunks
+
+    def traced(file, start, width, chunk_bytes):
+        traces.append((start, width, chunk_bytes))
+        yield from original_chunks(file, start, width, chunk_bytes)
+
+    monkeypatch.setattr(safetensors_io, "_range_chunks", traced)
+    option = fingerprint_safetensors(source, names="weight", chunk_bytes=31)
+    record = records["weight"]
+    assert traces == [(offset + record.start, record.end - record.start, 31)]
+    assert option == {
+        "expected_header_sha256": header,
+        "tensor_sha256": {"weight": expected["weight"]},
+    }
+    mapped = map_safetensors_state_dict(source, names="weight", **option)
+    assert mapped["weight"].equal(original.weight)
+    previous = len(traces)
+    with pytest.raises(ArchiveError, match="headers exceed their size limit"):
+        fingerprint_safetensors(source, max_header_bytes=offset - 1)
+    assert len(traces) == previous
+
+
+def test_safetensors_fingerprint_does_not_return_digests_after_a_revision_change(
+    tmp_path, monkeypatch
+):
+    import os
+
+    from tensorizer import fingerprint_safetensors, safetensors_io
+
+    source = tmp_path / "weights.safetensors"
+    _checkpoint(source)
+    original = safetensors_io._fingerprint_payloads
+
+    def edit(*args, **kwargs):
+        known = original(*args, **kwargs)
+        initial = source.stat()
+        os.utime(
+            source,
+            ns=(initial.st_atime_ns, initial.st_mtime_ns + 2_000_000_000),
+        )
+        return known
+
+    monkeypatch.setattr(safetensors_io, "_fingerprint_payloads", edit)
+    with pytest.raises(IntegrityError, match="changed during conversion"):
+        fingerprint_safetensors(source, names="weight")

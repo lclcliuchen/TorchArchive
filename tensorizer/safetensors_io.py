@@ -518,6 +518,45 @@ def _write_checkpoint(
             write_payload(name)
 
 
+def _fingerprint_payloads(file, records, base, names, chunk_bytes):
+    digests = {}
+    for name in names:
+        record = records[name]
+        digest = hashlib.sha256()
+        for chunk in _range_chunks(
+            file, base + record.start, record.end - record.start, chunk_bytes
+        ):
+            digest.update(chunk)
+        digests[name] = digest.hexdigest()
+    return digests
+
+
+def fingerprint_safetensors(
+    source, *, names=None, chunk_bytes=CHUNK_BYTES, max_header_bytes=None
+):
+    """Return wire-header and selected payload SHA-256 values from a trusted file."""
+    chunk_bytes = _chunk_size(chunk_bytes)
+    if max_header_bytes is not None:
+        max_header_bytes = _positive_integer(
+            max_header_bytes, "Safetensors header byte limit"
+        )
+    source = Path(source)
+    file, initial = _open_local(source)
+    with file:
+        records, _, base, header = _read_header(
+            file,
+            initial.st_size,
+            include_sha256=True,
+            remaining_header_bytes=max_header_bytes,
+        )
+        selected = tuple(_selected_names(records, names))
+        digests = _fingerprint_payloads(
+            file, records, base, selected, chunk_bytes
+        )
+        _verify_source(file, source, initial)
+    return {"expected_header_sha256": header, "tensor_sha256": digests}
+
+
 def _safetensors_mapping_infos(records, base, names, digests):
     for name in names:
         record = records[name]

@@ -53,6 +53,7 @@ from .safetensors_index import (
 from .safetensors_io import (
     export_safetensors,
     export_safetensors_stream,
+    fingerprint_safetensors,
     import_safetensors,
     import_safetensors_stream,
     map_safetensors_state_dict,
@@ -137,6 +138,7 @@ __all__ = [
     "export_safetensors",
     "export_safetensors_index",
     "export_safetensors_stream",
+    "fingerprint_safetensors",
     "export_torch_checkpoint",
     "extract_delta",
     "extract_torch_checkpoint",
