@@ -47,6 +47,7 @@ from .s3_replication import replicate_archive_to_s3
 from .s3_shards import S3ShardedPublication, publish_s3_shards
 from .safetensors_index import (
     export_safetensors_index,
+    fingerprint_safetensors_index,
     import_safetensors_index,
     map_safetensors_index_state_dict,
 )
@@ -139,6 +140,7 @@ __all__ = [
     "export_safetensors_index",
     "export_safetensors_stream",
     "fingerprint_safetensors",
+    "fingerprint_safetensors_index",
     "export_torch_checkpoint",
     "extract_delta",
     "extract_torch_checkpoint",

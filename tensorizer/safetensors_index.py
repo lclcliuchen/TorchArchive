@@ -41,6 +41,7 @@ from .safetensors_io import (
     _check_utf8,
     _chunk_size,
     _export_selection,
+    _fingerprint_payloads,
     _header_integer,
     _name,
     _native_metadata,
@@ -75,6 +76,7 @@ class _Shard:
     records: dict
     start: int
     snapshot: os.stat_result
+    header_sha256: str | None = None
 
 
 def _shard_path(name):
@@ -248,7 +250,7 @@ def _check_index_fingerprint(data, expected_sha256):
         )
 
 
-def _read_index(file, initial, expected_sha256=None):
+def _read_index(file, initial, expected_sha256=None, *, include_sha256=False):
     if not 2 <= initial.st_size <= MAX_INDEX_BYTES:
         raise ArchiveError(
             "Safetensors index exceeds its supported size bounds"
@@ -257,6 +259,8 @@ def _read_index(file, initial, expected_sha256=None):
     _check_index_fingerprint(data, expected_sha256)
     result = _decode_index(data)
     _check_fstat(file, initial)
+    if include_sha256:
+        return (*result, hashlib.sha256(data).hexdigest())
     return result
 
 
@@ -322,6 +326,7 @@ def _plan_import(
     *,
     complete=True,
     header_digests=None,
+    include_header_sha256=False,
 ):
     remaining = _MAX_TOTAL_HEADERS
     shard_strings, identities, plans = None, set(), {}
@@ -333,14 +338,16 @@ def _plan_import(
             if identity in identities:
                 raise ArchiveError("Safetensors index aliases a shard file")
             identities.add(identity)
-            records, strings, start = _read_header(
+            header = _read_header(
                 file,
                 metadata.st_size,
                 remaining_header_bytes=remaining,
+                include_sha256=include_header_sha256,
                 expected_header_sha256=(
                     header_digests[path] if header_digests is not None else None
                 ),
             )
+            records, strings, start = header[:3]
             if records.keys() != expected:
                 raise ArchiveError(
                     f"Safetensors weight_map disagrees with {'/'.join(path)!r}"
@@ -357,7 +364,13 @@ def _plan_import(
                     "Safetensors checkpoint exceeds the signed file length limit"
                 )
             _check_fstat(file, metadata)
-        plans[path] = _Shard(records, start, metadata)
+
+        plans[path] = _Shard(
+            records,
+            start,
+            metadata,
+            header[3] if include_header_sha256 else None,
+        )
     if total_size is not None and (
         physical_payload > total_size
         or (complete and total_size != physical_payload)
@@ -366,6 +379,67 @@ def _plan_import(
             "Safetensors index total_size disagrees with the shard payloads"
         )
     return plans, _combine_strings(index_strings, shard_strings)
+
+
+def _group_selected_weights(weights, selected):
+    grouped = defaultdict(list)
+    for name in selected:
+        grouped[weights[name]].append(name)
+    return grouped
+
+
+def _check_selected_snapshots(directory, index, index_member, initial, shards):
+    for path, shard in shards.items():
+        with _require_member(directory, path, shard.snapshot):
+            pass
+    with _require_member(directory, index_member, initial):
+        if index.parent.resolve(strict=True) != directory.path:
+            raise IntegrityError(
+                "Safetensors index directory changed during checkpoint access"
+            )
+
+
+def fingerprint_safetensors_index(
+    index, *, names=None, chunk_bytes=CHUNK_BYTES
+):
+    """Return trusted index, selected shard header, and payload SHA-256 values."""
+    chunk_bytes = _chunk_size(chunk_bytes)
+    index = Path(index)
+    directory = _CheckpointDirectory(index.parent.resolve(strict=True))
+    index_member = (index.name,)
+    file, initial = directory.open(index_member)
+    with file:
+        weights, sources, strings, total_size, index_sha256 = _read_index(
+            file, initial, include_sha256=True
+        )
+    selected = tuple(_selected_names(weights, names))
+    grouped = _group_selected_weights(weights, selected)
+    planned = {path: sources[path] for path in grouped}
+    shards, _ = _plan_import(
+        directory,
+        planned,
+        strings,
+        total_size,
+        complete=len(planned) == len(sources),
+        include_header_sha256=True,
+    )
+    digests, headers = {}, {}
+    for path, group in grouped.items():
+        shard = shards[path]
+        with _require_member(directory, path, shard.snapshot) as file:
+            digests.update(
+                _fingerprint_payloads(
+                    file, shard.records, shard.start, group, chunk_bytes
+                )
+            )
+            _check_fstat(file, shard.snapshot)
+        headers["/".join(path)] = shard.header_sha256
+    _check_selected_snapshots(directory, index, index_member, initial, shards)
+    return {
+        "expected_index_sha256": index_sha256,
+        "shard_header_sha256": headers,
+        "tensor_sha256": {name: digests[name] for name in selected},
+    }
 
 
 def map_safetensors_index_state_dict(
@@ -408,9 +482,7 @@ def map_safetensors_index_state_dict(
 
     selected = tuple(_selected_names(weights, names))
     _selected_tensor_digests(selected, digests)
-    grouped = defaultdict(list)
-    for name in selected:
-        grouped[weights[name]].append(name)
+    grouped = _group_selected_weights(weights, selected)
     for path in grouped:
         if path not in header_digests:
             raise IntegrityError(
@@ -442,14 +514,9 @@ def map_safetensors_index_state_dict(
                     )
                 )
                 _check_fstat(file, shard.snapshot)
-        for path, shard in shards.items():
-            with _require_member(directory, path, shard.snapshot):
-                pass
-        with _require_member(directory, index_member, initial):
-            if index.parent.resolve(strict=True) != directory.path:
-                raise IntegrityError(
-                    "Safetensors index directory changed during mapping"
-                )
+        _check_selected_snapshots(
+            directory, index, index_member, initial, shards
+        )
         return OrderedDict((name, mapped[name]) for name in selected)
     except BaseException:
         mapped.clear()

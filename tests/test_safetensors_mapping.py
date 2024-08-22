@@ -291,3 +291,47 @@ def test_safetensors_fingerprint_does_not_return_digests_after_a_revision_change
     monkeypatch.setattr(safetensors_io, "_fingerprint_payloads", edit)
     with pytest.raises(IntegrityError, match="changed during conversion"):
         fingerprint_safetensors(source, names="weight")
+
+
+def test_hugging_face_fingerprint_can_be_used_to_map_a_partial_local_cache(
+    tmp_path,
+    indexed_checkpoint,
+):
+    from tensorizer import (
+        fingerprint_safetensors_index,
+        map_safetensors_index_state_dict,
+    )
+
+    index, headers, digests, members, state = indexed_checkpoint
+    (tmp_path / members["omitted"]).unlink()
+    names = ("linear.bias", "auxiliary", "linear.weight")
+    known = fingerprint_safetensors_index(index, names=names, chunk_bytes=13)
+    assert (
+        known["expected_index_sha256"]
+        == hashlib.sha256(index.read_bytes()).hexdigest()
+    )
+    assert known["shard_header_sha256"] == {
+        members[name]: headers[members[name]] for name in names
+    }
+    assert known["tensor_sha256"] == {name: digests[name] for name in names}
+    assert tuple(known["tensor_sha256"]) == names
+    mapped = map_safetensors_index_state_dict(index, names=names, **known)
+    assert all(mapped[name].equal(state[name]) for name in names)
+
+
+def test_hugging_face_fingerprint_checks_index_did_not_change_after_data_reads(
+    indexed_checkpoint, monkeypatch
+):
+    from tensorizer import fingerprint_safetensors_index, safetensors_index
+
+    index, _, _, _, _ = indexed_checkpoint
+    original = safetensors_index._fingerprint_payloads
+
+    def change(*args, **kwargs):
+        result = original(*args, **kwargs)
+        index.write_bytes(index.read_bytes() + b"\n")
+        return result
+
+    monkeypatch.setattr(safetensors_index, "_fingerprint_payloads", change)
+    with pytest.raises(IntegrityError, match="index.json.*changed"):
+        fingerprint_safetensors_index(index, names="linear.weight")
