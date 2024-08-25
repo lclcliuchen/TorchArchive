@@ -21,6 +21,7 @@ from ._s3_publish import (
 )
 from ._version import __version__
 from .archive import (
+    CHUNK_BYTES,
     DEFAULT_MAX_TENSOR_BYTES,
     ArchiveReader,
     _AtomicFile,
@@ -725,6 +726,21 @@ def _split(args):
         split_archive(reader, args.manifest, **options)
 
 
+def _fingerprint_safetensors(args):
+    from .safetensors_index import fingerprint_safetensors_index
+    from .safetensors_io import fingerprint_safetensors
+
+    fingerprint = (
+        fingerprint_safetensors_index
+        if args.sharded
+        else fingerprint_safetensors
+    )
+    result = fingerprint(
+        args.source, names=args.names or None, chunk_bytes=args.chunk_bytes
+    )
+    print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+
+
 def _import_safetensors(args):
     from .safetensors_io import import_safetensors, import_safetensors_stream
 
@@ -1362,6 +1378,25 @@ def main(argv=None):
         help="write an unencrypted checkpoint",
     )
     legacy_export.set_defaults(run=_export_legacy)
+
+    fingerprint = commands.add_parser(
+        "fingerprint-safetensors",
+        help="emit trusted digest inputs for a local Safetensors checkpoint",
+    )
+    fingerprint.add_argument("source", type=Path)
+    fingerprint.add_argument("names", nargs="*")
+    fingerprint.add_argument(
+        "--sharded",
+        action="store_true",
+        help="source is a Hugging Face shard index",
+    )
+    fingerprint.add_argument(
+        "--chunk-bytes",
+        type=int,
+        default=CHUNK_BYTES,
+        help="maximum byte block of payload to hash (default: %(default)s)",
+    )
+    fingerprint.set_defaults(run=_fingerprint_safetensors)
 
     safe_import = commands.add_parser(
         "import-safetensors",

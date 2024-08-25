@@ -335,3 +335,38 @@ def test_hugging_face_fingerprint_checks_index_did_not_change_after_data_reads(
     monkeypatch.setattr(safetensors_index, "_fingerprint_payloads", change)
     with pytest.raises(IntegrityError, match="index.json.*changed"):
         fingerprint_safetensors_index(index, names="linear.weight")
+
+
+def test_fingerprint_cli_outputs_direct_mapping_arguments_for_file_and_index(
+    tmp_path, indexed_checkpoint, capsys
+):
+    import json
+
+    from tensorizer import map_safetensors_index_state_dict
+    from tensorizer.cli import main
+
+    command = "fingerprint-safetensors"
+    source = tmp_path / "trusted-file.safetensors"
+    original, _, _, _, _ = _checkpoint(source)
+    main([command, str(source), "weight", "--chunk-bytes", "37"])
+    single = json.loads(capsys.readouterr().out)
+    assert map_safetensors_state_dict(source, names="weight", **single)[
+        "weight"
+    ].equal(original.weight)
+
+    index, _, _, members, state = indexed_checkpoint
+    (tmp_path / members["omitted"]).unlink()
+    main(
+        [command, str(index), "linear.bias", "--sharded", "--chunk-bytes", "29"]
+    )
+    sharded = json.loads(capsys.readouterr().out)
+    assert map_safetensors_index_state_dict(
+        index, names="linear.bias", **sharded
+    )["linear.bias"].equal(state["linear.bias"])
+    assert list(sharded["shard_header_sha256"]) == [members["linear.bias"]]
+
+    with pytest.raises(SystemExit) as failed:
+        main([command, str(source), "--chunk-bytes", "0"])
+    assert failed.value.code == 1
+    diagnostics = capsys.readouterr()
+    assert not diagnostics.out and "positive integer" in diagnostics.err
