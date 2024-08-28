@@ -1143,3 +1143,34 @@ def test_numpy_buffers_read_only_selected_safetensors_extents(
     assert opaque.tobytes() == wire["auxiliary"]
     for name in ("weight", "bias"):
         np.testing.assert_array_equal(destinations[name], values[name].numpy())
+
+
+def test_remote_index_import_checks_independent_header_pins_without_provider_etags(
+    tmp_path,
+    storage_server,
+    official_checkpoint,
+):
+    from tensorizer import fingerprint_safetensors_index
+
+    expected, _, _ = official_checkpoint
+    names = ("weight", "auxiliary")
+    pins = fingerprint_safetensors_index(tmp_path / INDEX_NAME, names=names)
+    archive_path = tmp_path / "trusted.tza"
+    import_safetensors_index(
+        storage_server.index, archive_path, http=True, names=names, **pins
+    )
+    prior = archive_path.read_bytes()
+    with ArchiveReader(archive_path) as archive:
+        assert all(archive[name].equal(expected[name]) for name in names)
+    pristine = storage_server.objects[SECOND].data
+    changed = pristine.replace(b'"pt"', b'"rx"', 1)
+    assert len(changed) == len(pristine) and changed != pristine
+    storage_server.objects[SECOND].data = changed
+    storage_server.requests.clear()
+    with pytest.raises(IntegrityError, match="header SHA-256"):
+        import_safetensors_index(
+            storage_server.index, archive_path, http=True, names=names, **pins
+        )
+    assert archive_path.read_bytes() == prior
+    begin, _ = _extent(pristine, "auxiliary")
+    assert all(start < begin for start, *_ in _parts(storage_server, SECOND))

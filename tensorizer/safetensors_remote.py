@@ -47,6 +47,8 @@ from .safetensors_index import (
     _combine_strings,
     _decode_index,
     _fingerprint,
+    _required_shard_header,
+    _shard_header_pins,
     _shard_path,
 )
 from .safetensors_io import (
@@ -194,6 +196,7 @@ class RemoteSafetensorsIndexReader(Mapping):
         expected_index_etag=None,
         expected_index_size=None,
         shard_identities=None,
+        shard_header_sha256=None,
         shard_sizes=None,
         tensor_sha256=None,
         require_complete_pins=False,
@@ -327,6 +330,7 @@ class RemoteSafetensorsIndexReader(Mapping):
                 for path in self._sources
             }
             self._expected_shards = self._shard_pins(shard_identities)
+            self._expected_headers = _shard_header_pins(shard_header_sha256)
             self._expected_sizes = self._size_pins(shard_sizes)
             self._digests = self._tensor_pins(tensor_sha256)
             if require_complete_pins and (
@@ -449,6 +453,14 @@ class RemoteSafetensorsIndexReader(Mapping):
                 raise IntegrityError(
                     f"Expected Safetensors identity is missing for {'/'.join(path)!r}"
                 )
+        header_pin = expected.header_sha256 if expected is not None else None
+        if self._expected_headers is not None:
+            provided = _required_shard_header(path, self._expected_headers)
+            if header_pin is not None and provided != header_pin:
+                raise IntegrityError(
+                    f"Conflicting Safetensors header digests for {'/'.join(path)!r}"
+                )
+            header_pin = provided
         with self._open_shard(
             path, expected, self._expected_sizes.get(path)
         ) as (file, identity, size):
@@ -458,9 +470,7 @@ class RemoteSafetensorsIndexReader(Mapping):
                 remaining_header_bytes=min(
                     self._header_limit, self._headers_remaining
                 ),
-                expected_header_sha256=(
-                    expected.header_sha256 if expected is not None else None
-                ),
+                expected_header_sha256=header_pin,
                 include_sha256=True,
             )
         if records.keys() != self._sources[path]:

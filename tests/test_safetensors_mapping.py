@@ -370,3 +370,37 @@ def test_fingerprint_cli_outputs_direct_mapping_arguments_for_file_and_index(
     assert failed.value.code == 1
     diagnostics = capsys.readouterr()
     assert not diagnostics.out and "positive integer" in diagnostics.err
+
+
+def test_local_index_import_accepts_verified_fingerprints_and_preserves_output_on_bad_header(
+    tmp_path,
+    indexed_checkpoint,
+):
+    from tensorizer import (
+        ArchiveReader,
+        fingerprint_safetensors_index,
+        import_safetensors_index,
+    )
+
+    index, _, _, members, state = indexed_checkpoint
+    (tmp_path / members["omitted"]).unlink()
+    names = ("linear.bias", "linear.weight")
+    pins = fingerprint_safetensors_index(index, names=names)
+    destination = tmp_path / "selected.tza"
+    import_safetensors_index(
+        index, destination, names=names, selected_shards_only=True, **pins
+    )
+    prior = destination.read_bytes()
+    with ArchiveReader(destination) as archive:
+        assert all(archive[name].equal(state[name]) for name in names)
+
+    last = tmp_path / members["linear.weight"]
+    data = last.read_bytes()
+    revised = data.replace(b'"pt"', b'"rx"', 1)
+    assert len(revised) == len(data) and revised != data
+    last.write_bytes(revised)
+    with pytest.raises(IntegrityError, match="header SHA-256"):
+        import_safetensors_index(
+            index, destination, names=names, selected_shards_only=True, **pins
+        )
+    assert destination.read_bytes() == prior

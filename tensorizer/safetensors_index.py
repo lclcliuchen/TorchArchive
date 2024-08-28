@@ -241,6 +241,27 @@ def _fingerprint(value):
     return value.lower()
 
 
+def _shard_header_pins(expected):
+    if expected is None:
+        return None
+    if not isinstance(expected, Mapping):
+        raise TypeError(
+            "Safetensors header digests must map shard paths to SHA-256 values"
+        )
+    return {
+        _shard_path(path): _fingerprint(digest)
+        for path, digest in expected.items()
+    }
+
+
+def _required_shard_header(path, header_digests):
+    if path not in header_digests:
+        raise IntegrityError(
+            f"Trusted Safetensors header digest is missing for {'/'.join(path)!r}"
+        )
+    return header_digests[path]
+
+
 def _check_index_fingerprint(data, expected_sha256):
     if expected_sha256 is not None and hashlib.sha256(
         data
@@ -344,7 +365,9 @@ def _plan_import(
                 remaining_header_bytes=remaining,
                 include_sha256=include_header_sha256,
                 expected_header_sha256=(
-                    header_digests[path] if header_digests is not None else None
+                    header_digests.get(path)
+                    if header_digests is not None
+                    else None
                 ),
             )
             records, strings, start = header[:3]
@@ -457,14 +480,11 @@ def map_safetensors_index_state_dict(
     A partial local cache can omit shards outside the requested selection.
     """
     anchor = _fingerprint(expected_index_sha256)
-    if not isinstance(shard_header_sha256, Mapping):
-        raise TypeError(
-            "Safetensors header digests must map shard paths to SHA-256 values"
+    header_digests = _shard_header_pins(shard_header_sha256)
+    if header_digests is None:
+        raise ValueError(
+            "Trusted Safetensors shard header digests are required"
         )
-    header_digests = {
-        _shard_path(path): _fingerprint(digest)
-        for path, digest in shard_header_sha256.items()
-    }
     digests = _tensor_digest_map(tensor_sha256)
     if digests is None:
         raise ValueError("Trusted Safetensors tensor digests are required")
@@ -484,10 +504,7 @@ def map_safetensors_index_state_dict(
     _selected_tensor_digests(selected, digests)
     grouped = _group_selected_weights(weights, selected)
     for path in grouped:
-        if path not in header_digests:
-            raise IntegrityError(
-                f"Trusted Safetensors header digest is missing for {'/'.join(path)!r}"
-            )
+        _required_shard_header(path, header_digests)
     planned = {path: sources[path] for path in grouped}
     shards, _ = _plan_import(
         directory,
@@ -537,6 +554,7 @@ def import_safetensors_index(
     timeout=DEFAULT_HTTP_TIMEOUT,
     expected_index_sha256=None,
     shard_identities=None,
+    shard_header_sha256=None,
     tensor_sha256=None,
     max_range_retries=0,
     selected_shards_only=False,
@@ -557,6 +575,7 @@ def import_safetensors_index(
             timeout=timeout,
             expected_index_sha256=expected_index_sha256,
             shard_identities=shard_identities,
+            shard_header_sha256=shard_header_sha256,
             tensor_sha256=tensor_sha256,
             max_range_retries=max_range_retries,
         ) as reader:
@@ -587,9 +606,13 @@ def import_safetensors_index(
     digests = _selected_tensor_digests(
         selected, _tensor_digest_map(tensor_sha256)
     )
+    members = {weights[name] for name in selected}
+    header_digests = _shard_header_pins(shard_header_sha256)
+    if header_digests is not None:
+        for path in members:
+            _required_shard_header(path, header_digests)
     planned = sources
     if selected_shards_only:
-        members = {weights[name] for name in selected}
         planned = {
             path: expected
             for path, expected in sources.items()
@@ -608,6 +631,7 @@ def import_safetensors_index(
         index_strings,
         total_size,
         complete=len(planned) == len(sources),
+        header_digests=header_digests,
     )
     snapshots = {path: shard.snapshot for path, shard in shards.items()}
     snapshots[index_member] = initial
