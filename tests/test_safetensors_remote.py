@@ -1174,3 +1174,33 @@ def test_remote_index_import_checks_independent_header_pins_without_provider_eta
     assert archive_path.read_bytes() == prior
     begin, _ = _extent(pristine, "auxiliary")
     assert all(start < begin for start, *_ in _parts(storage_server, SECOND))
+
+
+def test_http_import_cli_accepts_a_fingerprint_file_for_selected_weights(
+    tmp_path, storage_server, official_checkpoint, capsys
+):
+    expected, _, _ = official_checkpoint
+    report, output = tmp_path / "fingerprint.json", tmp_path / "known.tza"
+    main(
+        [
+            "fingerprint-safetensors",
+            str(tmp_path / INDEX_NAME),
+            "auxiliary",
+            "--sharded",
+        ]
+    )
+    report.write_text(capsys.readouterr().out)
+    main(
+        [
+            "import-safetensors-index",
+            storage_server.index,
+            str(output),
+            "auxiliary",
+            "--http",
+            "--fingerprint-file",
+            str(report),
+        ]
+    )
+    with ArchiveReader(output) as archive:
+        assert archive["auxiliary"].equal(expected["auxiliary"])
+    assert not _parts(storage_server, FIRST)

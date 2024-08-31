@@ -404,3 +404,62 @@ def test_local_index_import_accepts_verified_fingerprints_and_preserves_output_o
             index, destination, names=names, selected_shards_only=True, **pins
         )
     assert destination.read_bytes() == prior
+
+
+def test_safetensors_import_cli_consumes_a_fingerprint_report_for_file_and_index(
+    tmp_path,
+    indexed_checkpoint,
+    capsys,
+):
+    from tensorizer import ArchiveReader
+    from tensorizer.cli import main
+
+    file = tmp_path / "trusted.safetensors"
+    sample, _, _, _, _ = _checkpoint(file)
+    report = tmp_path / "fingerprint.json"
+    main(["fingerprint-safetensors", str(file), "weight"])
+    report.write_text(capsys.readouterr().out)
+
+    target = tmp_path / "selected.tza"
+    verified = [
+        "import-safetensors",
+        str(file),
+        str(target),
+        "weight",
+        "--fingerprint-file",
+        str(report),
+    ]
+    main(verified)
+    with ArchiveReader(target) as archive:
+        assert archive["weight"].equal(sample.weight)
+    incumbent = target.read_bytes()
+    with pytest.raises(SystemExit) as conflict:
+        main([*verified, "--header-sha256", "0" * 64])
+    assert conflict.value.code == 1 and target.read_bytes() == incumbent
+    old = report.read_bytes()
+    report.write_bytes(
+        old.replace(
+            b'"tensor_sha256":', b'"tensor_sha256":{},"tensor_sha256":', 1
+        )
+    )
+    with pytest.raises(SystemExit) as malformed:
+        main(verified)
+    assert malformed.value.code == 1 and target.read_bytes() == incumbent
+    assert "fingerprint report" in capsys.readouterr().err
+
+    index, _, _, files, state = indexed_checkpoint
+    (tmp_path / files["omitted"]).unlink()
+    main(["fingerprint-safetensors", str(index), "linear.bias", "--sharded"])
+    report.write_text(capsys.readouterr().out)
+    main(
+        [
+            "import-safetensors-index",
+            str(index),
+            str(target),
+            "linear.bias",
+            "--fingerprint-file",
+            str(report),
+        ]
+    )
+    with ArchiveReader(target) as archive:
+        assert archive["linear.bias"].equal(state["linear.bias"])

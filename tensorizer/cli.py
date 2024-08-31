@@ -33,7 +33,7 @@ from .archive import (
     save_state_dict,
     save_state_dict_to_stream,
 )
-from .format import CODECS, KEY_BYTES, MAX_INDEX_BYTES
+from .format import CODECS, KEY_BYTES, MAX_INDEX_BYTES, _no_duplicate_fields
 from .rows import TensorRowReader, build_row_index
 
 
@@ -741,6 +741,48 @@ def _fingerprint_safetensors(args):
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))
 
 
+def _safetensors_import_pins(args, *, sharded=False):
+    from .safetensors_io import _open_local, _read_exact, _verify_source
+
+    primary = "expected_index_sha256" if sharded else "expected_header_sha256"
+    expected = args.index_sha256 if sharded else args.header_sha256
+    digests = _tensor_digests(args)
+    report = args.fingerprint_file
+    if report is None:
+        return {primary: expected, "tensor_sha256": digests}
+    if expected is not None or digests is not None:
+        raise ValueError(
+            "--fingerprint-file already supplies the expected Safetensors digests"
+        )
+    _separate_paths(report, args.destination)
+    file, initial = _open_local(report)
+    with file:
+        if not 2 <= initial.st_size <= MAX_INDEX_BYTES:
+            raise ValueError(
+                "Safetensors fingerprint report exceeds its size bounds"
+            )
+        raw = _read_exact(file, initial.st_size, "fingerprint report")
+        _verify_source(file, report, initial)
+    try:
+        fields = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_no_duplicate_fields
+        )
+    except (UnicodeError, ValueError, RecursionError) as error:
+        raise ValueError("Invalid Safetensors fingerprint report") from error
+    required = {primary, "tensor_sha256"}
+    if sharded:
+        required.add("shard_header_sha256")
+    if (
+        not isinstance(fields, dict)
+        or fields.keys() != required
+        or not isinstance(fields[primary], str)
+        or not isinstance(fields["tensor_sha256"], dict)
+        or (sharded and not isinstance(fields["shard_header_sha256"], dict))
+    ):
+        raise ValueError("Invalid Safetensors fingerprint report fields")
+    return fields
+
+
 def _import_safetensors(args):
     from .safetensors_io import import_safetensors, import_safetensors_stream
 
@@ -748,8 +790,7 @@ def _import_safetensors(args):
         "names": args.names or None,
         "compression": args.compression,
         "encryption_key": _key_file(args.key_file, output=args.destination),
-        "expected_header_sha256": args.header_sha256,
-        "tensor_sha256": _tensor_digests(args),
+        **_safetensors_import_pins(args),
     }
     if str(args.source) == "-":
         import_safetensors_stream(
@@ -827,10 +868,10 @@ def _import_safetensors_index(args):
         http=args.http,
         s3=args.s3,
         timeout=args.timeout,
-        expected_index_sha256=args.index_sha256,
-        tensor_sha256=_tensor_digests(args),
         max_range_retries=args.max_range_retries,
-        selected_shards_only=args.selected_shards_only,
+        selected_shards_only=args.selected_shards_only
+        or args.fingerprint_file is not None,
+        **_safetensors_import_pins(args, sharded=True),
     )
 
 
@@ -1422,6 +1463,11 @@ def main(argv=None):
         "--header-sha256",
         help="trusted SHA-256 of the wire header",
     )
+    safe_import.add_argument(
+        "--fingerprint-file",
+        type=Path,
+        help="trusted fingerprint-safetensors JSON report",
+    )
     safe_import.set_defaults(run=_import_safetensors)
     safe_export.add_argument(
         "--plaintext-output",
@@ -1459,6 +1505,11 @@ def main(argv=None):
     index_import.add_argument(
         "--index-sha256",
         help="trusted SHA-256 of the exact Safetensors index bytes",
+    )
+    index_import.add_argument(
+        "--fingerprint-file",
+        type=Path,
+        help="trusted fingerprint-safetensors --sharded JSON report",
     )
     index_import.set_defaults(run=_import_safetensors_index)
 
