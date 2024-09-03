@@ -1,6 +1,5 @@
 """Map verified weights directly from a partial Safetensors cache."""
 
-import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,16 +8,11 @@ import torch
 from safetensors.torch import save_file
 
 from tensorizer import (
+    fingerprint_safetensors,
+    fingerprint_safetensors_index,
     map_safetensors_index_state_dict,
     map_safetensors_state_dict,
 )
-
-
-def wire_header_sha256(path):
-    with path.open("rb") as source:
-        prefix = source.read(8)
-        size = int.from_bytes(prefix, "little")
-        return hashlib.sha256(prefix + source.read(size)).hexdigest()
 
 
 def main():
@@ -29,12 +23,6 @@ def main():
     weights = {
         name: value.detach().contiguous() for name, value in expected.items()
     }
-    digests = {
-        name: hashlib.sha256(
-            tensor.reshape(-1).view(torch.uint8).numpy()
-        ).hexdigest()
-        for name, tensor in weights.items()
-    }
     batch = torch.arange(24, dtype=torch.float32).reshape(2, 12)
     prediction = model(batch).detach()
 
@@ -44,11 +32,9 @@ def main():
         directory = Path(directory)
         single = directory / "model.safetensors"
         save_file(weights, single, metadata={"format": "pt"})
+        known_file = fingerprint_safetensors(single, names=("weight", "bias"))
         ordinary = map_safetensors_state_dict(
-            single,
-            expected_header_sha256=wire_header_sha256(single),
-            tensor_sha256=digests,
-            names=("weight", "bias"),
+            single, names=("weight", "bias"), **known_file
         )
         assert all(
             ordinary[name].equal(value) for name, value in expected.items()
@@ -61,10 +47,6 @@ def main():
                 directory / member,
                 metadata={"format": "pt"},
             )
-        headers = {
-            member: wire_header_sha256(directory / member)
-            for member in members.values()
-        }
         index = directory / "model.safetensors.index.json"
         index.write_text(
             json.dumps(
@@ -83,15 +65,14 @@ def main():
             ),
             encoding="utf-8",
         )
+        known_index = fingerprint_safetensors_index(
+            index, names=("bias", "weight")
+        )
         mapped = map_safetensors_index_state_dict(
             index,
-            expected_index_sha256=hashlib.sha256(
-                index.read_bytes()
-            ).hexdigest(),
-            shard_header_sha256=headers,
-            tensor_sha256=digests,
             names=("bias", "weight"),
             max_shard_mapping_bytes=65536,
+            **known_index,
         )
         restored = torch.nn.Linear(12, 4, device="meta")
         restored.load_state_dict(mapped, assign=True)

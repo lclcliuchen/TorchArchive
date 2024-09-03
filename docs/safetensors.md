@@ -119,6 +119,26 @@ weights = map_safetensors_index_state_dict(
 The [local Safetensors mapping example](../examples/mapped_safetensors_checkpoint.py)
 maps official Safetensors files and checks inference and private writes.
 
+Generate the digest inputs from a trusted checkpoint with
+`fingerprint_safetensors` or `fingerprint_safetensors_index`. The returned
+dictionary is accepted by the corresponding mapping function. Index
+fingerprinting checks all headers needed by the selection and hashes only the
+selected payloads. Keep the resulting report with the independently trusted
+checkpoint revision.
+
+```sh
+tensorizer fingerprint-safetensors model.safetensors.index.json --sharded \
+  encoder.weight encoder.bias > selected.fingerprint.json
+tensorizer import-safetensors-index model.safetensors.index.json encoder.tza \
+  encoder.weight encoder.bias --fingerprint-file selected.fingerprint.json
+```
+
+Use `--fingerprint-file` with `import-safetensors` for a single file or
+stream. For `import-safetensors-index`, the report can also anchor an HTTP or
+S3 source. The importer checks the selected file headers and tensor digests
+before it publishes the native archive. Fingerprint reports describe the bytes
+you provide. Create them from a checkpoint whose source you already trust.
+
 #### Import a partially downloaded local checkpoint
 
 Pass `selected_shards_only=True` to `import_safetensors_index` or

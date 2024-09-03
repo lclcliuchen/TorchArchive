@@ -244,7 +244,7 @@ checks that mutating their mapped weights leaves checkpoint bytes intact.
 python examples/mapped_safetensors_checkpoint.py
 ```
 
-The example builds official Safetensors files, establishes trusted digests
-from the original tensors, and maps selected values from a one-file
+The example builds official Safetensors files, fingerprints the known
+checkpoint, and maps selected values from a one-file
 checkpoint and a partial Hugging Face cache. It compares CPU predictions
 and checks that mapped writes leave the original checkpoint bytes intact.
