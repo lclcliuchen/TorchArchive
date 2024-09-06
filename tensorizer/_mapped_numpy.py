@@ -66,10 +66,40 @@ def _mapping_budget(value):
     )
 
 
+def _aligned_start(offset):
+    return offset - offset % mmap.ALLOCATIONGRANULARITY
+
+
+def _payload_bounds(records):
+    payloads = [
+        (start, start + info.nbytes) for info, start in records if info.nbytes
+    ]
+    if not payloads:
+        return None
+    return min(start for start, _ in payloads), max(
+        stop for _, stop in payloads
+    )
+
+
+def _reserve_mapping_bytes(remaining, tensors):
+    if remaining is None:
+        return None
+    bounds = _payload_bounds((info, info.offset) for info in tensors)
+    if bounds is None:
+        return remaining
+    beginning, ending = bounds
+    required = ending - _aligned_start(beginning)
+    if required > remaining:
+        raise ArchiveError(
+            f"Shard mapping requires {required} bytes with {remaining} left in the total mapping limit"
+        )
+    return remaining - required
+
+
 def _open_mapping(
     descriptor, beginning, ending, budget, *, copy_on_write=False
 ):
-    base = beginning - beginning % mmap.ALLOCATIONGRANULARITY
+    base = _aligned_start(beginning)
     length = ending - base
     if budget is not None and length > budget:
         raise ArchiveError(
@@ -95,14 +125,13 @@ def _map_verified_storage(
     records = tuple((info, archive_offset + info.offset) for info in tensors)
     if any(start + info.nbytes > initial.st_size for info, start in records):
         raise IntegrityError("Tensor extent exceeds the opened archive file")
-    payloads = tuple(record for record in records if record[0].nbytes)
-    if not payloads:
+    bounds = _payload_bounds(records)
+    if bounds is None:
         for info, _ in records:
             _check_digest(info, b"")
         return None, 0
 
-    beginning = min(start for _, start in payloads)
-    ending = max(start + info.nbytes for info, start in payloads)
+    beginning, ending = bounds
     with ExitStack() as resources:
         mapping, base = _open_mapping(
             descriptor, beginning, ending, budget, copy_on_write=copy_on_write

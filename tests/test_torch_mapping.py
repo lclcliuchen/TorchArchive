@@ -297,3 +297,43 @@ def test_mapped_hydration_preserves_ties_across_separately_verified_local_shards
         after[name] is expected and expected.is_meta
         for name, expected in before.items()
     )
+
+
+@pytest.mark.parametrize("api", ["map_numpy_many", "map_state_dict"])
+def test_local_shard_mappings_honor_one_total_budget_before_mapping_the_next_shard(
+    tmp_path, monkeypatch, api
+):
+    from tensorizer import ShardedArchiveReader, split_archive
+
+    source, manifest = tmp_path / "native.tza", tmp_path / "archive.tzm"
+    state = {
+        "one": torch.ones(256),
+        "two": torch.arange(256, dtype=torch.float32),
+    }
+    save_state_dict(state, source)
+    split_archive(source, manifest, max_shard_bytes=1024)
+    observed = []
+    implementation = mmap.mmap
+
+    def count(descriptor, length, *, access, offset):
+        observed.append(length)
+        return implementation(descriptor, length, access=access, offset=offset)
+
+    monkeypatch.setattr(mmap, "mmap", count)
+    with ShardedArchiveReader(manifest) as reader:
+        mapper = getattr(reader, api)
+        successful = mapper(
+            max_shard_mapping_bytes=2048, max_total_mapping_bytes=4096
+        )
+        assert list(successful) == list(state) and len(observed) == 2
+        total = sum(observed)
+        observed.clear()
+        with pytest.raises(ArchiveError, match="total mapping limit"):
+            mapper(
+                max_shard_mapping_bytes=2048, max_total_mapping_bytes=total - 1
+            )
+        assert len(observed) == 1
+        assert not reader._open_archives
+        observed.clear()
+        assert list(mapper(max_total_mapping_bytes=total)) == list(state)
+        assert sum(observed) == total

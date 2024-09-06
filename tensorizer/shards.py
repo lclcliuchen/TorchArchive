@@ -648,11 +648,16 @@ class ShardedArchiveReader(Mapping):
         )[name]
 
     def map_numpy_many(
-        self, names=None, *, allow_opaque=False, max_shard_mapping_bytes=None
+        self,
+        names=None,
+        *,
+        allow_opaque=False,
+        max_shard_mapping_bytes=None,
+        max_total_mapping_bytes=None,
     ):
         """Return read-only arrays, sharing one admitted mapping per local shard.
 
-        The optional byte limit applies to each selected shard mapping. Keep
+        Use a byte limit per shard or across all selected mappings. Keep
         backing shard files unchanged while using any of the arrays.
         """
         if not isinstance(allow_opaque, bool):
@@ -666,6 +671,7 @@ class ShardedArchiveReader(Mapping):
                 allow_opaque=allow_opaque,
                 max_mapping_bytes=max_shard_mapping_bytes,
             ),
+            max_total_mapping_bytes=max_total_mapping_bytes,
         )
 
     def map_tensor(self, name, *, max_mapping_bytes=None):
@@ -674,7 +680,13 @@ class ShardedArchiveReader(Mapping):
             (name,), max_shard_mapping_bytes=max_mapping_bytes
         )[name]
 
-    def map_state_dict(self, names=None, *, max_shard_mapping_bytes=None):
+    def map_state_dict(
+        self,
+        names=None,
+        *,
+        max_shard_mapping_bytes=None,
+        max_total_mapping_bytes=None,
+    ):
         """Map selected local raw shards into a copy-on-write CPU state dictionary."""
         if max_shard_mapping_bytes is not None:
             _integer(max_shard_mapping_bytes, "Shard mapping byte limit")
@@ -685,13 +697,20 @@ class ShardedArchiveReader(Mapping):
                     ArchiveReader.map_state_dict,
                     max_mapping_bytes=max_shard_mapping_bytes,
                 ),
+                max_total_mapping_bytes=max_total_mapping_bytes,
             )
         )
         if self._metadata is not None:
             result._metadata = self.state_metadata
         return result
 
-    def hydrate_mapped_module(self, module, *, max_shard_mapping_bytes=None):
+    def hydrate_mapped_module(
+        self,
+        module,
+        *,
+        max_shard_mapping_bytes=None,
+        max_total_mapping_bytes=None,
+    ):
         """Hydrate a tied meta model from private mappings of local shards."""
         from ._module import hydrate_mapped_module
 
@@ -701,11 +720,16 @@ class ShardedArchiveReader(Mapping):
             partial(
                 self.map_state_dict,
                 max_shard_mapping_bytes=max_shard_mapping_bytes,
+                max_total_mapping_bytes=max_total_mapping_bytes,
             ),
         )
 
-    def _map_local_shards(self, names, map_shard):
-        from ._mapped_numpy import mapping_selection
+    def _map_local_shards(self, names, map_shard, *, max_total_mapping_bytes):
+        from ._mapped_numpy import _reserve_mapping_bytes, mapping_selection
+
+        remaining = max_total_mapping_bytes
+        if remaining is not None:
+            remaining = _integer(remaining, "Total mapping byte limit")
 
         with self._lock:
             if self._closed:
@@ -724,6 +748,9 @@ class ShardedArchiveReader(Mapping):
             try:
                 for filename, group in grouped.items():
                     with self._open(filename) as archive:
+                        remaining = _reserve_mapping_bytes(
+                            remaining, (archive.info(name) for name in group)
+                        )
                         arrays.update(map_shard(archive, group))
             except BaseException:
                 arrays.clear()
