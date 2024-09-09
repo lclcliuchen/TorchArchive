@@ -16,7 +16,7 @@ from itertools import groupby
 from pathlib import Path
 
 from ._http import DEFAULT_HTTP_TIMEOUT
-from ._mapped_numpy import map_raw_torch
+from ._mapped_numpy import _reserve_mapping_bytes, map_raw_torch
 from ._ranges import _check_range_retries
 from .archive import (
     CHUNK_BYTES,
@@ -473,11 +473,13 @@ def map_safetensors_index_state_dict(
     tensor_sha256,
     names=None,
     max_shard_mapping_bytes=None,
+    max_total_mapping_bytes=None,
 ):
     """Map checked local Hugging Face Safetensors shards to CPU tensors.
 
     Supply trusted index, selected shard header, and selected payload hashes.
     A partial local cache can omit shards outside the requested selection.
+    The byte limits bound each shard mapping or their combined span.
     """
     anchor = _fingerprint(expected_index_sha256)
     header_digests = _shard_header_pins(shard_header_sha256)
@@ -490,6 +492,9 @@ def map_safetensors_index_state_dict(
         raise ValueError("Trusted Safetensors tensor digests are required")
     if max_shard_mapping_bytes is not None:
         _integer(max_shard_mapping_bytes, "Shard mapping byte limit")
+    remaining = max_total_mapping_bytes
+    if remaining is not None:
+        remaining = _integer(remaining, "Total mapping byte limit")
 
     index = Path(index)
     directory = _CheckpointDirectory(index.parent.resolve(strict=True))
@@ -519,13 +524,17 @@ def map_safetensors_index_state_dict(
     try:
         for path, names_in_shard in grouped.items():
             shard = shards[path]
+            tensors = tuple(
+                _safetensors_mapping_infos(
+                    shard.records, shard.start, names_in_shard, digests
+                )
+            )
+            remaining = _reserve_mapping_bytes(remaining, tensors)
             with _require_member(directory, path, shard.snapshot) as file:
                 mapped.update(
                     map_raw_torch(
                         file,
-                        _safetensors_mapping_infos(
-                            shard.records, shard.start, names_in_shard, digests
-                        ),
+                        tensors,
                         archive_offset=0,
                         max_mapping_bytes=max_shard_mapping_bytes,
                     )

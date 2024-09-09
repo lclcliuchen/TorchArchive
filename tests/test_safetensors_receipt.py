@@ -482,6 +482,10 @@ def test_published_receipt_maps_selected_cached_shards_without_remote_reads(
 
     prior = cache_file.read_bytes()
     server.events.clear()
+    with pytest.raises(ArchiveError, match="total mapping limit"):
+        receipt.map_local_state_dict(
+            cached_index, names=[name], max_total_mapping_bytes=0
+        )
     mapped = receipt.map_local_state_dict(
         cached_index, names=[name], max_shard_mapping_bytes=1 << 16
     )

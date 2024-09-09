@@ -463,3 +463,42 @@ def test_safetensors_import_cli_consumes_a_fingerprint_report_for_file_and_index
     )
     with ArchiveReader(target) as archive:
         assert archive["linear.bias"].equal(state["linear.bias"])
+
+
+def test_safetensors_index_limits_sum_of_file_mapping_spans(
+    tmp_path, indexed_checkpoint, monkeypatch
+):
+    import mmap
+
+    from tensorizer import (
+        fingerprint_safetensors_index,
+        map_safetensors_index_state_dict,
+    )
+
+    index, _, _, members, state = indexed_checkpoint
+    names = ("linear.bias", "linear.weight")
+    (tmp_path / members["omitted"]).unlink()
+    proof = fingerprint_safetensors_index(index, names=names)
+    operations = []
+    original = mmap.mmap
+
+    def track(descriptor, length, *, access, offset):
+        operations.append(length)
+        return original(descriptor, length, access=access, offset=offset)
+
+    monkeypatch.setattr(mmap, "mmap", track)
+    mapped = map_safetensors_index_state_dict(index, names=names, **proof)
+    assert list(mapped) == list(names) and len(operations) == 2
+    combined = sum(operations)
+    operations.clear()
+    with pytest.raises(ArchiveError, match="total mapping limit"):
+        map_safetensors_index_state_dict(
+            index, names=names, max_total_mapping_bytes=combined - 1, **proof
+        )
+    assert len(operations) == 1
+    operations.clear()
+    mapped = map_safetensors_index_state_dict(
+        index, names=names, max_total_mapping_bytes=combined, **proof
+    )
+    assert sum(operations) == combined
+    assert all(mapped[name].equal(state[name]) for name in names)
