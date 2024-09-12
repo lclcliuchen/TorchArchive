@@ -101,7 +101,9 @@ For a single file, also supply the digest of the 8-byte header length and
 JSON header together. For a sharded checkpoint, supply the exact index
 digest and the wire-header digests of each selected shard by relative
 filename. Shards outside the selection stay unopened, so they may be absent
-from the cache.
+from the cache. Set `max_shard_mapping_bytes` for each mapped span and
+`max_total_mapping_bytes` for their sum in one call, including each span's
+leading alignment. Receipt-backed mappings use the same limits.
 
 ```python
 from tensorizer import map_safetensors_index_state_dict
@@ -112,7 +114,7 @@ weights = map_safetensors_index_state_dict(
     expected_index_sha256=trusted_index_digest,
     shard_header_sha256=trusted_header_by_file,
     tensor_sha256=trusted_digest_by_name,
-    max_shard_mapping_bytes=64 << 20,
+    max_shard_mapping_bytes=64 << 20, max_total_mapping_bytes=256 << 20,
 )
 ```
 

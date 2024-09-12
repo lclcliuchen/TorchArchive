@@ -108,8 +108,9 @@ with ShardedArchiveReader("model.tzm") as checkpoint:
     )
 ```
 
-The byte limit applies to each mapped span from its aligned start.
-Keep mapped shard files unchanged while any view is in use.
+Use `max_total_mapping_bytes` to cap the combined spans from their aligned
+starts in one mapping call. Keep mapped shard files stable throughout the
+lifetime of their views.
 
 ### Hydrate a CPU model from mapped local shards
 
@@ -117,7 +118,8 @@ Call `ShardedArchiveReader.hydrate_mapped_module` to fill a meta model from
 raw, unencrypted local shards on a little-endian CPU. The checkpoint verifies
 each admitted shard and selected tensor before publishing model slots. Tied
 parameters remain tied across shard files. Each admitted shard has its own
-copy-on-write mapping and supports `max_shard_mapping_bytes`. Set
+copy-on-write mapping. Use `max_shard_mapping_bytes` for its individual span
+and `max_total_mapping_bytes` for the sum of all spans for one model. Set
 `expected_manifest_sha256` to check a trusted manifest digest.
 
 ```python
