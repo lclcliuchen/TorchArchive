@@ -16,6 +16,7 @@ from .archive import (
     save_state_dict,
     save_state_dict_to_stream,
 )
+from .archive_index import export_archive_index
 from .compose import TensorSelection, compose_archive
 from .delta import apply_delta, create_delta
 from .delta_overlay import DeltaArchiveReader, extract_delta
@@ -136,6 +137,7 @@ __all__ = [
     "compose_archive",
     "create_delta",
     "export_legacy_archive",
+    "export_archive_index",
     "export_safetensors",
     "export_safetensors_index",
     "export_safetensors_stream",

@@ -236,7 +236,29 @@ def read_index(file, *, max_index_bytes=MAX_INDEX_BYTES):
     return entries, metadata
 
 
+def _decode_index_footer(footer):
+    if len(footer) != FOOTER.size:
+        raise ArchiveError("Truncated Tensorizer v2 footer")
+    magic, offset, length, digest = FOOTER.unpack(footer)
+    if magic != INDEX_MAGIC:
+        raise ArchiveError("Invalid Tensorizer v2 footer")
+    if (
+        not 0 < length <= MAX_INDEX_BYTES
+        or not HEADER.size <= offset <= MAX_OFFSET
+    ):
+        raise ArchiveError("Invalid archive index size or offset")
+    return offset, length, digest
+
+
 def _read_index(file, *, max_index_bytes, expected_digest=None):
+    index, _, offset, digest = _read_index_trailer(
+        file, max_index_bytes=max_index_bytes, expected_digest=expected_digest
+    )
+    entries, metadata = decode_index(index, offset)
+    return entries, metadata, digest.hex()
+
+
+def _read_index_trailer(file, *, max_index_bytes, expected_digest=None):
     file.seek(0, 2)
     size = file.tell()
     if size < HEADER.size + FOOTER.size:
@@ -256,16 +278,7 @@ def _read_index(file, *, max_index_bytes, expected_digest=None):
         )
     file.seek(size - FOOTER.size)
     footer = file.read(FOOTER.size)
-    if len(footer) != FOOTER.size:
-        raise ArchiveError("Truncated Tensorizer v2 footer")
-    magic, offset, length, digest = FOOTER.unpack(footer)
-    if magic != INDEX_MAGIC:
-        raise ArchiveError("Invalid Tensorizer v2 footer")
-    if (
-        not 0 < length <= MAX_INDEX_BYTES
-        or not HEADER.size <= offset <= MAX_OFFSET
-    ):
-        raise ArchiveError("Invalid archive index size or offset")
+    offset, length, digest = _decode_index_footer(footer)
     if offset + length != size - FOOTER.size:
         raise ArchiveError("Archive index does not end at the footer")
     if length > max_index_bytes:
@@ -278,5 +291,4 @@ def _read_index(file, *, max_index_bytes, expected_digest=None):
     index = file.read(length)
     if len(index) != length or hashlib.sha256(index).digest() != digest:
         raise IntegrityError("Archive index SHA-256 verification failed")
-    entries, metadata = decode_index(index, offset)
-    return entries, metadata, digest.hex()
+    return index, footer, offset, digest

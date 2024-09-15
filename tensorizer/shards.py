@@ -112,18 +112,18 @@ def _sha256(value):
     return value
 
 
-def _regular_file(path, *, directory_fd=None):
+def _regular_file(path, *, directory_fd=None, label="Sharded archives"):
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
     flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     options = {} if directory_fd is None else {"dir_fd": directory_fd}
     initial = os.stat(path, follow_symlinks=False, **options)
     if not stat.S_ISREG(initial.st_mode):
-        raise ArchiveError("Sharded archives require regular files")
+        raise ArchiveError(f"{label} require regular files")
     descriptor = os.open(path, flags, **options)
     try:
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode):
-            raise ArchiveError("Sharded archives require regular files")
+            raise ArchiveError(f"{label} require regular files")
         if _identity(metadata) != _identity(initial):
             raise IntegrityError("Shard archive file changed during open")
         return os.fdopen(descriptor, "rb"), metadata
