@@ -1,19 +1,35 @@
-"""Copy an exact native archive index and footer for a forward reader."""
+"""Bind a forward-only archive read to a verified native index trailer."""
 
+import hashlib
 import os
+from contextlib import ExitStack, closing
 from pathlib import Path
 
+from ._stream_region import BlockingInput
 from .archive import (
+    CHUNK_BYTES,
+    ArchiveWriter,
     _archive_read_limits,
     _AtomicFile,
+    _check_output_file,
+    _decode_tensor_chunks,
+    _hex_digest,
     _index_digest,
     _separate_paths,
     _write,
 )
 from .format import (
+    FOOTER,
+    HEADER,
+    MAGIC,
     MAX_INDEX_BYTES,
+    MAX_OFFSET,
+    ArchiveError,
     IntegrityError,
+    _decode_index_footer,
+    _integer,
     _read_index_trailer,
+    check_name,
     decode_index,
 )
 from .shards import _regular_file, _revision
@@ -57,3 +73,157 @@ def export_archive_index(
             _separate_paths(source, destination)
             output.commit()
     return digest.hex()
+
+
+def _read_index_snapshot(file, limit, expected):
+    size = file.seek(0, os.SEEK_END)
+    if not FOOTER.size < size <= FOOTER.size + limit:
+        raise ArchiveError(
+            "Native archive index snapshot exceeds its size bounds"
+        )
+    file.seek(size - FOOTER.size)
+    footer = file.read(FOOTER.size)
+    offset, length, digest = _decode_index_footer(footer)
+    if length != size - FOOTER.size or offset + size > MAX_OFFSET:
+        raise ArchiveError("Native archive index snapshot has invalid framing")
+    if digest != expected:
+        raise IntegrityError("Archive index does not match its trusted SHA-256")
+    file.seek(0)
+    index = file.read(length)
+    if len(index) != length or hashlib.sha256(index).digest() != digest:
+        raise IntegrityError(
+            "Archive index snapshot SHA-256 verification failed"
+        )
+    return index, footer, offset
+
+
+def _select_index_entries(entries, names):
+    selected = {}
+    if isinstance(names, str):
+        names = (names,)
+    for name in entries if names is None else names:
+        check_name(name)
+        if name in selected:
+            raise ArchiveError(f"Tensor {name!r} was selected more than once")
+        selected[name] = entries[name]
+    return selected
+
+
+def repack_archive_stream(
+    stream,
+    index,
+    destination,
+    *,
+    expected_index_sha256,
+    names=None,
+    compression="raw",
+    encryption_key=None,
+    max_archive_bytes=None,
+    max_index_bytes=MAX_INDEX_BYTES,
+    expected_archive_sha256=None,
+    close_stream=False,
+):
+    """Repack selected tensors from one plaintext native frame without an input spool.
+
+    The trusted index snapshot determines byte extents and supplies selected
+    tensor digests. The output follows the source's wire order and is published
+    after checking the matching stream trailer and the optional full digest.
+    """
+    _, limit = _archive_read_limits(1, max_index_bytes)
+    expected = _index_digest(expected_index_sha256)
+    if expected is None:
+        raise ValueError("A trusted archive index SHA-256 is required")
+    full_digest = _hex_digest(expected_archive_sha256, "archive stream")
+    if max_archive_bytes is not None:
+        max_archive_bytes = _integer(
+            max_archive_bytes, "Archive stream byte limit"
+        )
+    if not isinstance(close_stream, bool):
+        raise TypeError("close_stream must be a boolean")
+    if close_stream and not callable(getattr(stream, "close", None)):
+        raise TypeError("An owned archive stream must support close")
+    source = BlockingInput(stream, CHUNK_BYTES, "Archive")
+    index, destination = Path(index), Path(destination)
+    _separate_paths(index, destination)
+    _check_output_file(stream, destination)
+    physical = hashlib.sha256() if full_digest is not None else None
+
+    def read_exact(size, field):
+        block = source.read_block(size, full=True)
+        if len(block) != size:
+            raise ArchiveError(f"Truncated native archive stream {field}")
+        if physical is not None:
+            physical.update(block)
+        return block
+
+    def stored_bytes(info):
+        for start in range(0, info.stored_nbytes, CHUNK_BYTES):
+            size = min(info.stored_nbytes - start, CHUNK_BYTES)
+            yield read_exact(size, f"tensor {info.name!r}")
+
+    with ExitStack() as resources:
+        if close_stream:
+            resources.callback(stream.close)
+        snapshot, initial = _regular_file(
+            index.resolve(strict=True), label="Archive indexes"
+        )
+        resources.enter_context(snapshot)
+        payload_index, footer, offset = _read_index_snapshot(
+            snapshot, limit, expected
+        )
+        frame_size = offset + len(payload_index) + len(footer)
+        if max_archive_bytes is not None and frame_size > max_archive_bytes:
+            raise ArchiveError("Native archive frame exceeds its byte limit")
+        entries, metadata = decode_index(payload_index, offset)
+        selected = _select_index_entries(entries, names)
+        with ArchiveWriter(
+            destination,
+            compression=compression,
+            state_metadata=metadata,
+            encryption_key=encryption_key,
+        ) as output:
+            if HEADER.unpack(read_exact(HEADER.size, "header")) != (MAGIC, 0):
+                raise ArchiveError(
+                    "Expected a plaintext native archive with supported flags"
+                )
+            for name, info in entries.items():
+                stored = stored_bytes(info)
+                if name in selected:
+                    with closing(
+                        _decode_tensor_chunks(info, stored, CHUNK_BYTES)
+                    ) as chunks:
+                        output.add_bytes(
+                            name,
+                            info.dtype,
+                            info.shape,
+                            chunks,
+                            expected_sha256=info.sha256,
+                        )
+                else:
+                    for _ in stored:
+                        pass
+            with memoryview(payload_index) as checked_index:
+                for start in range(0, len(checked_index), CHUNK_BYTES):
+                    with checked_index[
+                        start : start + CHUNK_BYTES
+                    ] as expected_block:
+                        if (
+                            read_exact(len(expected_block), "index")
+                            != expected_block
+                        ):
+                            raise IntegrityError(
+                                "Native archive stream index differs from its snapshot"
+                            )
+            if read_exact(len(footer), "footer") != footer:
+                raise IntegrityError(
+                    "Native archive stream footer differs from its snapshot"
+                )
+            if physical is not None and physical.digest() != full_digest:
+                raise IntegrityError(
+                    "Archive stream SHA-256 does not match the expected digest"
+                )
+            _check_index_source(snapshot, index, initial)
+            _separate_paths(index, destination)
+            _check_output_file(stream, destination)
+            resources.close()
+    return destination

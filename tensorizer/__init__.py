@@ -16,7 +16,7 @@ from .archive import (
     save_state_dict,
     save_state_dict_to_stream,
 )
-from .archive_index import export_archive_index
+from .archive_index import export_archive_index, repack_archive_stream
 from .compose import TensorSelection, compose_archive
 from .delta import apply_delta, create_delta
 from .delta_overlay import DeltaArchiveReader, extract_delta
@@ -165,6 +165,7 @@ __all__ = [
     "publish_s3_safetensors",
     "publish_s3_shards",
     "repack_archive",
+    "repack_archive_stream",
     "restore_s3_safetensors",
     "replicate_archive",
     "replicate_archive_to_s3",

@@ -175,6 +175,35 @@ class _AtomicFile:
                 self.close()
 
 
+def _decode_tensor_chunks(info, stored, size):
+    if info.codec == "raw":
+        yield from stored
+        return
+    decoder = zlib.decompressobj()
+    try:
+        for chunk in stored:
+            while chunk:
+                decoded = decoder.decompress(chunk, size)
+                if decoded:
+                    yield decoded
+                if decoder.unused_data:
+                    raise ArchiveError(
+                        f"Trailing compressed data in tensor {info.name!r}"
+                    )
+                chunk = decoder.unconsumed_tail
+        while not decoder.eof:
+            decoded = decoder.decompress(b"", size)
+            if not decoded:
+                raise ArchiveError(
+                    f"Truncated compressed data in tensor {info.name!r}"
+                )
+            yield decoded
+    except zlib.error as error:
+        raise ArchiveError(
+            f"Invalid compressed data for tensor {info.name!r}: {error}"
+        ) from error
+
+
 def _write(file, data):
     if file.write(data) != len(data):
         raise OSError("Short write while saving Tensorizer archive")
@@ -1136,33 +1165,9 @@ class ArchiveReader(Mapping):
 
     def _decoded_chunks(self, info, size, read_at):
         size = min(size, CHUNK_BYTES)
-        stored = self._stored_chunks(info, size, read_at)
-        if info.codec == "raw":
-            yield from stored
-            return
-        decoder = zlib.decompressobj()
-        try:
-            for chunk in stored:
-                while chunk:
-                    decoded = decoder.decompress(chunk, size)
-                    if decoded:
-                        yield decoded
-                    if decoder.unused_data:
-                        raise ArchiveError(
-                            f"Trailing compressed data in tensor {info.name!r}"
-                        )
-                    chunk = decoder.unconsumed_tail
-            while not decoder.eof:
-                decoded = decoder.decompress(b"", size)
-                if not decoded:
-                    raise ArchiveError(
-                        f"Truncated compressed data in tensor {info.name!r}"
-                    )
-                yield decoded
-        except zlib.error as error:
-            raise ArchiveError(
-                f"Invalid compressed data for tensor {info.name!r}: {error}"
-            ) from error
+        yield from _decode_tensor_chunks(
+            info, self._stored_chunks(info, size, read_at), size
+        )
 
     def iter_bytes(self, name, *, chunk_bytes=CHUNK_BYTES, verify=True):
         """Yield little-endian payload bytes. With verification, exhaust the iterator."""

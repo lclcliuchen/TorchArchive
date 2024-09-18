@@ -90,3 +90,151 @@ def test_index_export_preserves_previous_output_on_bad_fingerprint_or_mutation(
             checkpoint, exported, expected_index_sha256=expected
         )
     assert exported.read_bytes() == previous
+
+
+@pytest.mark.parametrize("codec", ["raw", "zlib"])
+def test_pinned_index_repacks_a_forward_frame_without_input_spool(
+    tmp_path, monkeypatch, codec
+):
+    import os
+    from threading import Thread
+
+    from tensorizer import ArchiveWriter, repack_archive, repack_archive_stream
+
+    source, snapshot, destination, control = (
+        tmp_path / name
+        for name in ("data.tza", "data.index", "streamed.tza", "direct.tza")
+    )
+    state = {
+        "first": torch.arange(101, dtype=torch.int32),
+        "skip": torch.arange((1 << 20) + 121, dtype=torch.uint8),
+        "last": torch.arange(128, dtype=torch.float64).reshape(8, 16),
+    }
+    with ArchiveWriter(
+        source, compression=codec, state_metadata={"layer": {"version": 4}}
+    ) as writer:
+        for name, value in state.items():
+            writer.add(name, value)
+    anchor = export_archive_index(source, snapshot)
+    repack_archive(source, control, names=["first", "last"], compression="zlib")
+    wire = source.read_bytes()
+    following = b"next record"
+    in_descriptor, out_descriptor = os.pipe()
+    errors = []
+
+    def send():
+        try:
+            with os.fdopen(out_descriptor, "wb") as output:
+                output.write(wire)
+                output.write(following)
+        except OSError as error:
+            errors.append(error)
+
+    def unexpected_spool(*args, **kwargs):
+        pytest.fail("the selective forward reader staged the complete input")
+
+    emitter = Thread(target=send)
+    emitter.start()
+    try:
+        with os.fdopen(in_descriptor, "rb") as pipe:
+            assert not pipe.seekable()
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    "tensorizer.archive.tempfile.TemporaryFile",
+                    unexpected_spool,
+                )
+                result = repack_archive_stream(
+                    pipe,
+                    snapshot,
+                    destination,
+                    names=("last", "first"),
+                    expected_index_sha256=anchor,
+                    expected_archive_sha256=hashlib.sha256(wire).hexdigest(),
+                    max_archive_bytes=len(wire),
+                    compression="zlib",
+                )
+            assert result == destination and not pipe.closed
+            assert pipe.read(len(following)) == following
+    finally:
+        emitter.join(timeout=5)
+    assert not emitter.is_alive() and not errors
+    assert result.read_bytes() == control.read_bytes()
+    with ArchiveReader(result) as archive:
+        assert list(archive) == ["first", "last"]
+        assert archive.state_metadata == {"layer": {"version": 4}}
+        assert all(archive[name].equal(state[name]) for name in archive)
+
+
+def test_forward_repack_preflights_the_snapshot_and_preserves_output_on_bad_wire(
+    tmp_path,
+):
+    import io
+
+    from tensorizer import repack_archive_stream
+
+    source, snapshot, target = (
+        tmp_path / name
+        for name in ("source.tza", "source.index", "selected.tza")
+    )
+    save_state_dict(
+        {"pick": torch.arange(101), "skip": torch.arange(403)}, source
+    )
+    trusted = export_archive_index(source, snapshot)
+    actual = source.read_bytes()
+    with ArchiveReader(source) as archive:
+        chosen, skipped = archive.info("pick"), archive.info("skip")
+    expected_wire = hashlib.sha256(actual).hexdigest()
+    options = {"expected_index_sha256": trusted, "names": "pick"}
+    target.write_bytes(b"keep prior output")
+    prior = target.read_bytes()
+    for switches, reason in (
+        ({"expected_index_sha256": "0" * 64}, "trusted SHA-256"),
+        ({"names": ["unknown"]}, "unknown"),
+        ({"max_archive_bytes": len(actual) - 1}, "byte limit"),
+        ({"compression": "typo"}, "Compression must be"),
+    ):
+        stream = io.BytesIO(actual)
+        with pytest.raises((ValueError, KeyError), match=reason):
+            repack_archive_stream(
+                stream, snapshot, target, **{**options, **switches}
+            )
+        assert stream.tell() == 0 and target.read_bytes() == prior
+
+    for position, error in (
+        (chosen.offset + chosen.nbytes - 1, "pick.*SHA-256"),
+        (len(actual) - 1, "footer differs"),
+        (len(actual) - FOOTER.size - 1, "index differs"),
+    ):
+        changed = bytearray(actual)
+        changed[position] ^= 1
+        with pytest.raises(IntegrityError, match=error):
+            repack_archive_stream(
+                io.BytesIO(changed), snapshot, target, **options
+            )
+        assert target.read_bytes() == prior
+
+    truncated = io.BytesIO(actual[:-11])
+    with pytest.raises(
+        ArchiveError, match="Truncated native archive stream footer"
+    ):
+        repack_archive_stream(
+            truncated, snapshot, target, close_stream=True, **options
+        )
+    assert truncated.closed and target.read_bytes() == prior
+
+    changed = bytearray(actual)
+    changed[skipped.offset] ^= 1
+    with pytest.raises(IntegrityError, match="Archive stream SHA-256"):
+        repack_archive_stream(
+            io.BytesIO(changed),
+            snapshot,
+            target,
+            expected_archive_sha256=expected_wire,
+            **options,
+        )
+    assert target.read_bytes() == prior
+    repack_archive_stream(io.BytesIO(changed), snapshot, target, **options)
+    with ArchiveReader(target) as archive:
+        assert list(archive) == ["pick"] and archive["pick"].equal(
+            torch.arange(101)
+        )
