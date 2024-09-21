@@ -422,6 +422,36 @@ def _export_rows(args, select):
     save_state_dict({args.tensor: tensor}, args.destination, encryption_key=key)
 
 
+def _export_archive_index(args):
+    from .archive_index import export_archive_index
+
+    print(
+        export_archive_index(
+            args.source,
+            args.destination,
+            expected_index_sha256=args.expected_index_sha256,
+            max_index_bytes=args.max_index_bytes,
+        )
+    )
+
+
+def _repack_archive_stream(args):
+    from .archive_index import repack_archive_stream
+
+    repack_archive_stream(
+        sys.stdin.buffer,
+        args.index,
+        args.destination,
+        expected_index_sha256=args.expected_index_sha256,
+        expected_archive_sha256=args.stream_sha256,
+        max_archive_bytes=args.max_stream_bytes,
+        max_index_bytes=args.max_index_bytes,
+        names=args.names or None,
+        compression=args.compression,
+        encryption_key=_key_file(args.output_key_file, output=args.destination),
+    )
+
+
 def _repack(args):
     repack_archive(
         args.source,
@@ -1946,6 +1976,35 @@ def main(argv=None):
         operation.set_defaults(run=_report_torch_checkpoint)
     torch_plan.set_defaults(verify_storages=False)
     torch_verify.set_defaults(verify_storages=True)
+
+    export_index = commands.add_parser(
+        "export-archive-index",
+        help="copy a native archive index and footer and print its SHA-256",
+    )
+    export_index.add_argument("source", type=Path)
+    export_index.add_argument("destination", type=Path)
+    export_index.add_argument("--expected-index-sha256")
+    export_index.add_argument(
+        "--max-index-bytes", type=int, default=MAX_INDEX_BYTES
+    )
+    export_index.set_defaults(run=_export_archive_index)
+
+    repack_stream = commands.add_parser(
+        "repack-stream",
+        help="repack one native frame from stdin using a trusted index",
+    )
+    repack_stream.add_argument("index", type=Path)
+    repack_stream.add_argument("destination", type=Path)
+    repack_stream.add_argument("names", nargs="*")
+    repack_stream.add_argument("--expected-index-sha256", required=True)
+    repack_stream.add_argument("--stream-sha256")
+    repack_stream.add_argument("--max-stream-bytes", type=int)
+    repack_stream.add_argument(
+        "--max-index-bytes", type=int, default=MAX_INDEX_BYTES
+    )
+    repack_stream.add_argument("--compression", choices=CODECS, default="raw")
+    repack_stream.add_argument("--output-key-file", type=Path)
+    repack_stream.set_defaults(run=_repack_archive_stream)
 
     repack = commands.add_parser(
         "repack",

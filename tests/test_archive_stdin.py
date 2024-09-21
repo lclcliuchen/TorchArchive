@@ -277,3 +277,42 @@ def test_convert_native_stdin_to_hugging_face_safetensors_index(
         safe_torch.load_file(index.parent / file)[name].equal(weights[name])
         for name, file in files.items()
     )
+
+
+def test_repack_stream_cli_uses_exported_index_and_verifies_one_frame(
+    archive,
+    tmp_path,
+):
+    source, values = archive
+    sidecar = tmp_path / "native.index"
+    destination = tmp_path / "selected.tza"
+    digest = (
+        _run(["export-archive-index", str(source), str(sidecar)], b"")
+        .stdout.decode()
+        .strip()
+    )
+    with ArchiveReader(source) as original:
+        assert digest == original.index_sha256
+    wire = source.read_bytes()
+    physical = hashlib.sha256(wire).hexdigest()
+    command = [
+        "repack-stream",
+        str(sidecar),
+        str(destination),
+        "weight",
+        "--expected-index-sha256",
+        digest,
+        "--max-stream-bytes",
+        str(len(wire)),
+        "--compression",
+        "zlib",
+    ]
+    _run([*command, "--stream-sha256", physical], wire + b"following record")
+    prior = destination.read_bytes()
+    with ArchiveReader(destination) as restored:
+        assert list(restored) == ["weight"]
+        assert restored["weight"].equal(values["weight"])
+    invalid = _run([*command, "--stream-sha256", "0" * 64], wire, check=False)
+    assert invalid.returncode == 1
+    assert b"Archive stream SHA-256" in invalid.stderr
+    assert destination.read_bytes() == prior
