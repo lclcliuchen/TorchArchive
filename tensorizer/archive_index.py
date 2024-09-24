@@ -11,6 +11,7 @@ from .archive import (
     ArchiveWriter,
     _archive_read_limits,
     _AtomicFile,
+    _binary_file_stat,
     _check_output_file,
     _decode_tensor_chunks,
     _hex_digest,
@@ -109,6 +110,20 @@ def _select_index_entries(entries, names):
     return selected
 
 
+def _check_repack_stream_output(source, index, destination):
+    if source is destination:
+        raise ValueError("Input and output must be separate streams")
+    source_info = _binary_file_stat(source)
+    output_info = _binary_file_stat(destination)
+    if (
+        source_info is not None
+        and output_info is not None
+        and os.path.samestat(source_info, output_info)
+    ):
+        raise ValueError("Input and output must be separate files")
+    _check_output_file(destination, index)
+
+
 def repack_archive_stream(
     stream,
     index,
@@ -126,8 +141,10 @@ def repack_archive_stream(
     """Repack selected tensors from one plaintext native frame without an input spool.
 
     The trusted index snapshot determines byte extents and supplies selected
-    tensor digests. The output follows the source's wire order and is published
-    after checking the matching stream trailer and the optional full digest.
+    tensor digests. Output follows the source's wire order. The reader checks
+    the source trailer and optional full digest before finalizing the output.
+    A blocking binary destination stays open and can contain partial bytes
+    after a failed input.
     """
     _, limit = _archive_read_limits(1, max_index_bytes)
     expected = _index_digest(expected_index_sha256)
@@ -143,9 +160,15 @@ def repack_archive_stream(
     if close_stream and not callable(getattr(stream, "close", None)):
         raise TypeError("An owned archive stream must support close")
     source = BlockingInput(stream, CHUNK_BYTES, "Archive")
-    index, destination = Path(index), Path(destination)
-    _separate_paths(index, destination)
-    _check_output_file(stream, destination)
+    index = Path(index)
+    if isinstance(destination, (str, os.PathLike)):
+        destination = Path(destination)
+        _separate_paths(index, destination)
+        _check_output_file(stream, destination)
+        write_archive = ArchiveWriter
+    else:
+        _check_repack_stream_output(stream, index, destination)
+        write_archive = ArchiveWriter.to_stream
     physical = hashlib.sha256() if full_digest is not None else None
 
     def read_exact(size, field):
@@ -176,7 +199,7 @@ def repack_archive_stream(
             raise ArchiveError("Native archive frame exceeds its byte limit")
         entries, metadata = decode_index(payload_index, offset)
         selected = _select_index_entries(entries, names)
-        with ArchiveWriter(
+        with write_archive(
             destination,
             compression=compression,
             state_metadata=metadata,
@@ -223,7 +246,8 @@ def repack_archive_stream(
                     "Archive stream SHA-256 does not match the expected digest"
                 )
             _check_index_source(snapshot, index, initial)
-            _separate_paths(index, destination)
-            _check_output_file(stream, destination)
+            if isinstance(destination, Path):
+                _separate_paths(index, destination)
+                _check_output_file(stream, destination)
             resources.close()
     return destination

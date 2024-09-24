@@ -238,3 +238,95 @@ def test_forward_repack_preflights_the_snapshot_and_preserves_output_on_bad_wire
         assert list(archive) == ["pick"] and archive["pick"].equal(
             torch.arange(101)
         )
+
+
+def test_repack_checked_native_stream_to_a_write_only_sink_without_temporary_files(
+    tmp_path,
+    monkeypatch,
+):
+    import io
+
+    from tensorizer import repack_archive_stream
+
+    native, snapshot = tmp_path / "source.tza", tmp_path / "index.bin"
+    state = {
+        "keep": torch.arange(20, dtype=torch.int16),
+        "other": torch.ones(600),
+    }
+    save_state_dict(state, native, compression="zlib")
+    sha = export_archive_index(native, snapshot)
+    payload = native.read_bytes()
+    next_record = b"other wire frame"
+
+    class Sink:
+        def __init__(self):
+            self.output = bytearray()
+
+        def write(self, data):
+            length = min(19, len(data))
+            self.output.extend(data[:length])
+            return length
+
+    def reject_temporary(*args, **kwargs):
+        pytest.fail("a forward-to-forward archive repack opened a staging file")
+
+    target = Sink()
+    source = io.BytesIO(payload + next_record)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "tensorizer.archive.tempfile.TemporaryFile", reject_temporary
+        )
+        patch.setattr(
+            "tensorizer.archive.tempfile.NamedTemporaryFile", reject_temporary
+        )
+        assert (
+            repack_archive_stream(
+                source,
+                snapshot,
+                target,
+                names="keep",
+                expected_index_sha256=sha,
+            )
+            is target
+        )
+    assert source.read() == next_record
+    with ArchiveReader.from_stream(
+        io.BytesIO(target.output), length=len(target.output)
+    ) as received:
+        assert list(received) == ["keep"]
+        assert received["keep"].equal(state["keep"])
+
+    broken = bytearray(payload)
+    broken[-1] ^= 1
+    interrupted = Sink()
+    with pytest.raises(IntegrityError, match="footer differs"):
+        repack_archive_stream(
+            io.BytesIO(broken),
+            snapshot,
+            interrupted,
+            names="keep",
+            expected_index_sha256=sha,
+        )
+    assert interrupted.output
+    with pytest.raises(ArchiveError):
+        ArchiveReader.from_stream(
+            io.BytesIO(interrupted.output), length=len(interrupted.output)
+        )
+
+
+def test_forward_repack_checks_input_and_index_file_aliases_in_stream_outputs(
+    tmp_path,
+):
+    from tensorizer import repack_archive_stream
+
+    path, snapshot = tmp_path / "archive.tza", tmp_path / "archive.index"
+    save_state_dict({"small": torch.ones(16)}, path)
+    digest = export_archive_index(path, snapshot)
+    prior = path.read_bytes()
+    with path.open("rb") as source, path.open("ab") as target:
+        with pytest.raises(ValueError, match="separate files"):
+            repack_archive_stream(
+                source, snapshot, target, expected_index_sha256=digest
+            )
+        assert source.tell() == 0
+    assert path.read_bytes() == prior
