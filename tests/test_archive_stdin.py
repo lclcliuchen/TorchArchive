@@ -316,3 +316,44 @@ def test_repack_stream_cli_uses_exported_index_and_verifies_one_frame(
     assert invalid.returncode == 1
     assert b"Archive stream SHA-256" in invalid.stderr
     assert destination.read_bytes() == prior
+
+
+def test_repack_stream_stdout_can_feed_an_independent_consumer(
+    archive, tmp_path
+):
+    import io
+
+    from tensorizer import ArchiveError
+
+    source, values = archive
+    index = tmp_path / "published.index"
+    anchor = (
+        _run(["export-archive-index", str(source), str(index)], b"")
+        .stdout.decode()
+        .strip()
+    )
+    command = [
+        "repack-stream",
+        str(index),
+        "-",
+        "weight",
+        "--expected-index-sha256",
+        anchor,
+    ]
+    upstream = source.read_bytes()
+    delivered = _run(command, upstream)
+    assert not delivered.stderr
+    with ArchiveReader.from_stream(
+        io.BytesIO(delivered.stdout), length=len(delivered.stdout)
+    ) as reader:
+        assert list(reader) == ["weight"]
+        assert reader["weight"].equal(values["weight"])
+
+    failed = _run(
+        command, upstream[:-1] + bytes([upstream[-1] ^ 1]), check=False
+    )
+    assert failed.returncode == 1 and b"footer differs" in failed.stderr
+    with pytest.raises(ArchiveError):
+        ArchiveReader.from_stream(
+            io.BytesIO(failed.stdout), length=len(failed.stdout)
+        )

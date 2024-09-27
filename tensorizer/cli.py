@@ -438,17 +438,21 @@ def _export_archive_index(args):
 def _repack_archive_stream(args):
     from .archive_index import repack_archive_stream
 
+    destination = None if args.destination == "-" else Path(args.destination)
+    output = sys.stdout.buffer if destination is None else destination
+    if destination is None and args.output_key_file is not None:
+        _check_output_file(output, args.output_key_file)
     repack_archive_stream(
         sys.stdin.buffer,
         args.index,
-        args.destination,
+        output,
         expected_index_sha256=args.expected_index_sha256,
         expected_archive_sha256=args.stream_sha256,
         max_archive_bytes=args.max_stream_bytes,
         max_index_bytes=args.max_index_bytes,
         names=args.names or None,
         compression=args.compression,
-        encryption_key=_key_file(args.output_key_file, output=args.destination),
+        encryption_key=_key_file(args.output_key_file, output=destination),
     )
 
 
@@ -1994,7 +1998,10 @@ def main(argv=None):
         help="repack one native frame from stdin using a trusted index",
     )
     repack_stream.add_argument("index", type=Path)
-    repack_stream.add_argument("destination", type=Path)
+    repack_stream.add_argument(
+        "destination",
+        help="native archive path or '-' for binary standard output",
+    )
     repack_stream.add_argument("names", nargs="*")
     repack_stream.add_argument("--expected-index-sha256", required=True)
     repack_stream.add_argument("--stream-sha256")
