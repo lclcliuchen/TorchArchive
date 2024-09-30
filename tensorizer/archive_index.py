@@ -5,9 +5,10 @@ import os
 from contextlib import ExitStack, closing
 from pathlib import Path
 
-from ._stream_region import BlockingInput
+from ._stream_region import BlockingInput, StreamRegion
 from .archive import (
     CHUNK_BYTES,
+    ArchiveReader,
     ArchiveWriter,
     _archive_read_limits,
     _AtomicFile,
@@ -46,6 +47,18 @@ def _check_index_source(file, path, initial):
         raise IntegrityError("Archive index input changed during verification")
 
 
+def _publish_index_snapshot(destination, trailer, check_source):
+    index, footer, offset, digest = trailer
+    decode_index(index, offset)
+    check_source()
+    with _AtomicFile(destination) as output:
+        _write(output.file, index)
+        _write(output.file, footer)
+        check_source()
+        output.commit()
+    return digest.hex()
+
+
 def export_archive_index(
     source,
     destination,
@@ -53,27 +66,61 @@ def export_archive_index(
     max_index_bytes=MAX_INDEX_BYTES,
     expected_index_sha256=None,
 ):
-    """Copy the checked trailer of a local plaintext archive and return its index SHA-256."""
+    """Copy the exact trailer of a plaintext path or open native archive reader."""
     _, limit = _archive_read_limits(1, max_index_bytes)
     trusted = _index_digest(expected_index_sha256)
-    source, destination = Path(source), Path(destination)
+    destination = Path(destination)
+    if isinstance(source, ArchiveReader):
+        with source._lock:
+            file = source._file
+            if file.closed:
+                raise ValueError("Archive reader is closed")
+            if source._encrypted:
+                raise ArchiveError(
+                    "Index trailer export requires a plaintext native archive"
+                )
+            pin = _index_digest(source.index_sha256)
+            if trusted is not None and pin != trusted:
+                raise IntegrityError(
+                    "Archive index does not match its trusted SHA-256"
+                )
+            local = file.source if isinstance(file, StreamRegion) else file
+            initial = _binary_file_stat(local)
+
+            def check_source():
+                if initial is not None and _revision(
+                    _binary_file_stat(local)
+                ) != _revision(initial):
+                    raise IntegrityError(
+                        "Archive index input changed during verification"
+                    )
+                _check_output_file(local, destination)
+
+            check_source()
+            position = file.tell()
+            try:
+                trailer = _read_index_trailer(
+                    file, max_index_bytes=limit, expected_digest=pin
+                )
+            finally:
+                file.seek(position)
+            return _publish_index_snapshot(destination, trailer, check_source)
+
+    source = Path(source)
     _separate_paths(source, destination)
     file, initial = _regular_file(
         source.resolve(strict=True), label="Archive indexes"
     )
+
+    def check_source():
+        _check_index_source(file, source, initial)
+        _separate_paths(source, destination)
+
     with file:
-        index, footer, offset, digest = _read_index_trailer(
+        trailer = _read_index_trailer(
             file, max_index_bytes=limit, expected_digest=trusted
         )
-        decode_index(index, offset)
-        _check_index_source(file, source, initial)
-        with _AtomicFile(destination) as output:
-            _write(output.file, index)
-            _write(output.file, footer)
-            _check_index_source(file, source, initial)
-            _separate_paths(source, destination)
-            output.commit()
-    return digest.hex()
+        return _publish_index_snapshot(destination, trailer, check_source)
 
 
 def _read_index_snapshot(file, limit, expected):

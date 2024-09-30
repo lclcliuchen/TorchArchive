@@ -1477,3 +1477,43 @@ def test_one_pass_safetensors_stream_verifies_remote_payload_in_a_single_range(
     values = official.load(target.getvalue())
     assert set(values) == {"a", "b", "empty"}
     assert all(values[name].equal(state[name]) for name in values)
+
+
+def test_export_archive_index_uses_pinned_remote_metadata_ranges_without_payload_reads(
+    tmp_path, endpoint
+):
+    from tensorizer import export_archive_index
+
+    source, destination = (
+        tmp_path / "source-index.tza",
+        tmp_path / "remote.index",
+    )
+    save_state_dict(
+        {"large": torch.arange(1 << 18, dtype=torch.float32)}, source
+    )
+    wire = source.read_bytes()
+    endpoint.archive = wire
+    _, index_start, length, _ = FOOTER.unpack_from(
+        wire, len(wire) - FOOTER.size
+    )
+    with ArchiveReader(endpoint.url, http=True) as reader:
+        at_open = reader._file.tell()
+        trusted = reader.index_sha256
+        endpoint.requests.clear()
+        assert (
+            export_archive_index(
+                reader, destination, expected_index_sha256=trusted
+            )
+            == trusted
+        )
+        assert reader._file.tell() == at_open
+        assert destination.read_bytes() == wire[index_start:]
+        assert [request[:3] for request in endpoint.requests] == [
+            (0, HEADER.size - 1, endpoint.etag),
+            (len(wire) - FOOTER.size, len(wire) - 1, endpoint.etag),
+            (index_start, index_start + length - 1, endpoint.etag),
+        ]
+        endpoint.etag = '"replaced-endpoint"'
+        with pytest.raises(IntegrityError, match="changed"):
+            export_archive_index(reader, destination)
+        assert destination.read_bytes() == wire[index_start:]
