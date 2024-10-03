@@ -425,14 +425,28 @@ def _export_rows(args, select):
 def _export_archive_index(args):
     from .archive_index import export_archive_index
 
-    print(
-        export_archive_index(
-            args.source,
-            args.destination,
-            expected_index_sha256=args.expected_index_sha256,
-            max_index_bytes=args.max_index_bytes,
-        )
-    )
+    source = args.source
+    options = {
+        "expected_index_sha256": args.expected_index_sha256,
+        "max_index_bytes": args.max_index_bytes,
+    }
+    with ExitStack() as resources:
+        if args.http or args.s3 or args.redis:
+            source = resources.enter_context(
+                ArchiveReader(
+                    source,
+                    http=args.http,
+                    s3=args.s3,
+                    redis=args.redis,
+                    timeout=args.timeout,
+                    max_range_retries=args.max_range_retries,
+                    **options,
+                )
+            )
+        elif args.max_range_retries:
+            raise ValueError("Range retries require an HTTP or S3 archive")
+        digest = export_archive_index(source, args.destination, **options)
+    print(digest)
 
 
 def _repack_archive_stream(args):
@@ -476,9 +490,12 @@ def _repack(args):
     )
 
 
-def _archive_input(parser, name="archive", *, supports_redis=True):
+def _archive_input(
+    parser, name="archive", *, supports_redis=True, supports_key=True
+):
     parser.add_argument(name)
-    _key_option(parser)
+    if supports_key:
+        _key_option(parser)
     transport = parser.add_mutually_exclusive_group()
     transport.add_argument(
         "--http",
@@ -1985,7 +2002,8 @@ def main(argv=None):
         "export-archive-index",
         help="copy a native archive index and footer and print its SHA-256",
     )
-    export_index.add_argument("source", type=Path)
+    _archive_input(export_index, "source", supports_key=False)
+    _range_retry_option(export_index)
     export_index.add_argument("destination", type=Path)
     export_index.add_argument("--expected-index-sha256")
     export_index.add_argument(

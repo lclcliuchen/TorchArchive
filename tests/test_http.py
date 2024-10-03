@@ -1517,3 +1517,32 @@ def test_export_archive_index_uses_pinned_remote_metadata_ranges_without_payload
         with pytest.raises(IntegrityError, match="changed"):
             export_archive_index(reader, destination)
         assert destination.read_bytes() == wire[index_start:]
+
+
+def test_export_archive_index_cli_uses_a_trusted_remote_revision(
+    tmp_path, endpoint, capsys
+):
+    destination = tmp_path / "cached.index"
+    with ArchiveReader(endpoint.url, http=True) as archive:
+        pin = archive.index_sha256
+        payload = archive.info("weight")
+    endpoint.requests.clear()
+    command = [
+        "export-archive-index",
+        endpoint.url,
+        str(destination),
+        "--http",
+        "--max-range-retries",
+        "1",
+        "--expected-index-sha256",
+    ]
+    main([*command, pin])
+    expected = destination.read_bytes()
+    assert capsys.readouterr().out.strip() == pin
+    assert all(
+        end < payload.offset or start >= payload.offset + payload.stored_nbytes
+        for start, end, *_ in endpoint.requests
+    )
+    with pytest.raises(SystemExit, match="1"):
+        main([*command, "0" * 64])
+    assert destination.read_bytes() == expected
