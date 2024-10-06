@@ -116,6 +116,38 @@ tensorizer repack https://storage.example/model.tza selected.tza weight bias \
   --http --expected-index-sha256 "$INDEX_SHA256" --compression zlib
 ```
 
+### Repack a native checkpoint from a pipe
+
+Create a snapshot of the exact index and footer from a trusted plaintext
+archive. Keep the printed index SHA-256 with the checkpoint revision.
+
+```sh
+INDEX_SHA256="$(tensorizer export-archive-index model.tza model.index)"
+cat model.tza | tensorizer repack-stream model.index selected.tza weight bias \
+  --expected-index-sha256 "$INDEX_SHA256"
+```
+
+The index gives the size and layout of one complete frame. The reader
+consumes the frame in bounded blocks, verifies every selected tensor's
+digest, and compares the incoming trailer with the snapshot before
+completing the new archive. It preserves module metadata and emits selected
+tensors in their original wire order. Unselected bytes pass through the input
+and need no scratch file. Use `--stream-sha256` to check all physical bytes
+and `--max-stream-bytes` to set an additional size limit.
+
+`export-archive-index` accepts `--http` or `--s3` and reads the pinned
+index directly from an archive endpoint. Python callers can pass an open
+`ArchiveReader` to `export_archive_index` and a binary stream to
+`repack_archive_stream`. Use `-` as the repack destination to write binary
+output to another pipe. A downstream consumer can check an independently
+trusted output digest or wait for a successful producer status before
+accepting the frame. With a file destination, failed verification preserves
+the previous archive.
+
+The [forward selection example](../examples/streamed_checkpoint_selection.py)
+writes a selected frame and checks that the next application record is
+still readable on the original pipe.
+
 ### Compose a checkpoint and rename tensor keys
 
 Use `compose_archive` to copy selected tensors from open native archives or

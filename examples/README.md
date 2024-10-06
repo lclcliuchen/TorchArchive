@@ -248,3 +248,13 @@ The example builds official Safetensors files, fingerprints the known
 checkpoint, and maps selected values from a one-file
 checkpoint and a partial Hugging Face cache. It compares CPU predictions
 and checks that mapped writes leave the original checkpoint bytes intact.
+
+## Select weights from a native checkpoint pipe
+
+```sh
+python examples/streamed_checkpoint_selection.py
+```
+
+The example anchors an index snapshot and uses it to repack one verified
+tensor directly from a binary pipe. It checks the output tensor and reads
+the next application record from the same input.
