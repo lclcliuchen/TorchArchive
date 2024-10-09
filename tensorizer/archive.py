@@ -204,6 +204,28 @@ def _decode_tensor_chunks(info, stored, size):
         ) from error
 
 
+def _checked_tensor_chunks(info, chunks, *, verify=True):
+    digest = hashlib.sha256() if verify else None
+    received = 0
+    for chunk in chunks:
+        received += len(chunk)
+        if received > info.nbytes:
+            raise ArchiveError(
+                f"Decoded tensor {info.name!r} exceeds its declared length"
+            )
+        if digest is not None:
+            digest.update(chunk)
+        yield chunk
+    if received != info.nbytes:
+        raise ArchiveError(
+            f"Decoded tensor {info.name!r} does not match its declared length"
+        )
+    if digest is not None and digest.hexdigest() != info.sha256:
+        raise IntegrityError(
+            f"Tensor {info.name!r} SHA-256 verification failed"
+        )
+
+
 def _write(file, data):
     if file.write(data) != len(data):
         raise OSError("Short write while saving Tensorizer archive")
@@ -1181,23 +1203,9 @@ class ArchiveReader(Mapping):
 
     def _iter_payload(self, name, size, verify, read_at):
         info = self.info(name)
-        digest = hashlib.sha256() if verify else None
-        received = 0
-        for chunk in self._decoded_chunks(info, size, read_at):
-            received += len(chunk)
-            if received > info.nbytes:
-                raise ArchiveError(
-                    f"Decoded tensor {name!r} exceeds its declared length"
-                )
-            if digest is not None:
-                digest.update(chunk)
-            yield chunk
-        if received != info.nbytes:
-            raise ArchiveError(
-                f"Decoded tensor {name!r} does not match its declared length"
-            )
-        if digest is not None and digest.hexdigest() != info.sha256:
-            raise IntegrityError(f"Tensor {name!r} SHA-256 verification failed")
+        yield from _checked_tensor_chunks(
+            info, self._decoded_chunks(info, size, read_at), verify=verify
+        )
 
     def _check_materialization_limit(self, info):
         _check_materialization_limit(info, self._max_tensor_bytes)

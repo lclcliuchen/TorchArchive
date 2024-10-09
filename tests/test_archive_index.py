@@ -330,3 +330,53 @@ def test_forward_repack_checks_input_and_index_file_aliases_in_stream_outputs(
             )
         assert source.tell() == 0
     assert path.read_bytes() == prior
+
+
+def test_verify_selected_forward_frame_checks_payloads_and_keeps_the_framing_boundary(
+    tmp_path, monkeypatch
+):
+    import io
+
+    from tensorizer import verify_archive_stream
+
+    path, snapshot = tmp_path / "model.tza", tmp_path / "model.index"
+    save_state_dict({"part": torch.arange(17), "skip": torch.ones(127)}, path)
+    expected = export_archive_index(path, snapshot)
+    wire = path.read_bytes()
+    marker = b"following archive"
+    readable = io.BytesIO(wire + marker)
+
+    def unexpected_scratch(*args, **kwargs):
+        pytest.fail("archive verification started an input or output spool")
+
+    monkeypatch.setattr(
+        "tensorizer.archive.tempfile.TemporaryFile", unexpected_scratch
+    )
+    monkeypatch.setattr(
+        "tensorizer.archive.tempfile.NamedTemporaryFile", unexpected_scratch
+    )
+    result = verify_archive_stream(
+        readable,
+        snapshot,
+        names="part",
+        expected_index_sha256=expected,
+        expected_archive_sha256=hashlib.sha256(wire).hexdigest(),
+    )
+    assert result == 1 and readable.read() == marker
+
+    with ArchiveReader(path) as reader:
+        index = reader.info("skip").offset + 1
+    damaged = wire[:index] + bytes([wire[index] ^ 1]) + wire[index + 1 :]
+    assert (
+        verify_archive_stream(
+            io.BytesIO(damaged),
+            snapshot,
+            names="part",
+            expected_index_sha256=expected,
+        )
+        == 1
+    )
+    with pytest.raises(IntegrityError, match="skip.*SHA-256"):
+        verify_archive_stream(
+            io.BytesIO(damaged), snapshot, expected_index_sha256=expected
+        )
