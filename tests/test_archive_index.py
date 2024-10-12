@@ -380,3 +380,104 @@ def test_verify_selected_forward_frame_checks_payloads_and_keeps_the_framing_bou
         verify_archive_stream(
             io.BytesIO(damaged), snapshot, expected_index_sha256=expected
         )
+
+
+@pytest.mark.parametrize("codec", ["raw", "zlib"])
+def test_native_stream_exports_safetensors_directly_without_spooling(
+    tmp_path, monkeypatch, codec
+):
+    import io
+
+    safe = pytest.importorskip("safetensors.torch")
+    from tensorizer import export_safetensors_from_archive_stream
+
+    native, snapshot = tmp_path / "native.tza", tmp_path / "known.index"
+    values = {
+        "first": torch.arange((1 << 18) + 11, dtype=torch.float32),
+        "following": torch.arange(64, dtype=torch.bfloat16),
+        "skipped": torch.ones(1 << 20, dtype=torch.uint8),
+    }
+    save_state_dict(values, native, compression=codec)
+    expected = export_archive_index(native, snapshot)
+    wire = native.read_bytes()
+    stream = io.BytesIO(wire + b"following frame")
+    output = io.BytesIO()
+
+    def reject_spool(*args, **kwargs):
+        pytest.fail("forward Safetensors stream staged either frame")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("tensorizer.archive.tempfile.TemporaryFile", reject_spool)
+        patch.setattr(
+            "tensorizer.archive.tempfile.NamedTemporaryFile", reject_spool
+        )
+        size = export_safetensors_from_archive_stream(
+            stream,
+            snapshot,
+            output,
+            expected_index_sha256=expected,
+            names=("following", "first"),
+            expected_archive_sha256=hashlib.sha256(wire).hexdigest(),
+            max_archive_bytes=len(wire),
+            metadata={"source": "roundtrip"},
+        )
+    assert size == len(output.getvalue())
+    assert stream.read() == b"following frame"
+    tensors = safe.load(output.getvalue())
+    assert tensors.keys() == {"first", "following"}
+    assert tensors["first"].equal(values["first"])
+    assert tensors["following"].equal(values["following"])
+
+
+def test_forward_safetensors_holds_last_block_until_native_trailer_checks(
+    tmp_path,
+):
+    import io
+
+    official = pytest.importorskip("safetensors.torch")
+    safe = pytest.importorskip("safetensors")
+    from tensorizer import export_safetensors_from_archive_stream
+
+    native, snapshot, dest = (
+        tmp_path / name
+        for name in ("source.tza", "known.index", "target.safetensors")
+    )
+    checkpoint = {
+        "selected": torch.arange((1 << 20) + 31, dtype=torch.uint8),
+        "unselected": torch.ones(24),
+    }
+    save_state_dict(checkpoint, native)
+    expected = export_archive_index(native, snapshot)
+    wire = native.read_bytes()
+    options = {"names": "selected", "expected_index_sha256": expected}
+    export_safetensors_from_archive_stream(
+        io.BytesIO(wire), snapshot, dest, **options
+    )
+    valid = dest.read_bytes()
+    assert official.load(valid)["selected"].equal(checkpoint["selected"])
+
+    bad_footer = wire[:-1] + bytes([wire[-1] ^ 1])
+    target = io.BytesIO()
+    with pytest.raises(IntegrityError, match="footer differs"):
+        export_safetensors_from_archive_stream(
+            io.BytesIO(bad_footer), snapshot, target, **options
+        )
+    assert target.getvalue() == valid[:-31]
+    with pytest.raises(safe.SafetensorError):
+        official.load(target.getvalue())
+    with pytest.raises(IntegrityError, match="footer differs"):
+        export_safetensors_from_archive_stream(
+            io.BytesIO(bad_footer), snapshot, dest, **options
+        )
+    assert dest.read_bytes() == valid
+
+    empty = io.BytesIO()
+    with pytest.raises(IntegrityError, match="footer differs"):
+        export_safetensors_from_archive_stream(
+            io.BytesIO(bad_footer),
+            snapshot,
+            empty,
+            names=(),
+            expected_index_sha256=expected,
+        )
+    assert not empty.getvalue()

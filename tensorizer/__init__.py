@@ -58,6 +58,7 @@ from .safetensors_index import (
 )
 from .safetensors_io import (
     export_safetensors,
+    export_safetensors_from_archive_stream,
     export_safetensors_stream,
     fingerprint_safetensors,
     import_safetensors,
@@ -143,6 +144,7 @@ __all__ = [
     "export_legacy_archive",
     "export_archive_index",
     "export_safetensors",
+    "export_safetensors_from_archive_stream",
     "export_safetensors_index",
     "export_safetensors_stream",
     "fingerprint_safetensors",

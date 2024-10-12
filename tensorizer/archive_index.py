@@ -158,7 +158,7 @@ def _select_index_entries(entries, names):
     return selected
 
 
-def _check_repack_stream_output(source, index, destination):
+def _check_forward_output_stream(source, index, destination):
     if source is destination:
         raise ValueError("Input and output must be separate streams")
     source_info = _binary_file_stat(source)
@@ -313,7 +313,7 @@ def repack_archive_stream(
         _check_output_file(stream, destination)
         write_archive = ArchiveWriter
     else:
-        _check_repack_stream_output(stream, index, destination)
+        _check_forward_output_stream(stream, index, destination)
         write_archive = ArchiveWriter.to_stream
     with ExitStack() as inputs:
         archive = inputs.enter_context(

@@ -20,12 +20,15 @@ from .archive import (
     _AtomicFile,
     _binary_file_stat,
     _check_output_file,
+    _checked_tensor_chunks,
     _hex_digest,
     _positive_integer,
     _separate_paths,
     _write,
 )
+from .archive_index import _check_forward_output_stream, _open_archive_frame
 from .format import (
+    MAX_INDEX_BYTES,
     MAX_OFFSET,
     ArchiveError,
     IntegrityError,
@@ -488,6 +491,11 @@ def _hold_final_chunk(chunks):
         yield previous
 
 
+def _write_safetensors_header(file, header):
+    _write(file, _HEADER_BYTES.pack(len(header)))
+    _write(file, header)
+
+
 def _write_checkpoint(
     file,
     reader,
@@ -498,8 +506,7 @@ def _write_checkpoint(
     check_cancel=None,
     hold_final_chunk=False,
 ):
-    _write(file, _HEADER_BYTES.pack(len(header)))
-    _write(file, header)
+    _write_safetensors_header(file, header)
 
     def write_payload(name):
         with closing(
@@ -938,4 +945,101 @@ def export_safetensors_stream(
             _HEADER_BYTES.size
             + len(header)
             + sum(reader.info(name).nbytes for name in selected)
+        )
+
+
+def _write_forward_safetensors(file, archive, selected, header, complete):
+    data_names = [
+        name
+        for name in archive
+        if name in selected and archive.info(name).nbytes
+    ]
+    last_name = data_names[-1] if data_names else None
+    if last_name is not None:
+        _write_safetensors_header(file, header)
+    tail = None
+
+    def write_values(info, decoded):
+        nonlocal tail
+        remaining = info.nbytes
+        for chunk in _checked_tensor_chunks(info, decoded):
+            remaining -= len(chunk)
+            if info.name == last_name and not remaining:
+                tail = bytes(chunk)
+            else:
+                _write(file, chunk)
+
+    archive.visit_tensors(selected, write_values)
+    complete()
+    if tail is None:
+        _write_safetensors_header(file, header)
+    else:
+        _write(file, tail)
+
+
+def export_safetensors_from_archive_stream(
+    source,
+    index,
+    destination,
+    *,
+    expected_index_sha256,
+    names=None,
+    metadata=None,
+    max_archive_bytes=None,
+    max_index_bytes=MAX_INDEX_BYTES,
+    expected_archive_sha256=None,
+    close_stream=False,
+):
+    """Convert selected tensors from a pinned native stream into Safetensors.
+
+    File destinations are published atomically. A binary output stays open,
+    receives an incomplete frame on verification failure, and returns the
+    byte count on success. The input is consumed through its matching footer.
+    """
+    index = Path(index)
+    if isinstance(destination, (str, os.PathLike)):
+        destination = Path(destination)
+        _separate_paths(index, destination)
+        _check_output_file(source, destination)
+    else:
+        _check_forward_output_stream(source, index, destination)
+        output = BlockingOutput(destination, "Safetensors")
+
+    with ExitStack() as inputs:
+        archive = inputs.enter_context(
+            _open_archive_frame(
+                source,
+                index,
+                expected_index_sha256=expected_index_sha256,
+                max_archive_bytes=max_archive_bytes,
+                max_index_bytes=max_index_bytes,
+                expected_archive_sha256=expected_archive_sha256,
+                close_stream=close_stream,
+            )
+        )
+        chosen, output_metadata = _export_selection(archive, names, metadata)
+        selected = set(chosen)
+        ordered = tuple(name for name in archive if name in selected)
+        header = _output_header(archive, ordered, output_metadata)
+
+        def complete():
+            if isinstance(destination, Path):
+                _separate_paths(index, destination)
+                _check_output_file(source, destination)
+            inputs.close()
+
+        if isinstance(destination, Path):
+            with _AtomicFile(destination) as staged:
+                _write_forward_safetensors(
+                    staged.file, archive, selected, header, complete
+                )
+                staged.commit()
+            return destination
+
+        _write_forward_safetensors(output, archive, selected, header, complete)
+        output.flush()
+        return (
+            _HEADER_BYTES.size
+            + len(header)
+            + sum(archive.info(name).nbytes for name in ordered)
         )
