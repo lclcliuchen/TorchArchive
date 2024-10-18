@@ -147,6 +147,41 @@ def restore(package, archive):
     return local
 
 
+def cached_steps(model, tokenizer):
+    # Use fresh prompts of different lengths to exercise masking, position
+    # updates and two consecutive cache extensions after restoration.
+    prompts = ["red and green", "blue and purple make", "yellow"]
+    batch = tokenizer(
+        prompts,
+        padding=True,
+        padding_side="left",
+        return_tensors="pt",
+        return_token_type_ids=False,
+    )
+    ids, mask = batch.input_ids, batch.attention_mask
+    assert (mask[:, -1] == 1).all() and not mask[:, 0].all()
+    assert not (ids == tokenizer.unk_token_id).any()
+    predictions = []
+    result = model(input_ids=ids, attention_mask=mask, use_cache=True)
+    for _ in range(2):
+        token = result.logits[:, -1].argmax(-1, keepdim=True)
+        ids = torch.cat((ids, token), dim=1)
+        mask = torch.cat((mask, torch.ones_like(token)), dim=1)
+        result = model(
+            input_ids=token,
+            attention_mask=mask,
+            past_key_values=result.past_key_values,
+            use_cache=True,
+        )
+        assert result.past_key_values.get_seq_length() == ids.shape[1]
+        full = model(input_ids=ids, attention_mask=mask, use_cache=False)
+        torch.testing.assert_close(
+            result.logits[:, -1], full.logits[:, -1], rtol=1e-5, atol=1e-6
+        )
+        predictions.append(result.logits[:, -1])
+    return ids, torch.stack(predictions)
+
+
 @torch.inference_mode()
 def verify(model, tokenizer, package, local):
     decoder = AutoModelForCausalLM.from_pretrained(
@@ -161,6 +196,7 @@ def verify(model, tokenizer, package, local):
     assert torch.equal(ids, encode(tokenizer))
     assert not (ids == loaded.unk_token_id).any()
     expected = model(input_ids=ids).logits
+    completed, cached = cached_steps(model, tokenizer)
     for candidate in (decoder, local):
         assert (
             candidate.get_output_embeddings().weight
@@ -168,6 +204,9 @@ def verify(model, tokenizer, package, local):
         )
         actual = candidate(input_ids=ids).logits
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        returned, scores = cached_steps(candidate, loaded)
+        assert torch.equal(completed, returned)
+        torch.testing.assert_close(scores, cached, rtol=0, atol=0)
     outputs = loaded.convert_ids_to_tokens(expected[:, -1].argmax(-1).tolist())
     return {
         "next_words": dict(zip(PROMPTS, outputs, strict=True)),
@@ -175,6 +214,12 @@ def verify(model, tokenizer, package, local):
         "logits_per_decoder": expected.numel(),
         "logits_sha256": hashlib.sha256(expected.numpy().tobytes()).hexdigest(),
         "token_ids_equal": True,
+        "cache_steps": cached.shape[0],
+        "cache_prompts": cached.shape[1],
+        "cached_logits_per_decoder": cached.numel(),
+        "cached_logits_sha256": hashlib.sha256(
+            cached.numpy().tobytes()
+        ).hexdigest(),
         "embedding_tie_preserved": True,
         "inference_matches": True,
     }
