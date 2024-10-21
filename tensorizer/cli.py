@@ -231,10 +231,44 @@ def _list(args):
             )
 
 
+def _forward_input_options(args):
+    if (
+        args.archive != "-"
+        or args.http
+        or args.s3
+        or args.redis
+        or args.max_range_retries
+        or args.key_file is not None
+    ):
+        raise ValueError(
+            "--index-file requires a plaintext native archive on standard input"
+        )
+    if args.spool_dir is not None:
+        raise ValueError(
+            "--index-file reads directly without using --spool-dir"
+        )
+    if getattr(args, "prefetch_workers", 1) != 1:
+        raise ValueError("Index-guided input uses one sequential reader")
+    return {
+        "length": args.stream_bytes,
+        "max_archive_bytes": args.max_stream_bytes,
+        "expected_index_sha256": args.expected_index_sha256,
+        "expected_archive_sha256": args.stream_sha256,
+        "names": args.names or None,
+    }
+
+
 def _verify(args):
-    with _reader(args) as reader:
-        reader.verify(args.names or None)
-        count = len(args.names) if args.names else len(reader)
+    if args.index_file is not None:
+        from .archive_index import verify_archive_stream
+
+        count = verify_archive_stream(
+            sys.stdin.buffer, args.index_file, **_forward_input_options(args)
+        )
+    else:
+        with _reader(args) as reader:
+            reader.verify(args.names or None)
+            count = len(args.names) if args.names else len(reader)
     print(f"Verified {count} tensor(s)")
 
 
@@ -462,6 +496,7 @@ def _repack_archive_stream(args):
         output,
         expected_index_sha256=args.expected_index_sha256,
         expected_archive_sha256=args.stream_sha256,
+        length=args.stream_bytes,
         max_archive_bytes=args.max_stream_bytes,
         max_index_bytes=args.max_index_bytes,
         names=args.names or None,
@@ -882,7 +917,25 @@ def _export_native_safetensors(args, export, output, **options):
 
 
 def _export_safetensors(args):
-    from .safetensors_io import export_safetensors, export_safetensors_stream
+    from .safetensors_io import (
+        export_safetensors,
+        export_safetensors_from_archive_stream,
+        export_safetensors_stream,
+    )
+
+    if args.index_file is not None:
+        output = (
+            sys.stdout.buffer
+            if args.destination == "-"
+            else Path(args.destination)
+        )
+        export_safetensors_from_archive_stream(
+            sys.stdin.buffer,
+            args.index_file,
+            output,
+            **_forward_input_options(args),
+        )
+        return
 
     options = {}
     if args.single_pass:
@@ -1536,6 +1589,11 @@ def main(argv=None):
     )
     _range_retry_option(safe_export)
     _archive_stream_options(safe_export)
+    safe_export.add_argument(
+        "--index-file",
+        type=Path,
+        help="trusted native index snapshot for a plaintext stdin frame",
+    )
     safe_export.set_defaults(run=_export_safetensors)
 
     index_import = commands.add_parser(
@@ -1849,6 +1907,11 @@ def main(argv=None):
     _archive_input(verify)
     _prefetch_option(verify)
     verify.add_argument("names", nargs="*")
+    verify.add_argument(
+        "--index-file",
+        type=Path,
+        help="trusted native index snapshot for a plaintext stdin frame",
+    )
     verify.set_defaults(run=_verify)
 
     unpack = commands.add_parser(
@@ -2023,6 +2086,7 @@ def main(argv=None):
     repack_stream.add_argument("names", nargs="*")
     repack_stream.add_argument("--expected-index-sha256", required=True)
     repack_stream.add_argument("--stream-sha256")
+    repack_stream.add_argument("--stream-bytes", type=int)
     repack_stream.add_argument("--max-stream-bytes", type=int)
     repack_stream.add_argument(
         "--max-index-bytes", type=int, default=MAX_INDEX_BYTES

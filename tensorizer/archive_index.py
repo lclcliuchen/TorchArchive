@@ -251,6 +251,7 @@ def _open_archive_frame(
     max_index_bytes,
     expected_archive_sha256,
     close_stream,
+    length=None,
 ):
     _, limit = _archive_read_limits(1, max_index_bytes)
     expected = _index_digest(expected_index_sha256)
@@ -261,6 +262,8 @@ def _open_archive_frame(
         max_archive_bytes = _integer(
             max_archive_bytes, "Archive stream byte limit"
         )
+    if length is not None:
+        length = _integer(length, "Archive stream length")
     if not isinstance(close_stream, bool):
         raise TypeError("close_stream must be a boolean")
     if close_stream and not callable(getattr(stream, "close", None)):
@@ -277,6 +280,10 @@ def _open_archive_frame(
             snapshot, limit, expected
         )
         frame_size = offset + len(payload_index) + len(footer)
+        if length is not None and frame_size != length:
+            raise ArchiveError(
+                "Native archive frame does not match the expected length"
+            )
         if max_archive_bytes is not None and frame_size > max_archive_bytes:
             raise ArchiveError("Native archive frame exceeds its byte limit")
         entries, metadata = decode_index(payload_index, offset)
@@ -295,6 +302,7 @@ def repack_archive_stream(
     names=None,
     compression="raw",
     encryption_key=None,
+    length=None,
     max_archive_bytes=None,
     max_index_bytes=MAX_INDEX_BYTES,
     expected_archive_sha256=None,
@@ -322,6 +330,7 @@ def repack_archive_stream(
                 index,
                 expected_index_sha256=expected_index_sha256,
                 max_archive_bytes=max_archive_bytes,
+                length=length,
                 max_index_bytes=max_index_bytes,
                 expected_archive_sha256=expected_archive_sha256,
                 close_stream=close_stream,
@@ -358,6 +367,7 @@ def verify_archive_stream(
     *,
     expected_index_sha256,
     names=None,
+    length=None,
     max_archive_bytes=None,
     max_index_bytes=MAX_INDEX_BYTES,
     expected_archive_sha256=None,
@@ -374,6 +384,7 @@ def verify_archive_stream(
         Path(index),
         expected_index_sha256=expected_index_sha256,
         max_archive_bytes=max_archive_bytes,
+        length=length,
         max_index_bytes=max_index_bytes,
         expected_archive_sha256=expected_archive_sha256,
         close_stream=close_stream,

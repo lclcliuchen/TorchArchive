@@ -357,3 +357,58 @@ def test_repack_stream_stdout_can_feed_an_independent_consumer(
         ArchiveReader.from_stream(
             io.BytesIO(failed.stdout), length=len(failed.stdout)
         )
+
+
+def test_cli_export_and_verify_plaintext_stdin_from_a_trusted_native_index(
+    archive, tmp_path
+):
+    safe = pytest.importorskip("safetensors.torch")
+    source, expected = archive
+    snapshot = tmp_path / "source.index"
+    index = (
+        _run(["export-archive-index", str(source), str(snapshot)], b"")
+        .stdout.decode()
+        .strip()
+    )
+    wire = source.read_bytes()
+    options = [
+        "--index-file",
+        str(snapshot),
+        "--expected-index-sha256",
+        index,
+        "--stream-sha256",
+        hashlib.sha256(wire).hexdigest(),
+    ]
+    result = _run(["verify", "-", "weight", *options], wire)
+    assert result.stdout == b"Verified 1 tensor(s)\n"
+    output = _run(
+        [
+            "export-safetensors",
+            "-",
+            "-",
+            "weight",
+            *options,
+            "--stream-bytes",
+            str(len(wire)),
+        ],
+        wire + b"next",
+    )
+    assert safe.load(output.stdout)["weight"].equal(expected["weight"])
+
+    target = tmp_path / "preserved.safetensors"
+    target.write_bytes(output.stdout)
+    rejected = _run(
+        [
+            "export-safetensors",
+            "-",
+            str(target),
+            "weight",
+            *options,
+            "--stream-bytes",
+            str(len(wire) - 1),
+        ],
+        wire,
+        check=False,
+    )
+    assert rejected.returncode == 1 and b"expected length" in rejected.stderr
+    assert target.read_bytes() == output.stdout
