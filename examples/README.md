@@ -73,6 +73,34 @@ the official Safetensors library. It also imports the index back to a native
 archive, compares both forward passes, and checks that an invalid index leaves
 the existing destination intact.
 
+## Reopen an offline Transformers model and tokenizer
+
+Install `transformers`, `tokenizers`, and `safetensors`. The example has been
+run with Transformers 4.57.6 and Tokenizers 0.22.2.
+
+```sh
+HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false HF_HUB_DISABLE_PROGRESS_BARS=1 \
+  python examples/local_transformers_exchange.py
+```
+
+The script trains a small Llama decoder and builds a local vocabulary. It
+imports the sharded weights into a compressed native archive, exports a new
+Safetensors shard layout, and reopens the model and tokenizer after removing
+the temporary source tree. It checks tensor digests, shared embedding
+identity, predictions, and masked incremental decoding with a KV cache.
+
+## Measure HTTP row page sizes
+
+```sh
+python examples/benchmark_row_page_sizes.py --page-bytes 4096 16384 65536 262144
+```
+
+The example serves the same raw embedding over loopback HTTP and checks each
+contiguous or sparse read against its original NumPy values, including
+duplicate rows. It reports snapshot size, exact verified response bytes,
+actual requests, and a complete verification for comparison. The timing
+samples describe the loopback run.
+
 ## Comparison with the pinned upstream examples
 
 The [upstream examples at the reference revision](https://github.com/coreweave/tensorizer/tree/27ecd6d44e7cad112070ce8ab2660a48213a63f0/examples) cover cloud-hosted models, encryption, interoperability, and benchmarking. The examples here use generated CPU data for direct execution.
@@ -84,9 +112,9 @@ The [upstream examples at the reference revision](https://github.com/coreweave/t
 | `deserialize.py` | Configure loading, integrity checks, and inference timing | `model_round_trip.py` checks rollback and reports CPU save and restore time, and `measure_lazy_checkpoint.py` measures selected HTTP reads |
 | `encryption.py` | Round-trip protected model weights | `encrypted_checkpoint.py` checks the protected weights against the original |
 | `encrypt_existing.py` | Change encryption of existing checkpoints | `encrypted_checkpoint.py` rotates the key and checks wrong-key recovery |
-| `hf_serialization.py` | Move model, configuration, and tokenizer components between formats | `safetensors_model_exchange.py` exchanges local configuration and sharded tensor weights |
+| `hf_serialization.py` | Move model, configuration, and tokenizer components between formats | `local_transformers_exchange.py` reopens the model and a local tokenizer across two shard layouts |
 | `benchmark` | Compare serialization and deserialization of model formats in Kubernetes | `safetensors_model_exchange.py` records matched-model file sizes and `model_round_trip.py` measures a small CPU run |
-| `benchmark_buffer_size` | Measure transport behavior under different buffer sizes | `measure_lazy_checkpoint.py` reports actual HTTP response bytes, request counts, and the largest bounded response |
+| `benchmark_buffer_size` | Measure transport behavior under different buffer sizes | `benchmark_row_page_sizes.py` compares verified page sizes over actual HTTP ranges |
 
 `resume_training.py` covers training recovery with optimizer, scheduler, and
 random state. Timing results describe the local fixture. Cloud transport, large
@@ -217,6 +245,17 @@ a larger unused tensor. The example reads the file through an OS pipe,
 verifies the selected wire header and tensor digest, and restores the
 selected values from the new native archive. It then exports those values
 over a second pipe and checks them with the official Safetensors loader.
+
+## Export selected native pipe values to Safetensors
+
+```sh
+python examples/streamed_safetensors_export.py
+```
+
+Run this example with `safetensors` installed. It converts one native input
+frame to selected Safetensors over two pipes and compares the result with
+ordinary file export. It verifies that the next input record is readable and
+that a damaged footer yields a short stream and preserves an existing file.
 
 ## Run inference with read-only mapped NumPy weights
 

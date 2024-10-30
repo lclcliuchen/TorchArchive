@@ -48,7 +48,10 @@ The reader uses the half-open first-axis range `[127, 130)` and checks the
 index digest, its binding to the exact archive layout, and every page needed
 for the selected rows. It allocates the selected tensor, and `read-rows` saves
 it under the original name. The page reader supports raw entries with a row
-axis in plaintext and AES-GCM archives.
+axis in plaintext and AES-GCM archives. The
+[HTTP page-size benchmark](../examples/benchmark_row_page_sizes.py) measures
+how the page size changes sidecar size, sparse and contiguous transfer bytes,
+and request count on loopback.
 
 ```sh
 tensorizer build-row-index model.tze model.rows encoder.weight \

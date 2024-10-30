@@ -132,13 +132,22 @@ consumes the frame in bounded blocks, verifies every selected tensor's
 digest, and compares the incoming trailer with the snapshot before
 completing the new archive. It preserves module metadata and emits selected
 tensors in their original wire order. Unselected bytes pass through the input
-and need no scratch file. Use `--stream-sha256` to check all physical bytes
-and `--max-stream-bytes` to set an additional size limit.
+and need no scratch file. Use `--stream-sha256` to check all physical bytes,
+`--stream-bytes` to require the exact frame length, and `--max-stream-bytes`
+to set an upper bound.
+
+Use the same index snapshot to verify a pipe without writing an archive.
+
+```sh
+cat model.tza | tensorizer verify - weight bias --index-file model.index \
+  --expected-index-sha256 "$INDEX_SHA256"
+```
 
 `export-archive-index` accepts `--http` or `--s3` and reads the pinned
 index directly from an archive endpoint. Python callers can pass an open
 `ArchiveReader` to `export_archive_index` and a binary stream to
-`repack_archive_stream`. Use `-` as the repack destination to write binary
+`repack_archive_stream` or `verify_archive_stream`. Use `-` as the repack
+destination to write binary
 output to another pipe. A downstream consumer can check an independently
 trusted output digest or wait for a successful producer status before
 accepting the frame. With a file destination, failed verification preserves

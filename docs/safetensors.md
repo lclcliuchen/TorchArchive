@@ -85,8 +85,10 @@ tensorizer export-safetensors-index https://storage.example/model.tza encoder.sa
 ```
 
 Both Safetensors exporters accept a native archive on standard input. The
-reader spools one bounded native frame. Use `--stream-bytes` for an exact
-frame or `--max-stream-bytes` for input ending at EOF.
+default reader spools one bounded native frame. Use `--stream-bytes` for an
+exact frame or `--max-stream-bytes` for input ending at EOF. A
+[trusted index snapshot](#convert-a-pinned-native-pipe-without-staging)
+lets the single-file exporter stream directly from native input.
 
 #### Map verified local Safetensors for CPU inference
 
@@ -219,6 +221,32 @@ Supply `expected_index_sha256` or `--expected-index-sha256` to select a
 trusted native archive revision. An encrypted native input requires explicit
 permission to emit plaintext through `plaintext_output=True` or
 `--plaintext-output`.
+
+#### Convert a pinned native pipe without staging
+
+Create an index snapshot from a trusted plaintext native archive. Retain its
+SHA-256 separately from the incoming data, then verify one native frame
+directly from the pipe.
+
+```sh
+INDEX_SHA256="$(tensorizer export-archive-index model.tza model.index)"
+cat model.tza | tensorizer export-safetensors - encoder.safetensors encoder.weight \
+  --index-file model.index --expected-index-sha256 "$INDEX_SHA256"
+```
+
+The reader consumes the physical frame in order, checks selected payloads,
+and compares the live trailer against the snapshot. Use `--stream-sha256`
+if an independent digest for all native bytes is available. The file
+destination is replaced after verification succeeds. With `-` as output,
+the exporter emits Safetensors as it reads and withholds the final data block
+until the source trailer verifies. Consumers can check the producer's success
+and parse the complete frame before using its values. For a selection whose
+tensors all have zero bytes, the header is held until verification succeeds.
+
+The Python function is `export_safetensors_from_archive_stream`. The
+[pipe export example](../examples/streamed_safetensors_export.py) compares the
+wire bytes with file export, loads through the official Safetensors library,
+and checks that a bad native footer preserves the published file.
 
 #### Read selected remote Safetensors shards
 
