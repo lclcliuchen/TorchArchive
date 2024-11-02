@@ -676,7 +676,14 @@ class ArchiveWriter:
         if name in self._entries:
             raise ArchiveError(f"Duplicate tensor name {name!r}")
 
-    def _tensor_encoding(self, name, tensor):
+    def _entry_codec(self, nbytes, compression):
+        if compression is None:
+            compression = self._compression
+        if compression not in CODECS:
+            raise ValueError(f"Compression must be one of {CODECS}")
+        return compression if nbytes else "raw"
+
+    def _tensor_encoding(self, name, tensor, compression=None):
         if (
             not isinstance(tensor, torch.Tensor)
             or torch.nn.parameter.is_lazy(tensor)
@@ -692,13 +699,13 @@ class ArchiveWriter:
         shape = tuple(tensor.shape)
         nbytes = tensor_nbytes(dtype, shape)
         return _TensorEncoding(
-            name, dtype, shape, nbytes, self._compression if nbytes else "raw"
+            name, dtype, shape, nbytes, self._entry_codec(nbytes, compression)
         )
 
-    def add(self, name, tensor):
-        """Append one logical tensor. Returns its immutable index entry."""
+    def add(self, name, tensor, *, compression=None):
+        """Append a tensor with an optional override of the default codec."""
         self._check_entry(name)
-        encoding = self._tensor_encoding(name, tensor)
+        encoding = self._tensor_encoding(name, tensor, compression)
         snapshot = _signature(tensor) if _trackable_cpu_tensor(tensor) else None
         if tensor.device.type != "cpu":
             tensor = tensor.detach().to("cpu")
@@ -714,11 +721,18 @@ class ArchiveWriter:
         return entry
 
     def add_numpy(
-        self, name, array, *, opaque_dtype=None, expected_sha256=None
+        self,
+        name,
+        array,
+        *,
+        opaque_dtype=None,
+        expected_sha256=None,
+        compression=None,
     ):
         """Append a NumPy array in logical C order with bounded conversion buffers.
 
         Keep the array and its backing storage stable until the append finishes.
+        A per-array codec overrides the archive default.
         """
         from .numpy_io import _numpy_array, _numpy_array_chunks
 
@@ -732,10 +746,20 @@ class ArchiveWriter:
                 values.shape,
                 chunks,
                 expected_sha256=expected_sha256,
+                compression=compression,
             )
 
-    def add_bytes(self, name, dtype, shape, chunks, *, expected_sha256=None):
-        """Append contiguous little-endian tensor bytes from an iterable of buffers."""
+    def add_bytes(
+        self,
+        name,
+        dtype,
+        shape,
+        chunks,
+        *,
+        expected_sha256=None,
+        compression=None,
+    ):
+        """Append little-endian tensor bytes with an optional codec override."""
         self._check_entry(name)
         nbytes = tensor_nbytes(dtype, shape)
         if expected_sha256 is not None:
@@ -753,13 +777,22 @@ class ArchiveWriter:
                 nbytes,
                 bounded,
                 expected_sha256=expected_sha256,
+                compression=compression,
             )
 
     def _append(
-        self, name, dtype, shape, nbytes, chunks, *, expected_sha256=None
+        self,
+        name,
+        dtype,
+        shape,
+        nbytes,
+        chunks,
+        *,
+        expected_sha256=None,
+        compression=None,
     ):
         encoding = _TensorEncoding(
-            name, dtype, shape, nbytes, self._compression if nbytes else "raw"
+            name, dtype, shape, nbytes, self._entry_codec(nbytes, compression)
         )
         return self._write_encoding(
             encoding, encoding.encode(chunks, expected_sha256=expected_sha256)
