@@ -5,7 +5,14 @@ import numpy as np
 import pytest
 import torch
 
-from tensorizer import ArchiveReader, ArchiveWriter
+from tensorizer import (
+    ArchiveError,
+    ArchiveReader,
+    ArchiveWriter,
+    IntegrityError,
+    _archive_encode,
+    repack_archive,
+)
 
 
 @pytest.mark.parametrize("placement", ["path", "append", "pipe"])
@@ -82,3 +89,88 @@ def test_invalid_entry_codec_is_rejected_before_reading_payload(tmp_path):
         writer.add_bytes("valid", "uint8", (1,), (b"a",))
     with ArchiveReader(path) as reader:
         assert reader["valid"].item() == ord("a")
+
+
+def test_repack_preserves_exact_encoding_and_rejects_damaged_tensors(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "mixed.tza"
+    destination = tmp_path / "selected.tza"
+    weight = torch.arange(256, dtype=torch.float32)
+    state = torch.zeros(1 << 19, dtype=torch.uint8)
+    with ArchiveWriter(source, state_metadata={"": {"version": 2}}) as writer:
+        raw = writer.add("weight", weight)
+        writer.add("unused", torch.ones(32))
+        compressed = writer.add("state", state, compression="zlib")
+        writer.add("empty", torch.empty((0, 2), dtype=torch.int16))
+    blob = source.read_bytes()
+
+    def recompress(*args, **kwargs):
+        pytest.fail("Preserving an encoding should copy its existing bytes")
+
+    monkeypatch.setattr(_archive_encode.zlib, "compressobj", recompress)
+    repack_archive(
+        source,
+        destination,
+        names=["state", "weight", "empty"],
+        compression="preserve",
+    )
+    result = destination.read_bytes()
+    with ArchiveReader(destination) as reader:
+        assert list(reader) == ["state", "weight", "empty"]
+        assert reader.state_metadata == {"": {"version": 2}}
+        assert torch.equal(reader["state"], state)
+        assert torch.equal(reader["weight"], weight)
+        assert torch.equal(
+            reader["empty"], torch.empty((0, 2), dtype=torch.int16)
+        )
+        for original in (raw, compressed):
+            current = reader.info(original.name)
+            assert current.codec == original.codec
+            assert current.sha256 == original.sha256
+            assert current.stored_nbytes == original.stored_nbytes
+            assert (
+                result[current.offset : current.offset + current.stored_nbytes]
+                == blob[
+                    original.offset : original.offset + original.stored_nbytes
+                ]
+            )
+
+    for info, error, message in (
+        (raw, IntegrityError, "SHA-256 verification failed"),
+        (compressed, ArchiveError, "Invalid compressed data"),
+    ):
+        damaged = bytearray(blob)
+        damaged[info.offset + info.stored_nbytes - 1] ^= 1
+        source.write_bytes(damaged)
+        with pytest.raises(error, match=message):
+            repack_archive(
+                source, destination, names=info.name, compression="preserve"
+            )
+        assert destination.read_bytes() == result
+
+
+def test_repack_preserves_mixed_codecs_through_rekeying(tmp_path):
+    pytest.importorskip("cryptography")
+    source = tmp_path / "source.tze"
+    target = tmp_path / "rekeyed.tze"
+    source_key, target_key = b"\x19" * 32, b"\x1a" * 32
+    raw_value = torch.arange(128)
+    compact_value = torch.ones(512)
+    with ArchiveWriter(source, encryption_key=source_key) as writer:
+        writer.add("weight", raw_value)
+        writer.add("optimizer", compact_value, compression="zlib")
+    repack_archive(
+        source,
+        target,
+        compression="preserve",
+        source_encryption_key=source_key,
+        destination_encryption_key=target_key,
+    )
+    with pytest.raises(IntegrityError, match="authentication failed"):
+        ArchiveReader(target, encryption_key=source_key)
+    with ArchiveReader(target, encryption_key=target_key) as reader:
+        assert reader.info("weight").codec == "raw"
+        assert reader.info("optimizer").codec == "zlib"
+        assert reader["weight"].equal(raw_value)
+        assert reader["optimizer"].equal(compact_value)

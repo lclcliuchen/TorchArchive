@@ -1050,8 +1050,9 @@ def test_unexpected_native_index_digest_rejects_before_http_index_body_read(
         assert remote.read("weights").equal(torch.arange(16))
 
 
+@pytest.mark.parametrize("compression", ["zlib", "preserve"])
 def test_pinned_remote_repack_groups_selected_ranges_and_preserves_prior_output(
-    tmp_path, endpoint, capsys
+    tmp_path, endpoint, capsys, compression
 ):
     source, output = tmp_path / "source.tza", tmp_path / "selected.tza"
     values = {
@@ -1074,7 +1075,7 @@ def test_pinned_remote_repack_groups_selected_ranges_and_preserves_prior_output(
         "bias",
         "--http",
         "--compression",
-        "zlib",
+        compression,
         "--expected-index-sha256",
     ]
     with pytest.raises(SystemExit, match="1"):
@@ -1093,7 +1094,9 @@ def test_pinned_remote_repack_groups_selected_ranges_and_preserves_prior_output(
     assert payload_reads == [(payload_start, payload_end)]
     with ArchiveReader(output) as archive:
         assert list(archive) == ["weight", "bias"]
-        assert archive.info("weight").codec == "zlib"
+        assert archive.info("weight").codec == (
+            "raw" if compression == "preserve" else "zlib"
+        )
         assert all(archive.read(name).equal(values[name]) for name in archive)
 
 

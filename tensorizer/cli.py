@@ -2103,7 +2103,12 @@ def main(argv=None):
     _range_retry_option(repack)
     repack.add_argument("destination", type=Path)
     repack.add_argument("names", nargs="*")
-    repack.add_argument("--compression", choices=CODECS, default="raw")
+    repack.add_argument(
+        "--compression",
+        choices=(*CODECS, "preserve"),
+        default="raw",
+        help="re-encode tensors or preserve their existing stored bytes",
+    )
     repack.add_argument(
         "--expected-index-sha256",
         help="require this trusted SHA-256 digest of the native source index",

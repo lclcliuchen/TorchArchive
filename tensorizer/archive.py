@@ -799,11 +799,46 @@ class ArchiveWriter:
         )
 
     def _write_encoding(self, encoding, chunks):
+        with self._record_encoding(encoding):
+            for chunk in chunks:
+                _write(self._file, chunk)
+        return self._entries[encoding.name]
+
+    def _copy_stored_encoding(self, info, stored):
+        self._check_entry(info.name)
+        encoding = _TensorEncoding(
+            info.name, info.dtype, info.shape, info.nbytes, info.codec
+        )
+
+        def copy():
+            received = 0
+            for chunk in stored:
+                received += len(chunk)
+                if received > info.stored_nbytes:
+                    raise ArchiveError(
+                        f"Stored tensor {info.name!r} exceeds its declared length"
+                    )
+                _write(self._file, chunk)
+                yield chunk
+            if received != info.stored_nbytes:
+                raise ArchiveError(
+                    f"Stored tensor {info.name!r} does not match its declared length"
+                )
+
+        with self._record_encoding(encoding):
+            with contextlib.closing(
+                _decode_tensor_chunks(info, copy(), CHUNK_BYTES)
+            ) as logical:
+                for _ in _checked_tensor_chunks(info, logical):
+                    pass
+            encoding.sha256 = info.sha256
+
+    @contextlib.contextmanager
+    def _record_encoding(self, encoding):
         file = self._file
         offset = file.tell()
         try:
-            for chunk in chunks:
-                _write(file, chunk)
+            yield
             if encoding.sha256 is None:
                 raise ArchiveError(
                     f"Tensor {encoding.name!r} encoding is incomplete"
@@ -824,7 +859,6 @@ class ArchiveWriter:
                 encoding.sha256,
             )
             self._entries[encoding.name] = info
-            return info
         except BaseException:
             self.abort()
             raise
@@ -2081,7 +2115,11 @@ def repack_archive(
     expected_index_sha256=None,
     max_range_retries=0,
 ):
-    """Copy tensors through bounded I/O and retain source encryption by default."""
+    """Copy tensors through bounded I/O and retain source encryption by default.
+
+    With compression="preserve", verify the logical contents while writing
+    their existing raw or zlib encoding.
+    """
     if plaintext_output:
         if destination_encryption_key is not None:
             raise ValueError(
@@ -2094,6 +2132,7 @@ def repack_archive(
         _separate_paths(Path(source), destination)
     if isinstance(names, str):
         names = (names,)
+    preserve = compression == "preserve"
     with (
         ArchiveReader(
             source,
@@ -2109,7 +2148,7 @@ def repack_archive(
         ) as reader,
         ArchiveWriter(
             destination,
-            compression=compression,
+            compression="raw" if preserve else compression,
             state_metadata=reader.state_metadata,
             encryption_key=destination_encryption_key,
         ) as writer,
@@ -2117,6 +2156,12 @@ def repack_archive(
 
         def repack(name):
             info = reader.info(name)
+            if preserve:
+                with contextlib.closing(
+                    reader._stored_chunks(info, CHUNK_BYTES, reader._read_at)
+                ) as stored:
+                    writer._copy_stored_encoding(info, stored)
+                return
             writer._check_entry(name)
             with contextlib.closing(
                 reader.iter_bytes(name, verify=False)
