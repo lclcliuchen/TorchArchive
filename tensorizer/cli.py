@@ -2091,7 +2091,12 @@ def main(argv=None):
     repack_stream.add_argument(
         "--max-index-bytes", type=int, default=MAX_INDEX_BYTES
     )
-    repack_stream.add_argument("--compression", choices=CODECS, default="raw")
+    repack_stream.add_argument(
+        "--compression",
+        choices=(*CODECS, "preserve"),
+        default="raw",
+        help="re-encode tensors or preserve their existing stored bytes",
+    )
     repack_stream.add_argument("--output-key-file", type=Path)
     repack_stream.set_defaults(run=_repack_archive_stream)
 

@@ -318,8 +318,9 @@ def test_repack_stream_cli_uses_exported_index_and_verifies_one_frame(
     assert destination.read_bytes() == prior
 
 
+@pytest.mark.parametrize("compression", ["raw", "preserve"])
 def test_repack_stream_stdout_can_feed_an_independent_consumer(
-    archive, tmp_path
+    archive, tmp_path, compression
 ):
     import io
 
@@ -339,6 +340,8 @@ def test_repack_stream_stdout_can_feed_an_independent_consumer(
         "weight",
         "--expected-index-sha256",
         anchor,
+        "--compression",
+        compression,
     ]
     upstream = source.read_bytes()
     delivered = _run(command, upstream)

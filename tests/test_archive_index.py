@@ -92,9 +92,10 @@ def test_index_export_preserves_previous_output_on_bad_fingerprint_or_mutation(
     assert exported.read_bytes() == previous
 
 
-@pytest.mark.parametrize("codec", ["raw", "zlib"])
+@pytest.mark.parametrize("codec", ["raw", "zlib", "mixed"])
+@pytest.mark.parametrize("output_codec", ["zlib", "preserve"])
 def test_pinned_index_repacks_a_forward_frame_without_input_spool(
-    tmp_path, monkeypatch, codec
+    tmp_path, monkeypatch, codec, output_codec
 ):
     import os
     from threading import Thread
@@ -111,12 +112,19 @@ def test_pinned_index_repacks_a_forward_frame_without_input_spool(
         "last": torch.arange(128, dtype=torch.float64).reshape(8, 16),
     }
     with ArchiveWriter(
-        source, compression=codec, state_metadata={"layer": {"version": 4}}
+        source,
+        compression="raw" if codec == "mixed" else codec,
+        state_metadata={"layer": {"version": 4}},
     ) as writer:
         for name, value in state.items():
-            writer.add(name, value)
+            compression = (
+                "zlib" if codec == "mixed" and name == "last" else None
+            )
+            writer.add(name, value, compression=compression)
     anchor = export_archive_index(source, snapshot)
-    repack_archive(source, control, names=["first", "last"], compression="zlib")
+    repack_archive(
+        source, control, names=["first", "last"], compression=output_codec
+    )
     wire = source.read_bytes()
     following = b"next record"
     in_descriptor, out_descriptor = os.pipe()
@@ -151,7 +159,7 @@ def test_pinned_index_repacks_a_forward_frame_without_input_spool(
                     expected_index_sha256=anchor,
                     expected_archive_sha256=hashlib.sha256(wire).hexdigest(),
                     max_archive_bytes=len(wire),
-                    compression="zlib",
+                    compression=output_codec,
                 )
             assert result == destination and not pipe.closed
             assert pipe.read(len(following)) == following
@@ -165,8 +173,10 @@ def test_pinned_index_repacks_a_forward_frame_without_input_spool(
         assert all(archive[name].equal(state[name]) for name in archive)
 
 
+@pytest.mark.parametrize("compression", ["raw", "preserve"])
 def test_forward_repack_preflights_the_snapshot_and_preserves_output_on_bad_wire(
     tmp_path,
+    compression,
 ):
     import io
 
@@ -184,7 +194,11 @@ def test_forward_repack_preflights_the_snapshot_and_preserves_output_on_bad_wire
     with ArchiveReader(source) as archive:
         chosen, skipped = archive.info("pick"), archive.info("skip")
     expected_wire = hashlib.sha256(actual).hexdigest()
-    options = {"expected_index_sha256": trusted, "names": "pick"}
+    options = {
+        "expected_index_sha256": trusted,
+        "names": "pick",
+        "compression": compression,
+    }
     target.write_bytes(b"keep prior output")
     prior = target.read_bytes()
     for switches, reason in (

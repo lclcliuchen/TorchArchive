@@ -206,20 +206,26 @@ class _ArchiveFrame:
             yield self._read_exact(size, field)
 
     def visit_tensors(self, selected, visit):
+        def visit_decoded(info, stored):
+            with closing(
+                _decode_tensor_chunks(info, stored, CHUNK_BYTES)
+            ) as decoded:
+                visit(info, decoded)
+
+        self.visit_stored_tensors(selected, visit_decoded)
+
+    def visit_stored_tensors(self, selected, visit):
         if HEADER.unpack(self._read_exact(HEADER.size, "header")) != (MAGIC, 0):
             raise ArchiveError(
                 "Expected a plaintext native archive with supported flags"
             )
         for name, info in self._entries.items():
-            stored = self._stored_bytes(info)
-            if name in selected:
-                with closing(
-                    _decode_tensor_chunks(info, stored, CHUNK_BYTES)
-                ) as decoded:
-                    visit(info, decoded)
-            else:
-                for _ in stored:
-                    pass
+            with closing(self._stored_bytes(info)) as stored:
+                if name in selected:
+                    visit(info, stored)
+                else:
+                    for _ in stored:
+                        pass
 
         with memoryview(self._index) as index:
             for start in range(0, len(index), CHUNK_BYTES):
@@ -313,6 +319,7 @@ def repack_archive_stream(
     Output follows source wire order. The input trailer and optional physical
     digest are checked before the new frame completes. A blocking binary
     destination stays open and can contain partial bytes after a failed input.
+    With compression="preserve", reuse selected tensors' verified stored bytes.
     """
     index = Path(index)
     if isinstance(destination, (str, os.PathLike)):
@@ -323,6 +330,7 @@ def repack_archive_stream(
     else:
         _check_forward_output_stream(stream, index, destination)
         write_archive = ArchiveWriter.to_stream
+    preserve = compression == "preserve"
     with ExitStack() as inputs:
         archive = inputs.enter_context(
             _open_archive_frame(
@@ -339,7 +347,7 @@ def repack_archive_stream(
         selected = _select_index_entries(archive._entries, names)
         with write_archive(
             destination,
-            compression=compression,
+            compression="raw" if preserve else compression,
             state_metadata=archive.state_metadata,
             encryption_key=encryption_key,
         ) as writer:
@@ -353,7 +361,12 @@ def repack_archive_stream(
                     expected_sha256=info.sha256,
                 )
 
-            archive.visit_tensors(selected, copy)
+            if preserve:
+                archive.visit_stored_tensors(
+                    selected, writer._copy_stored_encoding
+                )
+            else:
+                archive.visit_tensors(selected, copy)
             if isinstance(destination, Path):
                 _separate_paths(index, destination)
                 _check_output_file(stream, destination)
