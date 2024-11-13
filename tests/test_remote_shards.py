@@ -547,7 +547,10 @@ def test_invalid_configuration_rejected_without_requests(url, kwargs, message):
 
 
 @pytest.mark.parametrize("retry", [False, True])
-def test_split_cli_streams_only_selected_remote_shard(tmp_path, retry):
+@pytest.mark.parametrize("compression", ["raw", "preserve"])
+def test_split_cli_streams_only_selected_remote_shard(
+    tmp_path, retry, compression
+):
     from tensorizer.cli import main
 
     original, files, values = _fixture(tmp_path)
@@ -572,6 +575,8 @@ def test_split_cli_streams_only_selected_remote_shard(tmp_path, retry):
                 anchor,
                 "--max-shard-bytes",
                 "128",
+                "--compression",
+                compression,
                 "--max-range-retries",
                 str(int(retry)),
             ]

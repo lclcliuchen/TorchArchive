@@ -258,7 +258,10 @@ class DeltaArchiveReader(Mapping):
 
     def info(self, name):
         """Return the selected source record, including its source-relative offset."""
-        return self._sources[name].info(name)
+        return self._native_tensor_source(name).info(name)
+
+    def _native_tensor_source(self, name):
+        return self._sources[name]
 
     def read(self, name):
         with self._access():

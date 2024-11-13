@@ -1080,8 +1080,27 @@ def _chunks(archive, name, cancel, chunk_bytes=CHUNK_BYTES, *, verify=False):
         yield chunk
 
 
-def _copy_tensor(writer, archive, info, cancel, chunk_bytes=CHUNK_BYTES):
+def _copy_tensor(
+    writer, archive, info, cancel, chunk_bytes=CHUNK_BYTES, *, preserve=False
+):
     _cancel_if_requested(cancel)
+    if preserve:
+        if not isinstance(archive, ArchiveReader):
+            archive = archive._native_tensor_source(info.name)
+        info = archive.info(info.name)
+        with closing(
+            archive._stored_chunks(info, chunk_bytes, archive._read_at)
+        ) as stored:
+            writer._copy_stored_encoding(
+                info,
+                stored,
+                check_cancel=(
+                    partial(_cancel_if_requested, cancel)
+                    if cancel is not None
+                    else None
+                ),
+            )
+        return
     writer._check_entry(info.name)
     writer._append(
         info.name,
@@ -1094,20 +1113,23 @@ def _copy_tensor(writer, archive, info, cancel, chunk_bytes=CHUNK_BYTES):
 
 
 def _write_shard(path, archive, inputs, compression, key, cancel):
+    preserve = compression == "preserve"
     with ArchiveWriter(
-        path, compression=compression, encryption_key=key
+        path, compression="raw" if preserve else compression, encryption_key=key
     ) as writer:
         _cancel_if_requested(cancel)
         if isinstance(archive, ArchiveReader):
             records = {info.name: info for info in inputs}
 
             def append(name):
-                _copy_tensor(writer, archive, records[name], cancel)
+                _copy_tensor(
+                    writer, archive, records[name], cancel, preserve=preserve
+                )
 
             archive._visit_payloads(records, append)
         else:
             for info in inputs:
-                _copy_tensor(writer, archive, info, cancel)
+                _copy_tensor(writer, archive, info, cancel, preserve=preserve)
     file, metadata = _regular_file(path)
     with file:
         digest = _file_digest(file, metadata, cancel)
@@ -1214,7 +1236,7 @@ class _SequentialShardSource:
         self.filename = None
         self.archive = None
 
-    def iter_bytes(self, name, *, chunk_bytes, verify):
+    def _native_tensor_source(self, name):
         filename = self.reader.info(name).shard
         if self.filename != filename:
             self.resources.close()
@@ -1222,7 +1244,10 @@ class _SequentialShardSource:
                 self.reader._open(filename, cancel=self.cancel)
             )
             self.filename = filename
-        yield from self.archive.iter_bytes(
+        return self.archive
+
+    def iter_bytes(self, name, *, chunk_bytes, verify):
+        yield from self._native_tensor_source(name).iter_bytes(
             name, chunk_bytes=chunk_bytes, verify=verify
         )
 
@@ -1298,8 +1323,8 @@ def split_archive(
         raise ValueError(
             "Shard byte budget exceeds the signed file length limit"
         )
-    if compression not in CODECS:
-        raise ValueError(f"Compression must be one of {CODECS}")
+    if compression not in (*CODECS, "preserve"):
+        raise ValueError(f"Compression must be one of {(*CODECS, 'preserve')}")
     if plaintext_output and destination_encryption_key is not None:
         raise ValueError("Plaintext output cannot also have an encryption key")
     _validate_cancel(cancel)
@@ -1473,8 +1498,9 @@ def merge_sharded_archive(
         raise ValueError(
             f"Merge chunk size must be at most {CHUNK_BYTES} bytes"
         )
-    if compression not in CODECS:
-        raise ValueError(f"Compression must be one of {CODECS}")
+    if compression not in (*CODECS, "preserve"):
+        raise ValueError(f"Compression must be one of {(*CODECS, 'preserve')}")
+    preserve = compression == "preserve"
     borrowed = isinstance(manifest, ShardedArchiveReader)
     if borrowed:
         if source_encryption_key is not None:
@@ -1514,7 +1540,7 @@ def merge_sharded_archive(
                 staged = Path(placeholder.name)
             with ArchiveWriter(
                 staged,
-                compression=compression,
+                compression="raw" if preserve else compression,
                 state_metadata=metadata,
                 encryption_key=destination_encryption_key,
             ) as writer:
@@ -1524,7 +1550,12 @@ def merge_sharded_archive(
                     with reader._open(filename, cancel=cancel) as archive:
                         for info in group:
                             _copy_tensor(
-                                writer, archive, info, cancel, chunk_bytes
+                                writer,
+                                archive,
+                                info,
+                                cancel,
+                                chunk_bytes,
+                                preserve=preserve,
                             )
             revision = _verify_merge(
                 staged,

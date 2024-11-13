@@ -1801,7 +1801,12 @@ def main(argv=None):
         required=True,
         help="uncompressed bytes per shard",
     )
-    split.add_argument("--compression", choices=CODECS, default="raw")
+    split.add_argument(
+        "--compression",
+        choices=(*CODECS, "preserve"),
+        default="raw",
+        help="re-encode tensors or preserve their existing stored bytes",
+    )
     split.add_argument(
         "--expected-index-sha256",
         help="trusted SHA-256 of the native source archive index",
@@ -1844,7 +1849,12 @@ def main(argv=None):
     merge.add_argument("manifest")
     merge.add_argument("destination", type=Path)
     merge.add_argument("names", nargs="*")
-    merge.add_argument("--compression", choices=CODECS, default="raw")
+    merge.add_argument(
+        "--compression",
+        choices=(*CODECS, "preserve"),
+        default="raw",
+        help="re-encode tensors or preserve their existing stored bytes",
+    )
     _shard_source_options(merge)
     merge_output = merge.add_mutually_exclusive_group()
     merge_output.add_argument(

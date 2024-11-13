@@ -129,6 +129,57 @@ def test_merge_subset_and_empty_selection_skip_unselected_shards(
     assert output.read_bytes() == data
 
 
+def test_split_reshard_and_merge_preserve_exact_mixed_checkpoint_bytes(
+    tmp_path,
+):
+    source = tmp_path / "mixed.tza"
+    first = tmp_path / "first.tzm"
+    second = tmp_path / "second.tzm"
+    destination = tmp_path / "merged.tza"
+    weight = torch.arange(130, dtype=torch.int32)
+    zeros = torch.zeros(513, dtype=torch.uint8)
+    with ArchiveWriter(source, state_metadata={"": {"version": 3}}) as writer:
+        writer.add("weight", weight)
+        writer.add("optimizer", zeros, compression="zlib")
+    split_archive(source, first, max_shard_bytes=520, compression="preserve")
+    with ShardedArchiveReader(first) as reader:
+        assert len(reader.shard_files) == 2
+        split_archive(
+            reader,
+            second,
+            names=reversed(tuple(reader)),
+            max_shard_bytes=2048,
+            compression="preserve",
+        )
+    with ShardedArchiveReader(second) as reader:
+        assert len(reader.shard_files) == 1
+        assert list(reader) == ["optimizer", "weight"]
+        shard_file = reader.shard_files[0]
+        with ArchiveReader(shard_file) as shard:
+            assert shard.info("optimizer").codec == "zlib"
+            assert shard.info("weight").codec == "raw"
+            offset = shard.info("optimizer").offset
+    merge_sharded_archive(
+        second,
+        destination,
+        names=["weight", "optimizer"],
+        compression="preserve",
+        chunk_bytes=7,
+    )
+    assert destination.read_bytes() == source.read_bytes()
+    with ArchiveReader(destination) as reader:
+        assert torch.equal(reader["optimizer"], zeros)
+        assert torch.equal(reader["weight"], weight)
+    with shard_file.open("r+b") as file:
+        file.seek(offset)
+        original = file.read(1)
+        file.seek(offset)
+        file.write(bytes((original[0] ^ 1,)))
+    with pytest.raises(IntegrityError, match="SHA-256"):
+        merge_sharded_archive(second, destination, compression="preserve")
+    assert destination.read_bytes() == source.read_bytes()
+
+
 def test_merge_preserves_and_rotates_encryption_by_explicit_choice(
     shards, tmp_path
 ):

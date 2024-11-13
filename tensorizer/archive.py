@@ -804,7 +804,7 @@ class ArchiveWriter:
                 _write(self._file, chunk)
         return self._entries[encoding.name]
 
-    def _copy_stored_encoding(self, info, stored):
+    def _copy_stored_encoding(self, info, stored, *, check_cancel=None):
         self._check_entry(info.name)
         encoding = _TensorEncoding(
             info.name, info.dtype, info.shape, info.nbytes, info.codec
@@ -830,7 +830,8 @@ class ArchiveWriter:
                 _decode_tensor_chunks(info, copy(), CHUNK_BYTES)
             ) as logical:
                 for _ in _checked_tensor_chunks(info, logical):
-                    pass
+                    if check_cancel is not None:
+                        check_cancel()
             encoding.sha256 = info.sha256
 
     @contextlib.contextmanager
