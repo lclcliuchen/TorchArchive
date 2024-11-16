@@ -16,7 +16,9 @@ tensorizer unpack model.tza weights.pt weight bias
 `pack` reads a tensor state dictionary produced by `torch.save` using
 PyTorch's weights-only loader. Pass `--encode-workers 2` to enable parallel
 CPU encoding. `unpack` can accept tensor names to export a subset. The same
-commands are available through `python -m tensorizer`.
+commands are available through `python -m tensorizer`. Pass
+`--compression preserve` to `repack`, `repack-stream`, `split-archive`, or
+`merge-shards` to keep each selected tensor's verified raw or zlib bytes.
 
 Use `--max-selection-bytes` with `unpack` to bound the combined decoded
 tensor sizes. The command checks the index before reading selected payloads or

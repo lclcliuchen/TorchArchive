@@ -116,6 +116,35 @@ tensorizer repack https://storage.example/model.tza selected.tza weight bias \
   --http --expected-index-sha256 "$INDEX_SHA256" --compression zlib
 ```
 
+### Preserve per-tensor compression
+
+Use `compression="preserve"` or `--compression preserve` to copy a tensor's
+existing raw or zlib bytes. This keeps raw weights eligible for file mapping
+and avoids a new compression pass for compressed state. The copier still
+decodes compressed tensors in bounded blocks to verify their logical
+digests. The destination gets a new index and file framing.
+
+```python
+import torch
+
+from tensorizer import ArchiveReader, ArchiveWriter, repack_archive
+
+with ArchiveWriter("mixed.tza", compression="zlib") as writer:
+    writer.add("weight", torch.arange(64, dtype=torch.float32), compression="raw")
+    writer.add("optimizer.accumulator", torch.zeros(4096))
+
+repack_archive("mixed.tza", "weights.tza", compression="preserve")
+with ArchiveReader("weights.tza") as checkpoint:
+    mapped_weight = checkpoint.map_numpy("weight")
+    checkpoint.verify()
+```
+
+Pass the same option to `repack-stream`. `ArchiveWriter.add_numpy` and
+`add_bytes` also accept a codec override for one tensor. The
+[mixed-checkpoint example](../examples/mixed_codec_checkpoint.py) checks
+both file and stream output against re-encoding with the same codec per
+tensor, and records storage bytes against an all-raw copy.
+
 ### Repack a native checkpoint from a pipe
 
 Create a snapshot of the exact index and footer from a trusted plaintext
@@ -147,8 +176,8 @@ cat model.tza | tensorizer verify - weight bias --index-file model.index \
 index directly from an archive endpoint. Python callers can pass an open
 `ArchiveReader` to `export_archive_index` and a binary stream to
 `repack_archive_stream` or `verify_archive_stream`. Use `-` as the repack
-destination to write binary
-output to another pipe. A downstream consumer can check an independently
+destination to write binary output to another pipe. A downstream consumer
+can check an independently
 trusted output digest or wait for a successful producer status before
 accepting the frame. With a file destination, failed verification preserves
 the previous archive.

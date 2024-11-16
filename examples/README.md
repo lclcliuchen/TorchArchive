@@ -73,6 +73,17 @@ the official Safetensors library. It also imports the index back to a native
 archive, compares both forward passes, and checks that an invalid index leaves
 the existing destination intact.
 
+## Keep raw weights beside compressed training state
+
+```sh
+python examples/mixed_codec_checkpoint.py
+```
+
+The example leaves the frequently read weights raw for file mapping and
+compresses the optimizer accumulator. It compares verified archive sizes
+with an all-raw export, and verifies exact bytes after both file and stream
+repacking. It also times a re-encoding run with the same per-tensor codecs.
+
 ## Reopen an offline Transformers model and tokenizer
 
 Install `transformers`, `tokenizers`, and `safetensors`. The example has been

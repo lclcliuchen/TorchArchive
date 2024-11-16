@@ -25,7 +25,12 @@ tensorizer split-archive model.tza model.tzm --max-shard-bytes 67108864 --compre
 tensorizer verify-shards model.tzm weight bias
 ```
 
-Both commands accept selected tensor names as positional arguments.
+Both commands accept selected tensor names as positional arguments. Use
+`--compression preserve` with `split-archive` or `merge-shards` to retain each
+selected tensor's raw or zlib bytes. The shard budget continues to count
+uncompressed tensor bytes. The reader verifies logical digests on both
+the incoming payload and the staged output.
+
 `split-archive --expected-index-sha256` pins a native source before any
 shard is staged. Adjacent ranges within each output shard can share a
 bounded request when the source is remote.
