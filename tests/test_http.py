@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 import threading
@@ -1098,6 +1099,47 @@ def test_pinned_remote_repack_groups_selected_ranges_and_preserves_prior_output(
             "raw" if compression == "preserve" else "zlib"
         )
         assert all(archive.read(name).equal(values[name]) for name in archive)
+
+
+def test_encrypted_index_snapshot_preserves_remote_pinned_framing(
+    tmp_path, endpoint
+):
+    import io
+
+    aead = pytest.importorskip("tensorizer._aead")
+
+    from tensorizer import export_archive_index, verify_archive_stream
+
+    source, output = tmp_path / "source.tze", tmp_path / "encrypted.index"
+    key = bytes(range(32))
+    save_state_dict(
+        {"unused": torch.zeros(4 * aead.BLOCK_BYTES), "weight": torch.ones(17)},
+        source,
+        encryption_key=key,
+    )
+    endpoint.archive = source.read_bytes()
+    with ArchiveReader(endpoint.url, http=True, encryption_key=key) as remote:
+        anchor = export_archive_index(
+            remote,
+            output,
+            expected_index_sha256=remote.index_sha256,
+            source_encryption_key=key,
+        )
+    assert anchor == hashlib.sha256(output.read_bytes()).hexdigest()
+    assert (
+        sum(stop - start + 1 for start, stop, *_ in endpoint.requests)
+        < len(endpoint.archive) // 4
+    )
+    assert (
+        verify_archive_stream(
+            io.BytesIO(endpoint.archive),
+            output,
+            names="weight",
+            expected_index_sha256=anchor,
+            source_encryption_key=key,
+        )
+        == 1
+    )
 
 
 def test_remote_split_uses_native_index_pin_and_batches_each_output_shard(

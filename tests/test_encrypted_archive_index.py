@@ -1,0 +1,194 @@
+import hashlib
+import io
+import os
+from threading import Thread
+
+import pytest
+import torch
+
+from tensorizer import (
+    ArchiveError,
+    ArchiveReader,
+    IntegrityError,
+    export_archive_index,
+    save_state_dict,
+    verify_archive_stream,
+)
+
+KEY = bytes(range(32))
+OTHER_KEY = bytes(reversed(KEY))
+
+
+@pytest.fixture
+def encrypted_frame(tmp_path):
+    aead = pytest.importorskip("tensorizer._aead")
+    source = tmp_path / "source.tze"
+    snapshot = tmp_path / "source.index.tze"
+    wanted = torch.arange(65536, dtype=torch.uint8)
+    save_state_dict(
+        {
+            "weights": wanted,
+            "optimizer.unused": torch.ones(
+                3 * aead.BLOCK_BYTES, dtype=torch.uint8
+            ),
+        },
+        source,
+        encryption_key=KEY,
+    )
+    anchor = export_archive_index(source, snapshot, source_encryption_key=KEY)
+    assert anchor == hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    return source, snapshot, anchor
+
+
+def test_verify_encrypted_native_pipe_checks_one_exact_frame_without_spool(
+    encrypted_frame, monkeypatch
+):
+    source, snapshot, anchor = encrypted_frame
+    complete = source.read_bytes()
+    marker = b"following application record"
+    received, sender = os.pipe()
+    errors = []
+
+    def produce():
+        try:
+            with os.fdopen(sender, "wb") as stream:
+                stream.write(complete)
+                stream.write(marker)
+        except OSError as error:
+            errors.append(error)
+
+    def deny_spooling(*args, **kwargs):
+        pytest.fail("Encrypted stream verification should never create a spool")
+
+    thread = Thread(target=produce)
+    thread.start()
+    try:
+        with (
+            os.fdopen(received, "rb") as stream,
+            monkeypatch.context() as patch,
+        ):
+            patch.setattr(
+                "tensorizer.archive.tempfile.TemporaryFile", deny_spooling
+            )
+            patch.setattr(
+                "tensorizer.archive.tempfile.NamedTemporaryFile", deny_spooling
+            )
+            assert (
+                verify_archive_stream(
+                    stream,
+                    snapshot,
+                    names="weights",
+                    expected_index_sha256=anchor,
+                    source_encryption_key=KEY,
+                    expected_archive_sha256=hashlib.sha256(
+                        complete
+                    ).hexdigest(),
+                    length=len(complete),
+                    max_archive_bytes=len(complete),
+                )
+                == 1
+            )
+            assert stream.read(len(marker)) == marker
+    finally:
+        thread.join(timeout=5)
+    assert not thread.is_alive() and not errors
+
+
+def test_encrypted_sidecar_preflights_trust_and_authenticates_skipped_bytes(
+    encrypted_frame,
+):
+    from tensorizer import _aead
+
+    source, snapshot, anchor = encrypted_frame
+    complete = source.read_bytes()
+    original_options = {
+        "expected_index_sha256": anchor,
+        "source_encryption_key": KEY,
+        "names": "weights",
+    }
+    for options, reason in (
+        (
+            {"expected_index_sha256": "0" * 64},
+            "snapshot does not match its trusted",
+        ),
+        ({"source_encryption_key": OTHER_KEY}, "authentication failed"),
+        ({"length": len(complete) - 1}, "expected length"),
+        ({"max_archive_bytes": len(complete) - 1}, "byte limit"),
+    ):
+        stream = io.BytesIO(complete)
+        with pytest.raises(ArchiveError, match=reason):
+            verify_archive_stream(
+                stream, snapshot, **{**original_options, **options}
+            )
+        assert stream.tell() == 0
+
+    with ArchiveReader(source, encryption_key=KEY) as reader:
+        assert reader.index_sha256 != anchor
+    for position, reason in (
+        (
+            _aead.HEADER.size + _aead.BLOCK_BYTES + _aead.TAG_BYTES + 7,
+            "block authentication failed",
+        ),
+        (len(complete) - 1, "footer authentication failed"),
+    ):
+        changed = bytearray(complete)
+        changed[position] ^= 1
+        with pytest.raises(IntegrityError, match=reason):
+            verify_archive_stream(
+                io.BytesIO(changed), snapshot, **original_options
+            )
+    with pytest.raises(
+        IntegrityError, match="Truncated encrypted archive stream"
+    ):
+        verify_archive_stream(
+            io.BytesIO(complete[:-3]), snapshot, **original_options
+        )
+    with pytest.raises(IntegrityError, match="stream SHA-256"):
+        verify_archive_stream(
+            io.BytesIO(complete),
+            snapshot,
+            expected_archive_sha256="0" * 64,
+            **original_options,
+        )
+
+
+def test_encrypted_snapshot_binds_the_exact_source_envelope(
+    encrypted_frame, tmp_path
+):
+    from tensorizer._aead import HEADER
+
+    source, snapshot, anchor = encrypted_frame
+    assert b"optimizer.unused" not in snapshot.read_bytes()
+    second = tmp_path / "different-encryption.tze"
+    with ArchiveReader(source, encryption_key=KEY) as reader:
+        state = reader.load_state_dict()
+        save_state_dict(state, second, encryption_key=KEY)
+        with ArchiveReader(second, encryption_key=KEY) as other:
+            assert other.index_sha256 == reader.index_sha256
+
+        incumbent = snapshot.read_bytes()
+        for key in (None, OTHER_KEY):
+            with pytest.raises(ArchiveError, match="key"):
+                export_archive_index(
+                    reader, snapshot, source_encryption_key=key
+                )
+            assert snapshot.read_bytes() == incumbent
+
+        verified = export_archive_index(
+            reader,
+            snapshot,
+            source_encryption_key=KEY,
+            expected_index_sha256=reader.index_sha256,
+        )
+        assert len(verified) == 64
+        assert verified != anchor
+        assert reader["weights"].equal(state["weights"])
+    encrypted = io.BytesIO(second.read_bytes())
+    with pytest.raises(IntegrityError, match="pinned framing"):
+        verify_archive_stream(
+            encrypted,
+            snapshot,
+            expected_index_sha256=verified,
+            source_encryption_key=KEY,
+        )
+    assert encrypted.tell() == HEADER.size

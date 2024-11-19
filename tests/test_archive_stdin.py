@@ -415,3 +415,51 @@ def test_cli_export_and_verify_plaintext_stdin_from_a_trusted_native_index(
     )
     assert rejected.returncode == 1 and b"expected length" in rejected.stderr
     assert target.read_bytes() == output.stdout
+
+
+def test_cli_snapshots_and_verifies_an_encrypted_stdin_frame(tmp_path):
+    pytest.importorskip("tensorizer._aead")
+    source, snapshot, key_file = (
+        tmp_path / name for name in ("source.tze", "source.index", "key")
+    )
+    key = bytes(range(32))
+    key_file.write_bytes(key)
+    save_state_dict(
+        {"weight": torch.arange(20), "unused": torch.zeros(270000)},
+        source,
+        encryption_key=key,
+    )
+    anchor = (
+        _run(
+            [
+                "export-archive-index",
+                str(source),
+                str(snapshot),
+                "--key-file",
+                str(key_file),
+            ],
+            b"",
+        )
+        .stdout.decode()
+        .strip()
+    )
+    assert anchor == hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    frame = source.read_bytes()
+    args = [
+        "verify",
+        "-",
+        "weight",
+        "--index-file",
+        str(snapshot),
+        "--expected-index-sha256",
+        anchor,
+        "--key-file",
+        str(key_file),
+        "--stream-bytes",
+        str(len(frame)),
+    ]
+    assert _run(args, frame + b"next").stdout == b"Verified 1 tensor(s)\n"
+    damaged = frame[:-1] + bytes((frame[-1] ^ 1,))
+    rejected = _run(args, damaged, check=False)
+    assert rejected.returncode == 1
+    assert b"footer authentication failed" in rejected.stderr

@@ -231,17 +231,18 @@ def _list(args):
             )
 
 
-def _forward_input_options(args):
+def _forward_input_options(args, *, allow_encrypted=False):
     if (
         args.archive != "-"
         or args.http
         or args.s3
         or args.redis
         or args.max_range_retries
-        or args.key_file is not None
+        or (args.key_file is not None and not allow_encrypted)
     ):
+        input_kind = "a native" if allow_encrypted else "a plaintext native"
         raise ValueError(
-            "--index-file requires a plaintext native archive on standard input"
+            f"--index-file requires {input_kind} archive on standard input"
         )
     if args.spool_dir is not None:
         raise ValueError(
@@ -249,13 +250,16 @@ def _forward_input_options(args):
         )
     if getattr(args, "prefetch_workers", 1) != 1:
         raise ValueError("Index-guided input uses one sequential reader")
-    return {
+    options = {
         "length": args.stream_bytes,
         "max_archive_bytes": args.max_stream_bytes,
         "expected_index_sha256": args.expected_index_sha256,
         "expected_archive_sha256": args.stream_sha256,
         "names": args.names or None,
     }
+    if allow_encrypted and args.key_file is not None:
+        options["source_encryption_key"] = _key_file(args.key_file)
+    return options
 
 
 def _verify(args):
@@ -263,7 +267,9 @@ def _verify(args):
         from .archive_index import verify_archive_stream
 
         count = verify_archive_stream(
-            sys.stdin.buffer, args.index_file, **_forward_input_options(args)
+            sys.stdin.buffer,
+            args.index_file,
+            **_forward_input_options(args, allow_encrypted=True),
         )
     else:
         with _reader(args) as reader:
@@ -460,6 +466,7 @@ def _export_archive_index(args):
     from .archive_index import export_archive_index
 
     source = args.source
+    key = _key_file(args.key_file, output=args.destination)
     options = {
         "expected_index_sha256": args.expected_index_sha256,
         "max_index_bytes": args.max_index_bytes,
@@ -474,12 +481,15 @@ def _export_archive_index(args):
                     redis=args.redis,
                     timeout=args.timeout,
                     max_range_retries=args.max_range_retries,
+                    encryption_key=key,
                     **options,
                 )
             )
         elif args.max_range_retries:
             raise ValueError("Range retries require an HTTP or S3 archive")
-        digest = export_archive_index(source, args.destination, **options)
+        digest = export_archive_index(
+            source, args.destination, source_encryption_key=key, **options
+        )
     print(digest)
 
 
@@ -1920,7 +1930,7 @@ def main(argv=None):
     verify.add_argument(
         "--index-file",
         type=Path,
-        help="trusted native index snapshot for a plaintext stdin frame",
+        help="trusted native index snapshot for one stdin frame",
     )
     verify.set_defaults(run=_verify)
 
@@ -2073,9 +2083,9 @@ def main(argv=None):
 
     export_index = commands.add_parser(
         "export-archive-index",
-        help="copy a native archive index and footer and print its SHA-256",
+        help="snapshot a native archive index and print its trust anchor",
     )
-    _archive_input(export_index, "source", supports_key=False)
+    _archive_input(export_index, "source")
     _range_retry_option(export_index)
     export_index.add_argument("destination", type=Path)
     export_index.add_argument("--expected-index-sha256")

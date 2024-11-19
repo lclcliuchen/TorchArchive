@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from ._prefetch import RangePrefetch, coalesce_ranges, sequential_ranges
+from ._stream_region import BlockingInput
 from .format import (
     ENCRYPTED_MAGIC,
     KEY_BYTES,
@@ -316,3 +317,77 @@ class EncryptedReader:
         self._cache_index = None
         self._keys = None
         self._file.close()
+
+
+class EncryptedStreamReader:
+    """Decrypt one pinned ciphertext frame from a forward-only stream."""
+
+    def __init__(self, source, key, size, framing, expected_digest):
+        self._size = size
+        self._position = 0
+        self._cached = b""
+        self._expected_digest = expected_digest
+        self._digest = hashlib.sha256() if expected_digest is not None else None
+        self._source = BlockingInput(
+            source, BLOCK_BYTES + TAG_BYTES, "Encrypted archive"
+        )
+        header = self._read_exact(HEADER.size)
+        magic, salt = HEADER.unpack(header)
+        if magic != ENCRYPTED_MAGIC:
+            raise ArchiveError(
+                "Expected an encrypted Tensorizer archive with a supported version"
+            )
+        self._keys = _ArchiveKeys(key, header, salt)
+        expected_footer = self._keys.footer(size)
+        if hashlib.sha256(header + expected_footer).digest() != framing:
+            raise IntegrityError(
+                "Encrypted archive stream differs from its pinned framing"
+            )
+
+    def _read_exact(self, size):
+        block = self._source.read_block(size, full=True)
+        if len(block) != size:
+            raise IntegrityError("Truncated encrypted archive stream")
+        if self._digest is not None:
+            self._digest.update(block)
+        return bytes(block)
+
+    def readinto(self, target):
+        with memoryview(target).cast("B") as output:
+            count = min(len(output), self._size - self._position)
+            written = 0
+            while written < count:
+                index, start = divmod(self._position, BLOCK_BYTES)
+                if not start:
+                    width = min(BLOCK_BYTES, self._size - self._position)
+                    self._cached = self._keys.decrypt_block(
+                        index, self._read_exact(width + TAG_BYTES)
+                    )
+                take = min(len(self._cached) - start, count - written)
+                with memoryview(self._cached) as block:
+                    output[written : written + take] = block[
+                        start : start + take
+                    ]
+                written += take
+                self._position += take
+            return written
+
+    def finish(self):
+        if self._position != self._size:
+            raise IntegrityError(
+                "Encrypted archive stream was not completely read"
+            )
+        footer = self._read_exact(FOOTER_BYTES)
+        size = self._keys.check_footer(footer)
+        if size != self._size:
+            raise IntegrityError(
+                "Encrypted archive length does not match its footer"
+            )
+        if (
+            self._digest is not None
+            and self._digest.digest() != self._expected_digest
+        ):
+            raise IntegrityError(
+                "Archive stream SHA-256 does not match the expected digest"
+            )
+        self._cached = b""
