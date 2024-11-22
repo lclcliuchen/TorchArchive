@@ -2098,6 +2098,16 @@ def load_state_dict(
         return reader.load_state_dict(max_selection_bytes=max_selection_bytes)
 
 
+def _repack_output_key(source_key, target_key, plaintext_output):
+    if plaintext_output:
+        if target_key is not None:
+            raise ValueError(
+                "Plaintext output cannot also have an encryption key"
+            )
+        return None
+    return source_key if target_key is None else target_key
+
+
 def repack_archive(
     source,
     destination,
@@ -2121,13 +2131,9 @@ def repack_archive(
     With compression="preserve", verify the logical contents while writing
     their existing raw or zlib encoding.
     """
-    if plaintext_output:
-        if destination_encryption_key is not None:
-            raise ValueError(
-                "Plaintext output cannot also have an encryption key"
-            )
-    elif destination_encryption_key is None:
-        destination_encryption_key = source_encryption_key
+    destination_encryption_key = _repack_output_key(
+        source_encryption_key, destination_encryption_key, plaintext_output
+    )
     destination = Path(destination)
     if not (http or s3 or redis):
         _separate_paths(Path(source), destination)

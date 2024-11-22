@@ -11,6 +11,7 @@ from tensorizer import (
     ArchiveReader,
     IntegrityError,
     export_archive_index,
+    repack_archive_stream,
     save_state_dict,
     verify_archive_stream,
 )
@@ -192,3 +193,67 @@ def test_encrypted_snapshot_binds_the_exact_source_envelope(
             source_encryption_key=KEY,
         )
     assert encrypted.tell() == HEADER.size
+
+
+def test_repack_encrypted_pipe_retains_or_rotates_the_key_before_publication(
+    encrypted_frame, tmp_path
+):
+    source, snapshot, anchor = encrypted_frame
+    complete = source.read_bytes()
+    output = tmp_path / "selected.tze"
+    options = {
+        "source_encryption_key": KEY,
+        "expected_index_sha256": anchor,
+        "names": "weights",
+        "compression": "preserve",
+    }
+    repack_archive_stream(io.BytesIO(complete), snapshot, output, **options)
+    with ArchiveReader(output, encryption_key=KEY) as archive:
+        assert list(archive) == ["weights"]
+        assert archive["weights"].equal(torch.arange(65536, dtype=torch.uint8))
+    repack_archive_stream(
+        io.BytesIO(complete),
+        snapshot,
+        output,
+        encryption_key=OTHER_KEY,
+        **options,
+    )
+    with pytest.raises(IntegrityError, match="authentication failed"):
+        ArchiveReader(output, encryption_key=KEY)
+    with ArchiveReader(output, encryption_key=OTHER_KEY) as archive:
+        archive.verify()
+    before = output.read_bytes()
+
+    changed = complete[:-1] + bytes((complete[-1] ^ 1,))
+    with pytest.raises(IntegrityError, match="footer authentication failed"):
+        repack_archive_stream(io.BytesIO(changed), snapshot, output, **options)
+    assert output.read_bytes() == before
+    incomplete = io.BytesIO()
+    with pytest.raises(IntegrityError, match="footer authentication failed"):
+        repack_archive_stream(
+            io.BytesIO(changed), snapshot, incomplete, **options
+        )
+    with pytest.raises(ArchiveError):
+        ArchiveReader.from_file(incomplete, encryption_key=KEY)
+
+    plaintext = tmp_path / "selected.tza"
+    repack_archive_stream(
+        io.BytesIO(complete),
+        snapshot,
+        plaintext,
+        plaintext_output=True,
+        **options,
+    )
+    with ArchiveReader(plaintext) as archive:
+        assert list(archive) == ["weights"]
+        archive.verify()
+    with pytest.raises(ValueError, match="Plaintext output"):
+        repack_archive_stream(
+            io.BytesIO(complete),
+            snapshot,
+            output,
+            encryption_key=OTHER_KEY,
+            plaintext_output=True,
+            **options,
+        )
+    assert output.read_bytes() == before

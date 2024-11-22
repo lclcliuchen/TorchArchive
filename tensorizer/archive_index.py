@@ -20,6 +20,7 @@ from .archive import (
     _encrypted_archive,
     _hex_digest,
     _index_digest,
+    _repack_output_key,
     _separate_paths,
     _write,
 )
@@ -431,19 +432,26 @@ def repack_archive_stream(
     names=None,
     compression="raw",
     encryption_key=None,
+    source_encryption_key=None,
+    plaintext_output=False,
     length=None,
     max_archive_bytes=None,
     max_index_bytes=MAX_INDEX_BYTES,
     expected_archive_sha256=None,
     close_stream=False,
 ):
-    """Repack selected tensors from one plaintext native frame without an input spool.
+    """Repack selected tensors from one native frame without an input spool.
 
     Output follows source wire order. The input trailer and optional physical
     digest are checked before the new frame completes. A blocking binary
     destination stays open and can contain partial bytes after a failed input.
     With compression="preserve", reuse selected tensors' verified stored bytes.
+    Encrypted input retains its key unless a new output key or explicit
+    plaintext output is requested.
     """
+    encryption_key = _repack_output_key(
+        source_encryption_key, encryption_key, plaintext_output
+    )
     index = Path(index)
     if isinstance(destination, (str, os.PathLike)):
         destination = Path(destination)
@@ -465,6 +473,7 @@ def repack_archive_stream(
                 max_index_bytes=max_index_bytes,
                 expected_archive_sha256=expected_archive_sha256,
                 close_stream=close_stream,
+                source_encryption_key=source_encryption_key,
             )
         )
         selected = _select_index_entries(archive._entries, names)

@@ -463,3 +463,25 @@ def test_cli_snapshots_and_verifies_an_encrypted_stdin_frame(tmp_path):
     rejected = _run(args, damaged, check=False)
     assert rejected.returncode == 1
     assert b"footer authentication failed" in rejected.stderr
+
+    rekeyed, next_key = tmp_path / "selection.tze", tmp_path / "next-key"
+    different_key = b"\x31" * 32
+    next_key.write_bytes(different_key)
+    _run(
+        [
+            "repack-stream",
+            str(snapshot),
+            str(rekeyed),
+            "weight",
+            "--expected-index-sha256",
+            anchor,
+            "--key-file",
+            str(key_file),
+            "--output-key-file",
+            str(next_key),
+        ],
+        frame,
+    )
+    with ArchiveReader(rekeyed, encryption_key=different_key) as reader:
+        assert list(reader) == ["weight"]
+        assert reader["weight"].equal(torch.arange(20))

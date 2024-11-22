@@ -498,8 +498,10 @@ def _repack_archive_stream(args):
 
     destination = None if args.destination == "-" else Path(args.destination)
     output = sys.stdout.buffer if destination is None else destination
-    if destination is None and args.output_key_file is not None:
-        _check_output_file(output, args.output_key_file)
+    if destination is None:
+        for key_file in (args.key_file, args.output_key_file):
+            if key_file is not None:
+                _check_output_file(output, key_file)
     repack_archive_stream(
         sys.stdin.buffer,
         args.index,
@@ -511,7 +513,9 @@ def _repack_archive_stream(args):
         max_index_bytes=args.max_index_bytes,
         names=args.names or None,
         compression=args.compression,
+        source_encryption_key=_key_file(args.key_file, output=destination),
         encryption_key=_key_file(args.output_key_file, output=destination),
+        plaintext_output=args.plaintext_output,
     )
 
 
@@ -2117,7 +2121,10 @@ def main(argv=None):
         default="raw",
         help="re-encode tensors or preserve their existing stored bytes",
     )
-    repack_stream.add_argument("--output-key-file", type=Path)
+    _key_option(repack_stream)
+    repack_stream_output = repack_stream.add_mutually_exclusive_group()
+    repack_stream_output.add_argument("--output-key-file", type=Path)
+    repack_stream_output.add_argument("--plaintext-output", action="store_true")
     repack_stream.set_defaults(run=_repack_archive_stream)
 
     repack = commands.add_parser(
