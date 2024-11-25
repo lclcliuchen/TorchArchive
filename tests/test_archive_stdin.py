@@ -485,3 +485,37 @@ def test_cli_snapshots_and_verifies_an_encrypted_stdin_frame(tmp_path):
     with ArchiveReader(rekeyed, encryption_key=different_key) as reader:
         assert list(reader) == ["weight"]
         assert reader["weight"].equal(torch.arange(20))
+
+
+def test_encrypted_index_stdin_export_requires_explicit_plaintext(tmp_path):
+    safe = pytest.importorskip("safetensors.torch")
+    pytest.importorskip("tensorizer._aead")
+
+    from tensorizer import export_archive_index
+
+    path, index, key_file = (
+        tmp_path / name for name in ("source.tze", "source.index.tze", "key")
+    )
+    key = bytes(range(32))
+    key_file.write_bytes(key)
+    weights = torch.arange(14)
+    save_state_dict({"weight": weights}, path, encryption_key=key)
+    anchor = export_archive_index(path, index, source_encryption_key=key)
+    command = [
+        "export-safetensors",
+        "-",
+        "-",
+        "weight",
+        "--index-file",
+        str(index),
+        "--expected-index-sha256",
+        anchor,
+        "--key-file",
+        str(key_file),
+    ]
+    frame = path.read_bytes()
+    rejected = _run(command, frame, check=False)
+    assert rejected.returncode == 1 and not rejected.stdout
+    assert b"plaintext_output=True" in rejected.stderr
+    output = _run([*command, "--plaintext-output"], frame)
+    assert safe.load(output.stdout)["weight"].equal(weights)

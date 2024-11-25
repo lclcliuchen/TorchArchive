@@ -11,6 +11,7 @@ from tensorizer import (
     ArchiveReader,
     IntegrityError,
     export_archive_index,
+    export_safetensors_from_archive_stream,
     repack_archive_stream,
     save_state_dict,
     verify_archive_stream,
@@ -228,6 +229,7 @@ def test_repack_encrypted_pipe_retains_or_rotates_the_key_before_publication(
     with pytest.raises(IntegrityError, match="footer authentication failed"):
         repack_archive_stream(io.BytesIO(changed), snapshot, output, **options)
     assert output.read_bytes() == before
+
     incomplete = io.BytesIO()
     with pytest.raises(IntegrityError, match="footer authentication failed"):
         repack_archive_stream(
@@ -257,3 +259,56 @@ def test_repack_encrypted_pipe_retains_or_rotates_the_key_before_publication(
             **options,
         )
     assert output.read_bytes() == before
+
+
+def test_encrypted_stream_export_requires_plaintext_permission_and_final_tag(
+    encrypted_frame, tmp_path
+):
+    safe_torch = pytest.importorskip("safetensors.torch")
+    safetensors = pytest.importorskip("safetensors")
+    source, snapshot, anchor = encrypted_frame
+    frame = source.read_bytes()
+    options = {
+        "source_encryption_key": KEY,
+        "expected_index_sha256": anchor,
+        "names": "weights",
+    }
+    original, sink = io.BytesIO(frame), io.BytesIO()
+    with pytest.raises(ValueError, match="requires plaintext_output=True"):
+        export_safetensors_from_archive_stream(
+            original, snapshot, sink, **options
+        )
+    assert original.tell() == sink.tell() == 0
+
+    size = export_safetensors_from_archive_stream(
+        original, snapshot, sink, plaintext_output=True, **options
+    )
+    expected = torch.arange(65536, dtype=torch.uint8)
+    assert size == len(sink.getvalue())
+    assert safe_torch.load(sink.getvalue())["weights"].equal(expected)
+
+    target = tmp_path / "prior.safetensors"
+    target.write_bytes(sink.getvalue())
+    damaged = frame[:-1] + bytes((frame[-1] ^ 1,))
+    with pytest.raises(IntegrityError, match="footer authentication failed"):
+        export_safetensors_from_archive_stream(
+            io.BytesIO(damaged),
+            snapshot,
+            target,
+            plaintext_output=True,
+            **options,
+        )
+    assert target.read_bytes() == sink.getvalue()
+
+    partial = io.BytesIO()
+    with pytest.raises(IntegrityError, match="footer authentication failed"):
+        export_safetensors_from_archive_stream(
+            io.BytesIO(damaged),
+            snapshot,
+            partial,
+            plaintext_output=True,
+            **options,
+        )
+    assert 0 < partial.tell() < size
+    with pytest.raises(safetensors.SafetensorError):
+        safe_torch.load(partial.getvalue())

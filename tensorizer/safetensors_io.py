@@ -989,6 +989,8 @@ def export_safetensors_from_archive_stream(
     max_archive_bytes=None,
     max_index_bytes=MAX_INDEX_BYTES,
     expected_archive_sha256=None,
+    source_encryption_key=None,
+    plaintext_output=False,
     close_stream=False,
 ):
     """Convert selected tensors from a pinned native stream into Safetensors.
@@ -996,7 +998,9 @@ def export_safetensors_from_archive_stream(
     File destinations are published atomically. A binary output stays open,
     receives an incomplete frame on verification failure, and returns the
     byte count on success. The input is consumed through its matching footer.
+    An encrypted input requires explicit permission to emit plaintext.
     """
+    _check_plaintext_output(source_encryption_key, plaintext_output)
     index = Path(index)
     if isinstance(destination, (str, os.PathLike)):
         destination = Path(destination)
@@ -1017,6 +1021,7 @@ def export_safetensors_from_archive_stream(
                 max_index_bytes=max_index_bytes,
                 expected_archive_sha256=expected_archive_sha256,
                 close_stream=close_stream,
+                source_encryption_key=source_encryption_key,
             )
         )
         chosen, output_metadata = _export_selection(archive, names, metadata)

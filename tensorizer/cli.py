@@ -231,18 +231,16 @@ def _list(args):
             )
 
 
-def _forward_input_options(args, *, allow_encrypted=False):
+def _forward_input_options(args, *, output=None):
     if (
         args.archive != "-"
         or args.http
         or args.s3
         or args.redis
         or args.max_range_retries
-        or (args.key_file is not None and not allow_encrypted)
     ):
-        input_kind = "a native" if allow_encrypted else "a plaintext native"
         raise ValueError(
-            f"--index-file requires {input_kind} archive on standard input"
+            "--index-file requires a native archive on standard input"
         )
     if args.spool_dir is not None:
         raise ValueError(
@@ -250,16 +248,14 @@ def _forward_input_options(args, *, allow_encrypted=False):
         )
     if getattr(args, "prefetch_workers", 1) != 1:
         raise ValueError("Index-guided input uses one sequential reader")
-    options = {
+    return {
         "length": args.stream_bytes,
         "max_archive_bytes": args.max_stream_bytes,
         "expected_index_sha256": args.expected_index_sha256,
         "expected_archive_sha256": args.stream_sha256,
+        "source_encryption_key": _key_file(args.key_file, output=output),
         "names": args.names or None,
     }
-    if allow_encrypted and args.key_file is not None:
-        options["source_encryption_key"] = _key_file(args.key_file)
-    return options
 
 
 def _verify(args):
@@ -269,7 +265,7 @@ def _verify(args):
         count = verify_archive_stream(
             sys.stdin.buffer,
             args.index_file,
-            **_forward_input_options(args, allow_encrypted=True),
+            **_forward_input_options(args),
         )
     else:
         with _reader(args) as reader:
@@ -938,16 +934,18 @@ def _export_safetensors(args):
     )
 
     if args.index_file is not None:
-        output = (
-            sys.stdout.buffer
-            if args.destination == "-"
-            else Path(args.destination)
+        destination = (
+            None if args.destination == "-" else Path(args.destination)
         )
+        output = sys.stdout.buffer if destination is None else destination
+        if destination is None and args.key_file is not None:
+            _check_output_file(output, args.key_file)
         export_safetensors_from_archive_stream(
             sys.stdin.buffer,
             args.index_file,
             output,
-            **_forward_input_options(args),
+            plaintext_output=args.plaintext_output,
+            **_forward_input_options(args, output=destination),
         )
         return
 
@@ -1606,7 +1604,7 @@ def main(argv=None):
     safe_export.add_argument(
         "--index-file",
         type=Path,
-        help="trusted native index snapshot for a plaintext stdin frame",
+        help="trusted native index snapshot for one stdin frame",
     )
     safe_export.set_defaults(run=_export_safetensors)
 
