@@ -268,6 +268,21 @@ frame to selected Safetensors over two pipes and compares the result with
 ordinary file export. It verifies that the next input record is readable and
 that a damaged footer yields a short stream and preserves an existing file.
 
+## Verify and rekey an encrypted pipe
+
+Install the `encryption` extra and `safetensors` to run this example.
+
+```sh
+python examples/encrypted_pipe_exchange.py
+```
+
+The script verifies a native ciphertext frame from a real pipe using an
+encrypted index snapshot, then writes a selected archive under a fresh key.
+It exports the same checked values over a second pipe as plaintext
+Safetensors and opens them with the official library. It checks that a wrong
+key fails, that plaintext output requires permission, and that a damaged
+authentication tag leaves the existing destination intact.
+
 ## Run inference with read-only mapped NumPy weights
 
 ```sh

@@ -243,6 +243,21 @@ until the source trailer verifies. Consumers can check the producer's success
 and parse the complete frame before using its values. For a selection whose
 tensors all have zero bytes, the header is held until verification succeeds.
 
+For an encrypted source, use an
+[encrypted snapshot](archive-operations.md#verify-and-rekey-an-encrypted-checkpoint-from-a-pipe)
+and explicitly allow plaintext output.
+
+```sh
+SNAPSHOT_SHA256="$(tensorizer export-archive-index model.tze model.index.tze --key-file model.key)"
+cat model.tze | tensorizer export-safetensors - encoder.safetensors encoder.weight \
+  --index-file model.index.tze --expected-index-sha256 "$SNAPSHOT_SHA256" \
+  --key-file model.key --plaintext-output
+```
+
+Pass `source_encryption_key` and `plaintext_output=True` for the same
+behavior in Python. The encrypted footer must authenticate before the
+complete Safetensors frame is emitted.
+
 The Python function is `export_safetensors_from_archive_stream`. The
 [pipe export example](../examples/streamed_safetensors_export.py) compares the
 wire bytes with file export, loads through the official Safetensors library,

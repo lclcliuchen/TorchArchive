@@ -186,6 +186,37 @@ The [forward selection example](../examples/streamed_checkpoint_selection.py)
 writes a selected frame and checks that the next application record is
 still readable on the original pipe.
 
+### Verify and rekey an encrypted checkpoint from a pipe
+
+Export a snapshot with the archive's key. Tensorizer encrypts the snapshot
+with that key and binds it to the source archive's authenticated framing.
+Keep the printed digest of the exact snapshot bytes. Re-exporting the same
+snapshot generates fresh encryption framing and a fresh digest.
+
+```sh
+SNAPSHOT_SHA256="$(tensorizer export-archive-index model.tze model.index.tze --key-file model.key)"
+cat model.tze | tensorizer verify - weight --index-file model.index.tze \
+  --expected-index-sha256 "$SNAPSHOT_SHA256" --key-file model.key
+cat model.tze | tensorizer repack-stream model.index.tze selected.tze weight \
+  --expected-index-sha256 "$SNAPSHOT_SHA256" --key-file model.key \
+  --output-key-file selected.key --compression preserve
+```
+
+The reader hashes and opens the snapshot, checks that the source framing
+matches its pin, then authenticates the full encrypted frame block by block.
+It also verifies the selected logical tensors and the final encrypted footer.
+The optional exact length and archive SHA-256 apply to the ciphertext.
+The input requires no scratch file and remains positioned at the next record.
+Repacking preserves encryption with the source key by default. A new output
+key rotates it. Use `--plaintext-output` for an authorized plaintext archive.
+
+In Python, pass `source_encryption_key` to `export_archive_index`,
+`verify_archive_stream`, or `repack_archive_stream`. Set
+`repack_archive_stream(..., encryption_key=...)` to rotate the output key.
+Run the [encrypted pipe example](../examples/encrypted_pipe_exchange.py)
+to check key rotation, verified Safetensors export, and rollback on a damaged
+footer.
+
 ### Compose a checkpoint and rename tensor keys
 
 Use `compose_archive` to copy selected tensors from open native archives or
