@@ -1130,6 +1130,10 @@ def _write_shard(path, archive, inputs, compression, key, cancel):
         else:
             for info in inputs:
                 _copy_tensor(writer, archive, info, cancel, preserve=preserve)
+    return _verify_written_shard(path, inputs, key, cancel)
+
+
+def _verify_written_shard(path, inputs, key, cancel):
     file, metadata = _regular_file(path)
     with file:
         digest = _file_digest(file, metadata, cancel)
@@ -1304,20 +1308,14 @@ def _split_source(source, manifest, source_key, cancel, expected_index_sha256):
             )
 
 
-def split_archive(
-    source,
+def _check_split_options(
     manifest,
-    *,
     max_shard_bytes,
-    names=None,
-    compression="raw",
-    source_encryption_key=None,
-    expected_index_sha256=None,
-    destination_encryption_key=None,
-    plaintext_output=False,
-    cancel=None,
+    compression,
+    destination_key,
+    plaintext_output,
+    cancel,
 ):
-    """Split a local path or open checkpoint reader into new verified shards."""
     budget = _positive_integer(max_shard_bytes, "Shard byte budget")
     if budget > MAX_OFFSET:
         raise ValueError(
@@ -1325,65 +1323,39 @@ def split_archive(
         )
     if compression not in (*CODECS, "preserve"):
         raise ValueError(f"Compression must be one of {(*CODECS, 'preserve')}")
-    if plaintext_output and destination_encryption_key is not None:
+    if plaintext_output and destination_key is not None:
         raise ValueError("Plaintext output cannot also have an encryption key")
     _validate_cancel(cancel)
     manifest = Path(manifest)
     if os.path.lexists(manifest):
         raise FileExistsError(f"Shard manifest already exists: {manifest}")
+    return manifest, budget
 
+
+def _publish_shard_generation(
+    manifest, budget, state_metadata, key, write_shards, finish_source, cancel
+):
     directory = staged = directory_identity = None
     try:
-        with _split_source(
-            source,
-            manifest,
-            source_encryption_key,
-            cancel,
-            expected_index_sha256,
-        ) as (
-            archive,
-            payloads,
-            needs_output_policy,
-        ):
-            key = destination_encryption_key
-            if key is None and not plaintext_output:
-                if needs_output_policy:
-                    raise ValueError(
-                        "An encrypted open source requires a destination key "
-                        "or plaintext_output=True"
-                    )
-                key = source_encryption_key
-            groups = _pack(archive, names, budget, cancel)
-            directory = Path(
-                tempfile.mkdtemp(prefix=_PREFIX, dir=manifest.parent)
-            )
-            directory_identity = _identity(directory.lstat())
-            verified = [
-                _write_shard(
-                    directory / _filename(number, key is not None),
-                    payloads,
-                    inputs,
-                    compression,
-                    key,
-                    cancel,
-                )
-                for number, inputs in enumerate(groups, start=1)
-            ]
-            data = {
-                "format": _FORMAT,
-                "version": _VERSION,
-                "directory": directory.name,
-                "encrypted": key is not None,
-                "max_shard_bytes": budget,
-                "state_metadata": archive.state_metadata,
-                "shards": [record for record, _ in verified],
-            }
-            with tempfile.NamedTemporaryFile(
-                mode="w+b", dir=directory, prefix=".manifest-", delete=False
-            ) as output:
-                staged = Path(output.name)
-                staged_digest = _write_manifest(output, data, key)
-                staged_revision = _revision(os.fstat(output.fileno()))
+        directory = Path(tempfile.mkdtemp(prefix=_PREFIX, dir=manifest.parent))
+        directory_identity = _identity(directory.lstat())
+        verified = write_shards(directory)
+        data = {
+            "format": _FORMAT,
+            "version": _VERSION,
+            "directory": directory.name,
+            "encrypted": key is not None,
+            "max_shard_bytes": budget,
+            "state_metadata": state_metadata,
+            "shards": [record for record, _ in verified],
+        }
+        with tempfile.NamedTemporaryFile(
+            mode="w+b", dir=directory, prefix=".manifest-", delete=False
+        ) as output:
+            staged = Path(output.name)
+            staged_digest = _write_manifest(output, data, key)
+            staged_revision = _revision(os.fstat(output.fileno()))
+        finish_source()
         _sync_directory(directory)
         _sync_directory(manifest.parent)
         _cancel_if_requested(cancel)
@@ -1417,6 +1389,72 @@ def split_archive(
     with suppress(OSError):
         staged.unlink()
     return manifest
+
+
+def split_archive(
+    source,
+    manifest,
+    *,
+    max_shard_bytes,
+    names=None,
+    compression="raw",
+    source_encryption_key=None,
+    expected_index_sha256=None,
+    destination_encryption_key=None,
+    plaintext_output=False,
+    cancel=None,
+):
+    """Split a local path or open checkpoint reader into new verified shards."""
+    manifest, budget = _check_split_options(
+        manifest,
+        max_shard_bytes,
+        compression,
+        destination_encryption_key,
+        plaintext_output,
+        cancel,
+    )
+    with ExitStack() as inputs:
+        archive, payloads, needs_output_policy = inputs.enter_context(
+            _split_source(
+                source,
+                manifest,
+                source_encryption_key,
+                cancel,
+                expected_index_sha256,
+            )
+        )
+        key = destination_encryption_key
+        if key is None and not plaintext_output:
+            if needs_output_policy:
+                raise ValueError(
+                    "An encrypted open source requires a destination key "
+                    "or plaintext_output=True"
+                )
+            key = source_encryption_key
+        groups = _pack(archive, names, budget, cancel)
+
+        def write_shards(directory):
+            return [
+                _write_shard(
+                    directory / _filename(number, key is not None),
+                    payloads,
+                    group,
+                    compression,
+                    key,
+                    cancel,
+                )
+                for number, group in enumerate(groups, start=1)
+            ]
+
+        return _publish_shard_generation(
+            manifest,
+            budget,
+            archive.state_metadata,
+            key,
+            write_shards,
+            inputs.close,
+            cancel,
+        )
 
 
 def _merge_names(reader, names, cancel):

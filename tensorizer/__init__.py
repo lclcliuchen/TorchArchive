@@ -89,6 +89,7 @@ from .shards import (
     merge_sharded_archive,
     split_archive,
 )
+from .stream_shards import split_archive_stream
 from .torch_checkpoint import (
     TorchCheckpointNode,
     TorchCheckpointPlan,
@@ -179,6 +180,7 @@ __all__ = [
     "save_state_dict_to_stream",
     "save_torch_checkpoint",
     "split_archive",
+    "split_archive_stream",
     "verify_archive_stream",
     "verify_module",
 ]

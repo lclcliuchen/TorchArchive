@@ -293,28 +293,34 @@ class _ArchiveFrame:
             self._physical.update(block)
         return block
 
-    def _stored_bytes(self, info):
+    def _stored_bytes(self, info, check_cancel):
         field = f"tensor {info.name!r}"
         for start in range(0, info.stored_nbytes, CHUNK_BYTES):
+            if check_cancel is not None:
+                check_cancel()
             size = min(info.stored_nbytes - start, CHUNK_BYTES)
             yield self._read_exact(size, field)
 
-    def visit_tensors(self, selected, visit):
+    def visit_tensors(self, selected, visit, *, check_cancel=None):
         def visit_decoded(info, stored):
             with closing(
                 _decode_tensor_chunks(info, stored, CHUNK_BYTES)
             ) as decoded:
                 visit(info, decoded)
 
-        self.visit_stored_tensors(selected, visit_decoded)
+        self.visit_stored_tensors(
+            selected, visit_decoded, check_cancel=check_cancel
+        )
 
-    def visit_stored_tensors(self, selected, visit):
+    def visit_stored_tensors(self, selected, visit, *, check_cancel=None):
+        if check_cancel is not None:
+            check_cancel()
         if HEADER.unpack(self._read_exact(HEADER.size, "header")) != (MAGIC, 0):
             raise ArchiveError(
                 "Expected a plaintext native archive with supported flags"
             )
         for name, info in self._entries.items():
-            with closing(self._stored_bytes(info)) as stored:
+            with closing(self._stored_bytes(info, check_cancel)) as stored:
                 if name in selected:
                     visit(info, stored)
                 else:
@@ -323,6 +329,8 @@ class _ArchiveFrame:
 
         with memoryview(self._index) as index:
             for start in range(0, len(index), CHUNK_BYTES):
+                if check_cancel is not None:
+                    check_cancel()
                 with index[start : start + CHUNK_BYTES] as expected:
                     if self._read_exact(len(expected), "index") != expected:
                         raise IntegrityError(
