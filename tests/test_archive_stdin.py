@@ -519,3 +519,39 @@ def test_encrypted_index_stdin_export_requires_explicit_plaintext(tmp_path):
     assert b"plaintext_output=True" in rejected.stderr
     output = _run([*command, "--plaintext-output"], frame)
     assert safe.load(output.stdout)["weight"].equal(weights)
+
+
+def test_cli_splits_pinned_stdin_and_preserves_publication_on_failure(
+    archive, tmp_path
+):
+    from tensorizer import ShardedArchiveReader, export_archive_index
+
+    source, weights = archive
+    index, manifest = tmp_path / "trusted.index", tmp_path / "model.tzm"
+    anchor = export_archive_index(source, index)
+    arguments = [
+        "split-stream",
+        str(index),
+        str(manifest),
+        "weight",
+        "unused",
+        "--max-shard-bytes",
+        str(weights["weight"].nbytes),
+        "--expected-index-sha256",
+        anchor,
+        "--compression",
+        "preserve",
+    ]
+    complete = source.read_bytes()
+    faulty = complete[:-1] + bytes((complete[-1] ^ 1,))
+    result = _run(arguments, faulty, check=False)
+    assert result.returncode == 1 and b"footer differs" in result.stderr
+    assert not manifest.exists() and not list(
+        tmp_path.glob(".tensorizer-shards-*")
+    )
+    result = _run(arguments, complete + b"following record")
+    assert not result.stdout
+    with ShardedArchiveReader(manifest) as reader:
+        assert len(reader.shard_files) == 2
+        assert list(reader) == ["weight", "unused"]
+        assert all(reader[name].equal(weights[name]) for name in reader)

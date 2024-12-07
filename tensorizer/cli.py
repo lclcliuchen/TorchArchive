@@ -489,6 +489,20 @@ def _export_archive_index(args):
     print(digest)
 
 
+def _forward_copy_settings(args, destination):
+    return {
+        "expected_index_sha256": args.expected_index_sha256,
+        "expected_archive_sha256": args.stream_sha256,
+        "length": args.stream_bytes,
+        "max_archive_bytes": args.max_stream_bytes,
+        "max_index_bytes": args.max_index_bytes,
+        "names": args.names or None,
+        "compression": args.compression,
+        "source_encryption_key": _key_file(args.key_file, output=destination),
+        "plaintext_output": args.plaintext_output,
+    }
+
+
 def _repack_archive_stream(args):
     from .archive_index import repack_archive_stream
 
@@ -502,16 +516,23 @@ def _repack_archive_stream(args):
         sys.stdin.buffer,
         args.index,
         output,
-        expected_index_sha256=args.expected_index_sha256,
-        expected_archive_sha256=args.stream_sha256,
-        length=args.stream_bytes,
-        max_archive_bytes=args.max_stream_bytes,
-        max_index_bytes=args.max_index_bytes,
-        names=args.names or None,
-        compression=args.compression,
-        source_encryption_key=_key_file(args.key_file, output=destination),
         encryption_key=_key_file(args.output_key_file, output=destination),
-        plaintext_output=args.plaintext_output,
+        **_forward_copy_settings(args, destination),
+    )
+
+
+def _split_archive_stream(args):
+    from .stream_shards import split_archive_stream
+
+    split_archive_stream(
+        sys.stdin.buffer,
+        args.index,
+        args.manifest,
+        max_shard_bytes=args.max_shard_bytes,
+        destination_encryption_key=_key_file(
+            args.output_key_file, output=args.manifest
+        ),
+        **_forward_copy_settings(args, args.manifest),
     )
 
 
@@ -606,6 +627,25 @@ def _archive_stream_options(parser):
     options.add_argument(
         "--stream-sha256", help="trusted SHA-256 of the input archive bytes"
     )
+
+
+def _forward_copy_arguments(parser):
+    parser.add_argument("names", nargs="*")
+    parser.add_argument("--expected-index-sha256", required=True)
+    parser.add_argument("--stream-sha256")
+    parser.add_argument("--stream-bytes", type=int)
+    parser.add_argument("--max-stream-bytes", type=int)
+    parser.add_argument("--max-index-bytes", type=int, default=MAX_INDEX_BYTES)
+    parser.add_argument(
+        "--compression",
+        choices=(*CODECS, "preserve"),
+        default="raw",
+        help="re-encode tensors or preserve their existing stored bytes",
+    )
+    _key_option(parser)
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--output-key-file", type=Path)
+    output.add_argument("--plaintext-output", action="store_true")
 
 
 def _tensor_digest_option(parser):
@@ -2105,25 +2145,23 @@ def main(argv=None):
         "destination",
         help="native archive path or '-' for binary standard output",
     )
-    repack_stream.add_argument("names", nargs="*")
-    repack_stream.add_argument("--expected-index-sha256", required=True)
-    repack_stream.add_argument("--stream-sha256")
-    repack_stream.add_argument("--stream-bytes", type=int)
-    repack_stream.add_argument("--max-stream-bytes", type=int)
-    repack_stream.add_argument(
-        "--max-index-bytes", type=int, default=MAX_INDEX_BYTES
-    )
-    repack_stream.add_argument(
-        "--compression",
-        choices=(*CODECS, "preserve"),
-        default="raw",
-        help="re-encode tensors or preserve their existing stored bytes",
-    )
-    _key_option(repack_stream)
-    repack_stream_output = repack_stream.add_mutually_exclusive_group()
-    repack_stream_output.add_argument("--output-key-file", type=Path)
-    repack_stream_output.add_argument("--plaintext-output", action="store_true")
+    _forward_copy_arguments(repack_stream)
     repack_stream.set_defaults(run=_repack_archive_stream)
+
+    split_stream = commands.add_parser(
+        "split-stream",
+        help="publish native shards from one stdin frame and a trusted index",
+    )
+    split_stream.add_argument("index", type=Path)
+    split_stream.add_argument("manifest", type=Path)
+    _forward_copy_arguments(split_stream)
+    split_stream.add_argument(
+        "--max-shard-bytes",
+        type=int,
+        required=True,
+        help="uncompressed bytes per shard",
+    )
+    split_stream.set_defaults(run=_split_archive_stream)
 
     repack = commands.add_parser(
         "repack",
