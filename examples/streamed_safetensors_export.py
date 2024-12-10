@@ -3,13 +3,12 @@
 import hashlib
 import json
 import os
-import shutil
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import torch
+from _pipe_input import source_pipe
 from safetensors import SafetensorError
 from safetensors.torch import load
 
@@ -22,25 +21,6 @@ from tensorizer import (
 )
 
 NAME = "decoder.weight"
-FOLLOWING_RECORD = b"next application record"
-
-
-@contextmanager
-def source_pipe(pool, source):
-    reader, writer = os.pipe()
-
-    def send():
-        with os.fdopen(writer, "wb") as sink, source.open("rb") as file:
-            shutil.copyfileobj(file, sink, 1 << 16)
-            sink.write(FOLLOWING_RECORD)
-
-    producer = pool.submit(send)
-    try:
-        with os.fdopen(reader, "rb") as stream:
-            yield stream
-            assert stream.read(len(FOLLOWING_RECORD)) == FOLLOWING_RECORD
-    finally:
-        producer.result()
 
 
 def export_over_pipes(pool, source, index, options, *, corrupt=False):

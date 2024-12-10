@@ -9,8 +9,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import torch
+from _pipe_input import source_pipe
 from safetensors.torch import load
-from streamed_safetensors_export import export_over_pipes, source_pipe
+from streamed_safetensors_export import export_over_pipes
 
 from tensorizer import (
     ArchiveReader,
