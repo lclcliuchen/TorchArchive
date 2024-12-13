@@ -268,6 +268,18 @@ frame to selected Safetensors over two pipes and compares the result with
 ordinary file export. It verifies that the next input record is readable and
 that a damaged footer yields a short stream and preserves an existing file.
 
+## Pipe a native model into independent shards
+
+```sh
+python examples/shard_from_pipe.py
+```
+
+The example selects model weights from a native checkpoint supplied over a
+pipe and verifies the same member digests as file-based sharding. It restores
+a fresh meta module and checks the shared parameter across two shard files
+and the exact model output. A damaged source footer leaves no published
+manifest or staged generation behind.
+
 ## Verify and rekey an encrypted pipe
 
 Install the `encryption` extra and `safetensors` to run this example.

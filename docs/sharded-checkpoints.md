@@ -76,6 +76,35 @@ Encrypted source archives carry their key to the destination by default.
 Set `destination_encryption_key` to rotate the key or encrypt plaintext
 input. The resulting manifest and all shards use the same key.
 
+### Publish shards from a native pipe
+
+Create a [trusted index snapshot](archive-operations.md#repack-a-native-checkpoint-from-a-pipe)
+first. The byte budget is uncompressed payload bytes. Names in a
+`split-stream` selection are written in their original source order.
+
+```sh
+INDEX_SHA256="$(tensorizer export-archive-index model.tza model.index)"
+cat model.tza | tensorizer split-stream model.index model.tzm weight bias \
+  --expected-index-sha256 "$INDEX_SHA256" --max-shard-bytes 67108864 \
+  --compression preserve
+```
+
+The reader consumes one source frame and stages shard files directly. It
+verifies every selected digest, the original index and footer, and the staged
+shards before publishing the manifest. A malformed source or cancellation
+removes the unpublished generation. Keep the manifest and generation
+directory together.
+
+For an encrypted frame, use an
+[encrypted index snapshot](archive-operations.md#verify-and-rekey-an-encrypted-checkpoint-from-a-pipe)
+and pass `--key-file`. Shards retain the source key by default. Pass
+`--output-key-file` to rotate the key or `--plaintext-output` to authorize
+plaintext. For Python, use `split_archive_stream` with the archive stream and
+snapshot path. The
+[pipe-to-shard example](../examples/shard_from_pipe.py) checks the same
+member digests as file-based sharding and restores a model whose tied
+weights are in separate shards.
+
 ### Load module weights directly from shards
 
 ```python

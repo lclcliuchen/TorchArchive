@@ -19,6 +19,8 @@ CPU encoding. `unpack` can accept tensor names to export a subset. The same
 commands are available through `python -m tensorizer`. Pass
 `--compression preserve` to `repack`, `repack-stream`, `split-archive`, or
 `merge-shards` to keep each selected tensor's verified raw or zlib bytes.
+Use [`split-stream`](sharded-checkpoints.md#publish-shards-from-a-native-pipe)
+to publish verified shards from one native frame on standard input.
 
 Use `--max-selection-bytes` with `unpack` to bound the combined decoded
 tensor sizes. The command checks the index before reading selected payloads or
