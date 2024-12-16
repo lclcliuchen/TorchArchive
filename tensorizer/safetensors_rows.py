@@ -26,6 +26,7 @@ from .rows import (
     _copy_sparse_rows,
     _DigestWriter,
     _gather_indices,
+    _page_byte_ranges,
     _page_bytes,
     _row_index,
     _sparse_byte_ranges,
@@ -307,14 +308,22 @@ class SafetensorsRowReader:
         if start == stop:
             return
         width = self._block_bytes
+        blocks = range(start // width, (stop - 1) // width + 1)
+        spans = _page_byte_ranges(
+            blocks, width, location.offset, location.nbytes
+        )
         with self._reader._open_shard(
             path, shard.identity, shard.size, pinned=True
         ) as (file, _, _):
-            for block in range(start // width, (stop - 1) // width + 1):
-                offset = block * width
-                data = self._read_block(name, location, table, file, block)
-                left, right = max(offset, start), min(offset + len(data), stop)
-                yield data[left - offset : right - offset]
+            with sequential_ranges(coalesce_ranges(spans), file) as read:
+                for block in blocks:
+                    offset = block * width
+                    data = self._read_block(
+                        name, location, table, file, block, read_at=read
+                    )
+                    left = max(offset, start)
+                    right = min(offset + len(data), stop)
+                    yield data[left - offset : right - offset]
 
     def _check_selection_size(self, nbytes):
         if nbytes > min(

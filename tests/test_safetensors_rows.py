@@ -107,8 +107,7 @@ def test_s3_read_rows_checks_only_intersecting_blocks(publication, tmp_path):
         header = 8 + struct.unpack_from("<Q", wire)[0]
         version = selected.publication.version_id
         assert _ranges(server) == [
-            (path, version, header, header + _BLOCK - 1),
-            (path, version, header + _BLOCK, header + 2 * _BLOCK - 1),
+            (path, version, header, header + 2 * _BLOCK - 1),
         ]
         server.events.clear()
         assert torch.equal(rows.read_rows(_NAME, 32768, 32769), reference[-1:])

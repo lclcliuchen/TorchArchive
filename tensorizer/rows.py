@@ -416,6 +416,12 @@ def _gather_indices(indices, count, limit, *, materialize):
     return result
 
 
+def _page_byte_ranges(pages, page_bytes, offset, nbytes):
+    for page in pages:
+        start = page * page_bytes
+        yield offset + start, offset + min(start + page_bytes, nbytes)
+
+
 def _sparse_byte_ranges(indices, order, row_bytes, page_bytes, offset, nbytes):
     next_page = 0
     for position in order:
@@ -525,13 +531,7 @@ class TensorRowReader:
     def _copy_rows(self, info, first, stop, destination):
         page_bytes = self._page_bytes
         pages = range(first // page_bytes, (stop - 1) // page_bytes + 1)
-        ranges = (
-            (
-                info.offset + page * page_bytes,
-                info.offset + min((page + 1) * page_bytes, info.nbytes),
-            )
-            for page in pages
-        )
+        ranges = _page_byte_ranges(pages, page_bytes, info.offset, info.nbytes)
         with self._page_window(ranges) as read_at:
             for page in pages:
                 offset = page * page_bytes
