@@ -2,6 +2,7 @@ import hashlib
 import json
 import struct
 
+import numpy as np
 import pytest
 import torch
 
@@ -136,6 +137,68 @@ def test_s3_read_rows_checks_only_intersecting_blocks(publication, tmp_path):
         rows.write_archive(output, _NAME, 253, 259)
         with ArchiveReader(output) as reader:
             assert torch.equal(reader.read(_NAME), reference[253:259])
+
+
+def test_safetensors_rows_fill_the_exact_caller_owned_numpy_span(
+    publication, tmp_path, monkeypatch
+):
+    server, client, receipt, _, reference, path, wire = publication
+    catalog, anchor = _build(
+        tmp_path, receipt, client, names=(_NAME, "z.empty", "z.empty-width")
+    )
+    expected = reference[253:259].numpy()
+    version = next(
+        item.publication.version_id
+        for item in receipt.shards
+        if item.uri.endswith(path.split("/")[-1])
+    )
+    with receipt.open_reader(
+        s3_client=client, max_selection_bytes=16
+    ) as network:
+        rows = SafetensorsRowReader(network, catalog, expected_sha256=anchor)
+        network.info(_NAME)
+        arena = np.full((12, 4), -123, dtype=">f4")
+        destination = arena[4:10]
+
+        def reject_allocation(*args, **kwargs):
+            pytest.fail(
+                "Loading rows into NumPy should not allocate a PyTorch tensor"
+            )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch, "empty", reject_allocation)
+            server.events.clear()
+            assert (
+                rows.read_numpy_rows_into(_NAME, 253, 259, destination)
+                is destination
+            )
+        np.testing.assert_array_equal(destination, expected)
+        np.testing.assert_array_equal(arena[:4], -123)
+        np.testing.assert_array_equal(arena[10:], -123)
+        header = 8 + struct.unpack_from("<Q", wire)[0]
+        assert _ranges(server) == [
+            (path, version, header, header + 2 * _BLOCK - 1)
+        ]
+
+        server.events.clear()
+        invalid = arena[:, ::2]
+        with pytest.raises(ArchiveError, match="writable and C-contiguous"):
+            rows.read_numpy_rows_into(_NAME, 253, 259, invalid)
+        with pytest.raises(ArchiveError, match="shape or dtype"):
+            rows.read_numpy_rows_into(_NAME, 254, 259, destination)
+        with pytest.raises(ArchiveError, match="materialization byte limit"):
+            rows.read_rows(_NAME, 253, 259)
+        assert not _ranges(server)
+        empty = np.empty((0, 5), dtype="V2")
+        assert (
+            rows.read_numpy_rows_into("z.empty", 0, 0, empty, allow_opaque=True)
+            is empty
+        )
+        empty_width = np.empty((2, 0), dtype=np.float32)
+        assert (
+            rows.read_numpy_rows_into("z.empty-width", 1, 3, empty_width)
+            is empty_width
+        )
 
 
 def test_http_mirror_reads_with_same_catalog_and_checks_revision(

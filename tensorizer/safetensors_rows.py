@@ -13,7 +13,14 @@ import torch
 
 from ._prefetch import coalesce_ranges, sequential_ranges
 from ._ranges import MAX_RANGE_BYTES
-from .archive import ArchiveWriter, _AtomicFile, _separate_paths, _write
+from .archive import (
+    ArchiveWriter,
+    _AtomicFile,
+    _copy_payload_bytes,
+    _numpy_destination,
+    _separate_paths,
+    _write,
+)
 from .format import (
     DTYPES,
     MAX_INDEX_BYTES,
@@ -361,13 +368,31 @@ class SafetensorsRowReader:
             self._check_selection_size(nbytes)
 
             def fill(target):
-                offset = 0
                 with closing(blocks):
-                    for data in blocks:
-                        target[offset : offset + len(data)] = data
-                        offset += len(data)
+                    _copy_payload_bytes(target, blocks)
 
             return self._materialize(dtype, shape, nbytes, fill)
+
+    def read_numpy_rows_into(
+        self, name, start, stop, destination, *, allow_opaque=False
+    ):
+        """Verify a row range into caller-owned, writable NumPy storage.
+
+        Discard or refill the destination if a payload read or verification fails.
+        """
+        with self._reader._lock:
+            _, shape, _, blocks = self._selection(name, start, stop)
+            raw, swap_lane = _numpy_destination(
+                self._reader.info(name),
+                destination,
+                allow_opaque=allow_opaque,
+                shape=shape,
+            )
+            with closing(blocks):
+                _copy_payload_bytes(raw, blocks)
+            if swap_lane > 1:
+                raw.view(f"u{swap_lane}").byteswap(inplace=True)
+        return destination
 
     def gather_rows(self, name, indices):
         """Return rows in request order, checking each selected block once."""
