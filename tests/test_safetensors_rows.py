@@ -401,3 +401,57 @@ def test_sparse_safetensors_reads_each_block_of_the_receipt_version_once(
             (path, version, header + 78 * _BLOCK, header + 79 * _BLOCK - 1),
             (path, version, header + 128 * _BLOCK, len(wire) - 1),
         ]
+
+
+def test_sparse_numpy_rows_refill_the_original_buffer_after_failed_block(
+    publication, tmp_path
+):
+    server, client, receipt, _, values, path, wire = publication
+    catalog, anchor = _build(tmp_path, receipt, client)
+    indices = [521, 3, 520, 3]
+    destination = np.full((len(indices), 4), -71, dtype=np.float32)
+    expected = values[indices].numpy()
+    payload = 8 + struct.unpack_from("<Q", wire)[0]
+    offset = payload + 2 * _BLOCK + 15
+    selected = server.object(path)
+    version = selected.current
+    etag, original = selected.versions[version]
+    altered = (
+        original[:offset]
+        + bytes((original[offset] ^ 1,))
+        + original[offset + 1 :]
+    )
+    with receipt.open_reader(
+        s3_client=client, max_selection_bytes=16
+    ) as network:
+        rows = SafetensorsRowReader(network, catalog, expected_sha256=anchor)
+        network.info(_NAME)
+        with server.lock:
+            selected.versions[version] = (etag, altered)
+        try:
+            server.events.clear()
+            with pytest.raises(IntegrityError, match="row block 2"):
+                rows.gather_numpy_rows_into(_NAME, indices, destination)
+            assert _ranges(server) == [
+                (path, version, payload, payload + _BLOCK - 1),
+                (path, version, payload + 2 * _BLOCK, payload + 3 * _BLOCK - 1),
+            ]
+            np.testing.assert_array_equal(destination[[1, 3]], expected[[1, 3]])
+            np.testing.assert_array_equal(destination[[0, 2]], -71)
+        finally:
+            with server.lock:
+                selected.versions[version] = (etag, original)
+
+        assert (
+            rows.gather_numpy_rows_into(_NAME, indices, destination)
+            is destination
+        )
+        np.testing.assert_array_equal(destination, expected)
+        empty = np.empty((0, 4), dtype=np.float32)
+        server.events.clear()
+        assert rows.gather_numpy_rows_into(_NAME, [], empty) is empty
+        with pytest.raises(ValueError, match="row index"):
+            rows.gather_numpy_rows_into(
+                _NAME, [len(values)] * len(indices), destination
+            )
+        assert not _ranges(server)

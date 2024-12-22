@@ -396,13 +396,40 @@ class SafetensorsRowReader:
 
     def gather_rows(self, name, indices):
         """Return rows in request order, checking each selected block once."""
+        return self._gather_rows(name, indices)
+
+    def gather_numpy_rows_into(
+        self, name, indices, destination, *, allow_opaque=False
+    ):
+        """Fill caller-owned NumPy rows in request order from verified blocks.
+
+        Discard or refill the destination after any payload verification failure.
+        """
+        if destination is None:
+            raise TypeError("Tensor destination must be a NumPy array")
+        return self._gather_rows(
+            name, indices, destination=destination, allow_opaque=allow_opaque
+        )
+
+    def _gather_rows(
+        self, name, indices, *, destination=None, allow_opaque=False
+    ):
         with self._reader._lock:
             path, shard, record, location, table = self._bound_tensor(name)
             count = len(indices)
             height = record.shape[0]
             row_bytes = location.nbytes // height if height else 0
             nbytes = count * row_bytes
-            self._check_selection_size(nbytes)
+            shape = (count, *record.shape[1:])
+            if destination is None:
+                self._check_selection_size(nbytes)
+            else:
+                raw, swap_lane = _numpy_destination(
+                    self._reader.info(name),
+                    destination,
+                    allow_opaque=allow_opaque,
+                    shape=shape,
+                )
             chosen = _gather_indices(
                 indices, count, height, materialize=bool(nbytes)
             )
@@ -439,9 +466,14 @@ class SafetensorsRowReader:
                             order=order,
                         )
 
-            return self._materialize(
-                record.dtype, (count, *record.shape[1:]), nbytes, fill
-            )
+            if destination is None:
+                return self._materialize(record.dtype, shape, nbytes, fill)
+            if nbytes:
+                with memoryview(raw) as target:
+                    fill(target)
+                if swap_lane > 1:
+                    raw.view(f"u{swap_lane}").byteswap(inplace=True)
+            return destination
 
     def write_archive(
         self,
