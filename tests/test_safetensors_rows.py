@@ -455,3 +455,54 @@ def test_sparse_numpy_rows_refill_the_original_buffer_after_failed_block(
                 _NAME, [len(values)] * len(indices), destination
             )
         assert not _ranges(server)
+
+
+def test_http_row_catalog_accepts_verified_local_header_fingerprints(
+    publication, tmp_path, storage_server
+):
+    from tensorizer import fingerprint_safetensors_index
+
+    server, _, _, _, reference, _, wire = publication
+    raw_index = server.object(INDEX_PATH).data
+    member = json.loads(raw_index)["weight_map"][_NAME]
+    local_index = tmp_path / INDEX_NAME
+    local_index.write_bytes(raw_index)
+    local_member = tmp_path / member
+    local_member.parent.mkdir(parents=True, exist_ok=True)
+    local_member.write_bytes(wire)
+    fingerprints = fingerprint_safetensors_index(local_index, names=[_NAME])
+    storage_server.objects[INDEX_NAME] = _Object(
+        raw_index, '"index-v1"', "index-v1"
+    )
+    storage_server.objects[member] = _Object(wire, '"member-v1"', "member-v1")
+    catalog = tmp_path / "direct-http.rows"
+    with RemoteSafetensorsIndexReader(
+        storage_server.index, http=True, **fingerprints
+    ) as remote:
+        anchor = build_safetensors_row_catalog(
+            remote, catalog, names=[_NAME], block_bytes=_BLOCK
+        )
+        assert anchor == _sha(catalog.read_bytes())
+        rows = SafetensorsRowReader(remote, catalog, expected_sha256=anchor)
+        assert rows.read_rows(_NAME, 350, 357).equal(reference[350:357])
+
+    without_header = {
+        key: value
+        for key, value in fingerprints.items()
+        if key != "shard_header_sha256"
+    }
+    before = catalog.read_bytes()
+    with RemoteSafetensorsIndexReader(
+        storage_server.index, http=True, **without_header
+    ) as remote:
+        storage_server.requests.clear()
+        with pytest.raises(IntegrityError, match="trusted shard-header"):
+            build_safetensors_row_catalog(
+                remote, catalog, names=[_NAME], block_bytes=_BLOCK
+            )
+        header_bytes = 8 + struct.unpack_from("<Q", wire)[0]
+        assert all(
+            span is None or span[1] < header_bytes
+            for _, _, span, *_ in storage_server.requests
+        )
+        assert catalog.read_bytes() == before

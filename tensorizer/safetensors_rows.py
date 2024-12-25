@@ -100,9 +100,7 @@ def build_safetensors_row_catalog(
                 "A Safetensors row catalog needs at least one tensor"
             )
         if any(
-            reader._expected_shards is None
-            or reader._expected_shards[path].header_sha256 is None
-            for path in groups
+            reader._expected_header_digest(path) is None for path in groups
         ) or any(
             reader._expected_tensor_digest(name) is None for name in selected
         ):

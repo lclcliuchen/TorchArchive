@@ -443,6 +443,18 @@ class RemoteSafetensorsIndexReader(Mapping):
             file.seek(0)
             yield file, actual, size
 
+    def _expected_header_digest(self, path):
+        identity = (self._expected_shards or {}).get(path)
+        header_pin = identity.header_sha256 if identity is not None else None
+        if self._expected_headers is not None:
+            provided = _required_shard_header(path, self._expected_headers)
+            if header_pin is not None and provided != header_pin:
+                raise IntegrityError(
+                    f"Conflicting Safetensors header digests for {'/'.join(path)!r}"
+                )
+            header_pin = provided
+        return header_pin
+
     def _admit(self, path):
         if path in self._shards:
             return
@@ -453,14 +465,7 @@ class RemoteSafetensorsIndexReader(Mapping):
                 raise IntegrityError(
                     f"Expected Safetensors identity is missing for {'/'.join(path)!r}"
                 )
-        header_pin = expected.header_sha256 if expected is not None else None
-        if self._expected_headers is not None:
-            provided = _required_shard_header(path, self._expected_headers)
-            if header_pin is not None and provided != header_pin:
-                raise IntegrityError(
-                    f"Conflicting Safetensors header digests for {'/'.join(path)!r}"
-                )
-            header_pin = provided
+        header_pin = self._expected_header_digest(path)
         with self._open_shard(
             path, expected, self._expected_sizes.get(path)
         ) as (file, identity, size):
