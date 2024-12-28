@@ -458,7 +458,7 @@ def test_sparse_numpy_rows_refill_the_original_buffer_after_failed_block(
 
 
 def test_http_row_catalog_accepts_verified_local_header_fingerprints(
-    publication, tmp_path, storage_server
+    publication, tmp_path, storage_server, capsys
 ):
     from tensorizer import fingerprint_safetensors_index
 
@@ -506,3 +506,24 @@ def test_http_row_catalog_accepts_verified_local_header_fingerprints(
             for _, _, span, *_ in storage_server.requests
         )
         assert catalog.read_bytes() == before
+
+    report = tmp_path / "local-fingerprints.json"
+    report.write_text(json.dumps(fingerprints))
+    cli_catalog = tmp_path / "cli-http.rows"
+    commands = [
+        "build-safetensors-row-catalog",
+        storage_server.index,
+        str(cli_catalog),
+        _NAME,
+        "--http",
+        "--block-bytes",
+        str(_BLOCK),
+    ]
+    storage_server.requests.clear()
+    with pytest.raises(SystemExit, match="1"):
+        main(commands)
+    assert "--fingerprint-file" in capsys.readouterr().err
+    assert not cli_catalog.exists() and not storage_server.requests
+    main([*commands, "--fingerprint-file", str(report)])
+    assert capsys.readouterr().out.strip() == anchor
+    assert cli_catalog.read_bytes() == before

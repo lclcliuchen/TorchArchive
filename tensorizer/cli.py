@@ -878,8 +878,6 @@ def _fingerprint_safetensors(args):
 
 
 def _safetensors_import_pins(args, *, sharded=False):
-    from .safetensors_io import _open_local, _read_exact, _verify_source
-
     primary = "expected_index_sha256" if sharded else "expected_header_sha256"
     expected = args.index_sha256 if sharded else args.header_sha256
     digests = _tensor_digests(args)
@@ -890,7 +888,16 @@ def _safetensors_import_pins(args, *, sharded=False):
         raise ValueError(
             "--fingerprint-file already supplies the expected Safetensors digests"
         )
-    _separate_paths(report, args.destination)
+    return _read_safetensors_fingerprint(
+        report, args.destination, sharded=sharded
+    )
+
+
+def _read_safetensors_fingerprint(report, destination, *, sharded):
+    from .safetensors_io import _open_local, _read_exact, _verify_source
+
+    primary = "expected_index_sha256" if sharded else "expected_header_sha256"
+    _separate_paths(report, destination)
     file, initial = _open_local(report)
     with file:
         if not 2 <= initial.st_size <= MAX_INDEX_BYTES:
@@ -1136,13 +1143,35 @@ def _restore_s3_safetensors(args):
 
 def _build_safetensors_row_catalog(args):
     from .safetensors_receipt import load_s3_safetensors_receipt
+    from .safetensors_remote import RemoteSafetensorsIndexReader
     from .safetensors_rows import build_safetensors_row_catalog
 
-    _separate_paths(args.receipt, args.catalog)
-    receipt = load_s3_safetensors_receipt(
-        args.receipt, expected_sha256=args.receipt_sha256
-    )
-    with receipt.open_reader(timeout=args.timeout) as reader:
+    if args.http:
+        if args.receipt_sha256 is not None:
+            raise ValueError(
+                "A receipt fingerprint requires an S3 receipt source"
+            )
+        if args.fingerprint_file is None:
+            raise ValueError(
+                "HTTP catalog construction requires --fingerprint-file"
+            )
+        pins = _read_safetensors_fingerprint(
+            args.fingerprint_file, args.catalog, sharded=True
+        )
+        source = RemoteSafetensorsIndexReader(
+            args.source, http=True, timeout=args.timeout, **pins
+        )
+    else:
+        if args.fingerprint_file is not None:
+            raise ValueError(
+                "--fingerprint-file requires --http for catalog construction"
+            )
+        _separate_paths(Path(args.source), args.catalog)
+        receipt = load_s3_safetensors_receipt(
+            args.source, expected_sha256=args.receipt_sha256
+        )
+        source = receipt.open_reader(timeout=args.timeout)
+    with source as reader:
         checksum = build_safetensors_row_catalog(
             reader, args.catalog, names=args.names, block_bytes=args.block_bytes
         )
@@ -1743,11 +1772,15 @@ def main(argv=None):
 
     build_safe_rows = commands.add_parser(
         "build-safetensors-row-catalog",
-        help="build a block verification catalog from an S3 receipt",
+        help="build a block verification catalog from a pinned Safetensors checkpoint",
     )
-    build_safe_rows.add_argument("receipt", type=Path)
+    build_safe_rows.add_argument(
+        "source", help="S3 publication receipt or an HTTP index URL with --http"
+    )
     build_safe_rows.add_argument("catalog", type=Path)
     build_safe_rows.add_argument("names", nargs="+")
+    build_safe_rows.add_argument("--http", action="store_true")
+    build_safe_rows.add_argument("--fingerprint-file", type=Path)
     build_safe_rows.add_argument("--receipt-sha256")
     build_safe_rows.add_argument(
         "--block-bytes", type=int, default=MAX_RANGE_BYTES
