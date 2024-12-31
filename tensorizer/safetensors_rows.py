@@ -18,6 +18,7 @@ from .archive import (
     _AtomicFile,
     _copy_payload_bytes,
     _numpy_destination,
+    _numpy_output_header,
     _separate_paths,
     _write,
 )
@@ -472,6 +473,28 @@ class SafetensorsRowReader:
                 if swap_lane > 1:
                     raw.view(f"u{swap_lane}").byteswap(inplace=True)
             return destination
+
+    def export_numpy_array(
+        self, destination, name, start, stop, *, allow_opaque=False
+    ):
+        """Publish a NumPy row slice after verifying all selected remote blocks."""
+        destination = Path(destination)
+        _separate_paths(self._catalog, destination)
+        with self._reader._lock:
+            _, shape, nbytes, blocks = self._selection(name, start, stop)
+            header = _numpy_output_header(
+                self._reader.info(name),
+                shape,
+                nbytes,
+                allow_opaque=allow_opaque,
+            )
+            with closing(blocks), _AtomicFile(destination) as output:
+                _write(output.file, header)
+                for block in blocks:
+                    _write(output.file, block)
+                _separate_paths(self._catalog, destination)
+                output.commit()
+        return destination
 
     def write_archive(
         self,

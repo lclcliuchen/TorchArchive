@@ -346,6 +346,33 @@ def _numpy_format(info, *, allow_opaque):
     return np.dtype(f"V{width}"), 1
 
 
+def _numpy_output_header(info, shape, nbytes, *, allow_opaque):
+    import numpy as np
+
+    if not isinstance(allow_opaque, bool):
+        raise TypeError("allow_opaque must be a boolean")
+    dtype, _ = _numpy_format(info, allow_opaque=allow_opaque)
+    try:
+        np.broadcast_to(np.empty((), dtype=dtype), shape)
+    except (ValueError, OverflowError) as error:
+        raise ArchiveError(
+            f"Tensor {info.name!r} shape cannot be represented by NumPy"
+        ) from error
+    header = io.BytesIO()
+    np.lib.format.write_array_header_1_0(
+        header,
+        {
+            "descr": np.lib.format.dtype_to_descr(dtype.newbyteorder("<")),
+            "fortran_order": False,
+            "shape": shape,
+        },
+    )
+    encoded = header.getvalue()
+    if len(encoded) + nbytes > MAX_OFFSET:
+        raise ArchiveError("NumPy output exceeds the signed file length limit")
+    return encoded
+
+
 def _numpy_destination(info, destination, *, allow_opaque, shape=None):
     import numpy as np
 
@@ -1514,8 +1541,6 @@ class ArchiveReader(Mapping):
         self, name, destination, *, allow_opaque=False, plaintext_output=False
     ):
         """Stream a verified tensor into an atomically published NumPy file."""
-        import numpy as np
-
         if not isinstance(allow_opaque, bool):
             raise TypeError("allow_opaque must be a boolean")
         if not isinstance(plaintext_output, bool):
@@ -1530,27 +1555,9 @@ class ArchiveReader(Mapping):
             local = local.source
 
         info = self.info(name)
-        dtype, _ = _numpy_format(info, allow_opaque=allow_opaque)
-        try:
-            np.broadcast_to(np.empty((), dtype=dtype), info.shape)
-        except (ValueError, OverflowError) as error:
-            raise ArchiveError(
-                f"Tensor {name!r} shape cannot be represented by NumPy"
-            ) from error
-        header = io.BytesIO()
-        np.lib.format.write_array_header_1_0(
-            header,
-            {
-                "descr": np.lib.format.dtype_to_descr(dtype.newbyteorder("<")),
-                "fortran_order": False,
-                "shape": info.shape,
-            },
+        encoded = _numpy_output_header(
+            info, info.shape, info.nbytes, allow_opaque=allow_opaque
         )
-        encoded = header.getvalue()
-        if len(encoded) + info.nbytes > MAX_OFFSET:
-            raise ArchiveError(
-                "NumPy output exceeds the signed file length limit"
-            )
 
         with self._lock:
             if self._file.closed:

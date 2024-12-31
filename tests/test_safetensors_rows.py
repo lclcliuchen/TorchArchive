@@ -44,6 +44,7 @@ def publication(tmp_path):
     save_state_dict(
         {
             _NAME: model.weight,
+            "z.bfloat": torch.arange(24, dtype=torch.bfloat16).reshape(6, 4),
             "z.empty": torch.empty(0, 5, dtype=torch.bfloat16),
             "z.empty-width": torch.empty(4, 0),
             "z.unused": torch.arange(4096, dtype=torch.uint8),
@@ -144,7 +145,10 @@ def test_safetensors_rows_fill_the_exact_caller_owned_numpy_span(
 ):
     server, client, receipt, _, reference, path, wire = publication
     catalog, anchor = _build(
-        tmp_path, receipt, client, names=(_NAME, "z.empty", "z.empty-width")
+        tmp_path,
+        receipt,
+        client,
+        names=(_NAME, "z.bfloat", "z.empty", "z.empty-width"),
     )
     expected = reference[253:259].numpy()
     version = next(
@@ -199,6 +203,27 @@ def test_safetensors_rows_fill_the_exact_caller_owned_numpy_span(
             rows.read_numpy_rows_into("z.empty-width", 1, 3, empty_width)
             is empty_width
         )
+
+        output = tmp_path / "selected.npy"
+        assert rows.export_numpy_array(output, _NAME, 253, 259) == output
+        mapped = np.load(output, mmap_mode="r", allow_pickle=False)
+        assert not mapped.flags.writeable
+        np.testing.assert_array_equal(mapped, expected)
+        opaque = tmp_path / "opaque.npy"
+        with pytest.raises(ArchiveError, match="allow_opaque"):
+            rows.export_numpy_array(opaque, "z.bfloat", 2, 5)
+        assert not opaque.exists()
+        rows.export_numpy_array(opaque, "z.bfloat", 2, 5, allow_opaque=True)
+        decoded = np.load(opaque, allow_pickle=False)
+        expected_bits = (
+            torch.arange(24, dtype=torch.bfloat16)
+            .reshape(6, 4)[2:5]
+            .view(torch.uint8)
+            .numpy()
+            .tobytes()
+        )
+        assert decoded.shape == (3, 4) and decoded.dtype == np.dtype("V2")
+        assert decoded.tobytes() == expected_bits
 
 
 def test_http_mirror_reads_with_same_catalog_and_checks_revision(
@@ -309,6 +334,11 @@ def test_catalog_substitution_and_corrupt_late_block_preserve_prior_output(
         with pytest.raises(IntegrityError, match="row block 2"):
             rows.write_archive(output, _NAME, 500, 520)
         assert output.read_bytes() == b"prior"
+        numpy_output = tmp_path / "prior.npy"
+        numpy_output.write_bytes(b"incumbent NumPy file")
+        with pytest.raises(IntegrityError, match="row block 2"):
+            rows.export_numpy_array(numpy_output, _NAME, 500, 520)
+        assert numpy_output.read_bytes() == b"incumbent NumPy file"
         assert not list(tmp_path.glob(".tensorizer-*"))
         with pytest.raises(IntegrityError, match="SHA-256"):
             build_safetensors_row_catalog(
