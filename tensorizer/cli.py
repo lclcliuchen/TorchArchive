@@ -1184,6 +1184,12 @@ def _read_safetensors_rows(args):
     from .safetensors_rows import SafetensorsRowReader
 
     _separate_paths(args.catalog, args.destination)
+    if args.numpy and (args.key_file is not None or args.compression != "raw"):
+        raise ValueError(
+            "NumPy row output does not accept archive encryption or compression"
+        )
+    if args.allow_opaque and not args.numpy:
+        raise ValueError("--allow-opaque requires --numpy")
     key = _key_file(args.key_file, output=args.destination)
     if args.http:
         if args.receipt_sha256 is not None:
@@ -1203,14 +1209,13 @@ def _read_safetensors_rows(args):
         rows = SafetensorsRowReader(
             source, args.catalog, expected_sha256=args.catalog_sha256
         )
-        rows.write_archive(
-            args.destination,
-            args.tensor,
-            args.start,
-            args.stop,
-            compression=args.compression,
-            encryption_key=key,
-        )
+        selection = (args.destination, args.tensor, args.start, args.stop)
+        if args.numpy:
+            rows.export_numpy_array(*selection, allow_opaque=args.allow_opaque)
+        else:
+            rows.write_archive(
+                *selection, compression=args.compression, encryption_key=key
+            )
 
 
 def _create_delta(args):
@@ -1790,7 +1795,7 @@ def main(argv=None):
 
     read_safe_rows = commands.add_parser(
         "read-safetensors-rows",
-        help="verify selected Safetensors rows and save them as a native archive",
+        help="verify selected Safetensors rows and save them as an archive or NumPy file",
     )
     read_safe_rows.add_argument(
         "source", help="S3 publication receipt or an HTTP index URL with --http"
@@ -1804,6 +1809,14 @@ def main(argv=None):
     read_safe_rows.add_argument("--receipt-sha256")
     read_safe_rows.add_argument("--catalog-sha256", required=True)
     read_safe_rows.add_argument("--compression", choices=CODECS, default="raw")
+    read_safe_rows.add_argument(
+        "--numpy", action="store_true", help="write a standard NumPy .npy file"
+    )
+    read_safe_rows.add_argument(
+        "--allow-opaque",
+        action="store_true",
+        help="retain raw bits of unsupported NumPy dtypes",
+    )
     _timeout_option(read_safe_rows)
     _key_option(read_safe_rows)
     read_safe_rows.set_defaults(run=_read_safetensors_rows)

@@ -557,3 +557,29 @@ def test_http_row_catalog_accepts_verified_local_header_fingerprints(
     main([*commands, "--fingerprint-file", str(report)])
     assert capsys.readouterr().out.strip() == anchor
     assert cli_catalog.read_bytes() == before
+
+    destination = tmp_path / "rows.npy"
+    read = [
+        "read-safetensors-rows",
+        storage_server.index,
+        str(cli_catalog),
+        str(destination),
+        _NAME,
+        "350",
+        "357",
+        "--http",
+        "--numpy",
+        "--catalog-sha256",
+        anchor,
+    ]
+    storage_server.requests.clear()
+    with pytest.raises(SystemExit, match="1"):
+        main([*read, "--compression", "zlib"])
+    assert (
+        "does not accept archive encryption or compression"
+        in capsys.readouterr().err
+    )
+    assert not destination.exists() and not storage_server.requests
+    main(read)
+    mapped = np.load(destination, mmap_mode="r", allow_pickle=False)
+    np.testing.assert_array_equal(mapped, reference[350:357].numpy())
