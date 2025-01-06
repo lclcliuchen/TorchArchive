@@ -31,8 +31,11 @@ def main():
         name = "encoder.weight"
         save_state_dict({"unused": other, name: weights}, native)
         trusted = export_archive_index(native, index)
+        digest = hashlib.sha256()
         with native.open("rb") as checkpoint:
-            wire_sha256 = hashlib.file_digest(checkpoint, "sha256").hexdigest()
+            for block in iter(lambda: checkpoint.read(65536), b""):
+                digest.update(block)
+        wire_sha256 = digest.hexdigest()
         read_fd, write_fd = os.pipe()
         failures = []
 
