@@ -451,3 +451,52 @@ required digest block once from the version pinned by the receipt or reader.
 Adjacent covered blocks share HTTP or S3 requests of up to 1 MiB.
 It returns the selected rows as a contiguous CPU tensor, subject to the
 reader's materialization and selection byte limits.
+
+#### Build a catalog for an HTTP checkpoint and save a NumPy slice
+
+Fingerprint a trusted local copy of the Safetensors checkpoint, then use
+the resulting index, header, and tensor digests to build a catalog from its
+HTTP mirror. Keep the printed catalog SHA-256.
+
+```sh
+tensorizer fingerprint-safetensors model.safetensors.index.json embedding.weight \
+  --sharded > model-fingerprints.json
+ROW_SHA256="$(tensorizer build-safetensors-row-catalog "$INDEX_URL" model.rows embedding.weight \
+  --http --fingerprint-file model-fingerprints.json --block-bytes 4096)"
+tensorizer read-safetensors-rows "$INDEX_URL" model.rows selected.npy embedding.weight 128 256 \
+  --http --catalog-sha256 "$ROW_SHA256" --numpy
+```
+
+NumPy output streams selected rows into a standard little-endian `.npy`
+file. The command publishes it after every required block verifies.
+Use `numpy.load("selected.npy", mmap_mode="r", allow_pickle=False)` for a
+read-only mapping. With `--allow-opaque`, dtype formats without a
+compatible NumPy type retain their exact raw bits.
+
+#### Read into a reusable NumPy row buffer
+
+For a float32 embedding, allocate the destination once and reuse it for
+contiguous ranges or arbitrary IDs. A gather preserves order and duplicate
+rows. Both operations check the destination shape and dtype before fetching
+payload bytes and verify every fetched digest block.
+
+```python
+import numpy as np
+from tensorizer import RemoteSafetensorsIndexReader, SafetensorsRowReader
+
+def read_embeddings(index_url, catalog_sha256):
+    name = "embedding.weight"
+    with RemoteSafetensorsIndexReader(index_url, http=True) as checkpoint:
+        rows = SafetensorsRowReader(
+            checkpoint, "model.rows", expected_sha256=catalog_sha256
+        )
+        width = checkpoint.info(name).shape[1:]
+        buffer = np.empty((4, *width), dtype=np.float32)
+        rows.read_numpy_rows_into(name, 120, 124, buffer)
+        rows.gather_numpy_rows_into(name, [4, 7, 7, 8], buffer)
+    return buffer
+```
+
+The caller owns the writable C-contiguous destination. Discard or refill its
+contents when a payload read fails. Adjacent verified digest blocks share
+HTTP or S3 requests of up to 1 MiB for both contiguous and sparse reads.
