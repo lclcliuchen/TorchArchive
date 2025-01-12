@@ -80,6 +80,7 @@ from .safetensors_remote import (
 )
 from .safetensors_rows import (
     SafetensorsRowReader,
+    build_local_safetensors_row_catalog,
     build_safetensors_row_catalog,
 )
 from .shards import (
@@ -139,6 +140,7 @@ __all__ = [
     "apply_delta",
     "build_replica_manifest",
     "build_row_index",
+    "build_local_safetensors_row_catalog",
     "build_safetensors_row_catalog",
     "compose_archive",
     "create_delta",

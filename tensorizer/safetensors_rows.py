@@ -39,13 +39,29 @@ from .rows import (
     _row_index,
     _sparse_byte_ranges,
 )
-from .safetensors_index import _fingerprint, _shard_path
+from .safetensors_index import (
+    _check_fstat,
+    _check_selected_snapshots,
+    _CheckpointDirectory,
+    _fingerprint,
+    _group_selected_weights,
+    _plan_import,
+    _read_index,
+    _require_member,
+    _required_shard_header,
+    _shard_header_pins,
+    _shard_path,
+)
 from .safetensors_io import (
     _header_integer,
     _name,
     _noninteger_number,
     _open_local,
+    _range_chunks,
     _read_exact,
+    _selected_names,
+    _selected_tensor_digests,
+    _tensor_digest_map,
     _verify_source,
 )
 from .safetensors_remote import RemoteSafetensorsIndexReader
@@ -113,51 +129,147 @@ def build_safetensors_row_catalog(
         for name in sorted(selected):
             path = reader._weights[name]
             locations[name] = _wire_location(path, reader._shards[path], name)
-        manifest = {
-            "index_sha256": reader._index_sha256,
-            "block_bytes": block_bytes,
-            "tensors": {
-                name: [obj.member, obj.header_sha256, obj.offset, obj.nbytes]
-                for name, obj in locations.items()
-            },
-        }
-        document = json.dumps(
-            manifest, ensure_ascii=True, separators=(",", ":")
-        ).encode("ascii")
-        count = sum(
-            _block_count(item.nbytes, block_bytes)
-            for item in locations.values()
+        return _write_row_catalog(
+            destination,
+            reader._index_sha256,
+            block_bytes,
+            locations,
+            partial(reader.iter_bytes, chunk_bytes=block_bytes),
         )
-        if (
-            _HEADER.size + len(document) + count * _DIGEST_BYTES
-            > MAX_INDEX_BYTES
-        ):
-            raise ArchiveError("Safetensors row catalog exceeds the size limit")
 
-        with _AtomicFile(destination) as output:
-            writer = _DigestWriter(output.file)
-            _write(writer, _HEADER.pack(_MAGIC, len(document)))
-            _write(writer, document)
-            for name, location in locations.items():
-                size = 0
-                with closing(
-                    reader.iter_bytes(name, chunk_bytes=block_bytes)
-                ) as blocks:
-                    for block in blocks:
-                        if len(block) != min(
-                            block_bytes, location.nbytes - size
-                        ):
-                            raise IntegrityError(
-                                f"Unexpected Safetensors block width for {name!r}"
-                            )
-                        _write(writer, hashlib.sha256(block).digest())
-                        size += len(block)
-                if size != location.nbytes:
-                    raise IntegrityError(
-                        f"Truncated Safetensors tensor {name!r}"
-                    )
-            output.commit()
-        return writer.digest.hexdigest()
+
+def _write_row_catalog(
+    destination,
+    index_digest,
+    block_bytes,
+    locations,
+    tensor_blocks,
+    *,
+    check_source=None,
+):
+    manifest = {
+        "index_sha256": index_digest,
+        "block_bytes": block_bytes,
+        "tensors": {
+            name: [obj.member, obj.header_sha256, obj.offset, obj.nbytes]
+            for name, obj in locations.items()
+        },
+    }
+    document = json.dumps(
+        manifest, ensure_ascii=True, separators=(",", ":")
+    ).encode("ascii")
+    count = sum(
+        _block_count(item.nbytes, block_bytes) for item in locations.values()
+    )
+    if _HEADER.size + len(document) + count * _DIGEST_BYTES > MAX_INDEX_BYTES:
+        raise ArchiveError("Safetensors row catalog exceeds the size limit")
+
+    with _AtomicFile(destination) as output:
+        writer = _DigestWriter(output.file)
+        _write(writer, _HEADER.pack(_MAGIC, len(document)))
+        _write(writer, document)
+        for name, location in locations.items():
+            size = 0
+            with closing(tensor_blocks(name)) as blocks:
+                for block in blocks:
+                    if len(block) != min(block_bytes, location.nbytes - size):
+                        raise IntegrityError(
+                            f"Unexpected Safetensors block width for {name!r}"
+                        )
+                    _write(writer, hashlib.sha256(block).digest())
+                    size += len(block)
+            if size != location.nbytes:
+                raise IntegrityError(f"Truncated Safetensors tensor {name!r}")
+        if check_source is not None:
+            check_source()
+        output.commit()
+    return writer.digest.hexdigest()
+
+
+def build_local_safetensors_row_catalog(
+    index,
+    destination,
+    *,
+    names,
+    block_bytes=MAX_RANGE_BYTES,
+    expected_index_sha256=None,
+    shard_header_sha256=None,
+    tensor_sha256=None,
+):
+    """Fingerprint a trusted local Safetensors checkpoint for verified row access."""
+    block_bytes = _page_bytes(block_bytes)
+    index, destination = Path(index), Path(destination)
+    _separate_paths(index, destination)
+    directory = _CheckpointDirectory(index.parent.resolve(strict=True))
+    index_member = (index.name,)
+    file, initial = directory.open(index_member)
+    with file:
+        weights, sources, strings, total, index_digest = _read_index(
+            file, initial, expected_index_sha256, include_sha256=True
+        )
+    selected = tuple(sorted(_selected_names(weights, names)))
+    if not selected:
+        raise ArchiveError(
+            "A Safetensors row catalog needs at least one tensor"
+        )
+    groups = _group_selected_weights(weights, selected)
+    digests = _selected_tensor_digests(
+        selected, _tensor_digest_map(tensor_sha256)
+    )
+    headers = _shard_header_pins(shard_header_sha256)
+    for path in groups:
+        _separate_paths(directory.path.joinpath(*path), destination)
+        if headers is not None:
+            _required_shard_header(path, headers)
+    shards, _ = _plan_import(
+        directory,
+        {path: sources[path] for path in groups},
+        strings,
+        total,
+        complete=len(groups) == len(sources),
+        header_digests=headers,
+        include_header_sha256=True,
+    )
+    locations = {
+        name: _wire_location(weights[name], shards[weights[name]], name)
+        for name in selected
+    }
+
+    def tensor_blocks(name):
+        path = weights[name]
+        location = locations[name]
+        shard = shards[path]
+        expected = digests.get(name)
+        digest = hashlib.sha256() if expected is not None else None
+        with _require_member(directory, path, shard.snapshot) as file:
+            for chunk in _range_chunks(
+                file, location.offset, location.nbytes, block_bytes
+            ):
+                if digest is not None:
+                    digest.update(chunk)
+                yield chunk
+            _check_fstat(file, shard.snapshot)
+        if digest is not None and digest.hexdigest() != expected:
+            raise IntegrityError(
+                f"Safetensors tensor {name!r} failed SHA-256 verification"
+            )
+
+    def check_source():
+        _check_selected_snapshots(
+            directory, index, index_member, initial, shards
+        )
+        _separate_paths(index, destination)
+        for path in groups:
+            _separate_paths(directory.path.joinpath(*path), destination)
+
+    return _write_row_catalog(
+        destination,
+        index_digest,
+        block_bytes,
+        locations,
+        tensor_blocks,
+        check_source=check_source,
+    )
 
 
 def _read_catalog(path, expected_sha256):

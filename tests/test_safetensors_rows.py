@@ -583,3 +583,85 @@ def test_http_row_catalog_accepts_verified_local_header_fingerprints(
     main(read)
     mapped = np.load(destination, mmap_mode="r", allow_pickle=False)
     np.testing.assert_array_equal(mapped, reference[350:357].numpy())
+
+
+def test_local_safetensors_catalog_matches_remote_and_rejects_payload_tampering(
+    publication, tmp_path, monkeypatch
+):
+    from tensorizer import (
+        build_local_safetensors_row_catalog,
+        fingerprint_safetensors_index,
+        safetensors_rows,
+    )
+
+    server, client, receipt, _, expected, _, wire = publication
+    source_root = tmp_path / "local-checkpoint"
+    source_root.mkdir()
+    local_index = source_root / INDEX_NAME
+    original_index = server.object(INDEX_PATH).data
+    local_index.write_bytes(original_index)
+    local_member = source_root / json.loads(original_index)["weight_map"][_NAME]
+    local_member.parent.mkdir(parents=True, exist_ok=True)
+    local_member.write_bytes(wire)
+    pins = fingerprint_safetensors_index(local_index, names=[_NAME])
+
+    remote_catalog, anchor = _build(tmp_path, receipt, client)
+    local_catalog = tmp_path / "offline.rows"
+    for trust in ({}, pins):
+        assert (
+            build_local_safetensors_row_catalog(
+                local_index,
+                local_catalog,
+                names=[_NAME],
+                block_bytes=_BLOCK,
+                **trust,
+            )
+            == anchor
+        )
+        assert local_catalog.read_bytes() == remote_catalog.read_bytes()
+    with receipt.open_reader(s3_client=client) as reader:
+        rows = SafetensorsRowReader(
+            reader, local_catalog, expected_sha256=anchor
+        )
+        assert rows.read_rows(_NAME, 8, 31).equal(expected[8:31])
+
+    with pytest.raises(ValueError, match="separate files"):
+        build_local_safetensors_row_catalog(
+            local_index, local_member, names=[_NAME], **pins
+        )
+    assert local_member.read_bytes() == wire
+    removed = wire[:-1] + bytes((wire[-1] ^ 1,))
+    local_member.write_bytes(removed)
+    with pytest.raises(IntegrityError, match="SHA-256 verification"):
+        build_local_safetensors_row_catalog(
+            local_index,
+            local_catalog,
+            names=[_NAME],
+            block_bytes=_BLOCK,
+            **pins,
+        )
+    assert local_catalog.read_bytes() == remote_catalog.read_bytes()
+    assert not list(tmp_path.glob(".tensorizer-*"))
+
+    local_member.write_bytes(wire)
+    replacement = tmp_path / "new-inode.safetensors"
+    replacement.write_bytes(wire)
+    check_snapshots = safetensors_rows._check_selected_snapshots
+
+    def replace_before_publish(*args, **kwargs):
+        replacement.replace(local_member)
+        return check_snapshots(*args, **kwargs)
+
+    monkeypatch.setattr(
+        safetensors_rows, "_check_selected_snapshots", replace_before_publish
+    )
+    with pytest.raises(IntegrityError, match="changed"):
+        build_local_safetensors_row_catalog(
+            local_index,
+            local_catalog,
+            names=[_NAME],
+            block_bytes=_BLOCK,
+            **pins,
+        )
+    assert local_catalog.read_bytes() == remote_catalog.read_bytes()
+    assert not list(tmp_path.glob(".tensorizer-*"))
