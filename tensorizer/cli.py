@@ -1144,13 +1144,30 @@ def _restore_s3_safetensors(args):
 def _build_safetensors_row_catalog(args):
     from .safetensors_receipt import load_s3_safetensors_receipt
     from .safetensors_remote import RemoteSafetensorsIndexReader
-    from .safetensors_rows import build_safetensors_row_catalog
+    from .safetensors_rows import (
+        build_local_safetensors_row_catalog,
+        build_safetensors_row_catalog,
+    )
 
-    if args.http:
-        if args.receipt_sha256 is not None:
-            raise ValueError(
-                "A receipt fingerprint requires an S3 receipt source"
+    if (args.http or args.local) and args.receipt_sha256 is not None:
+        raise ValueError("A receipt fingerprint requires an S3 receipt source")
+    if args.local:
+        pins = {}
+        if args.fingerprint_file is not None:
+            pins = _read_safetensors_fingerprint(
+                args.fingerprint_file, args.catalog, sharded=True
             )
+        print(
+            build_local_safetensors_row_catalog(
+                args.source,
+                args.catalog,
+                names=args.names,
+                block_bytes=args.block_bytes,
+                **pins,
+            )
+        )
+        return
+    if args.http:
         if args.fingerprint_file is None:
             raise ValueError(
                 "HTTP catalog construction requires --fingerprint-file"
@@ -1164,7 +1181,7 @@ def _build_safetensors_row_catalog(args):
     else:
         if args.fingerprint_file is not None:
             raise ValueError(
-                "--fingerprint-file requires --http for catalog construction"
+                "--fingerprint-file requires --http or --local for catalog construction"
             )
         _separate_paths(Path(args.source), args.catalog)
         receipt = load_s3_safetensors_receipt(
@@ -1780,11 +1797,18 @@ def main(argv=None):
         help="build a block verification catalog from a pinned Safetensors checkpoint",
     )
     build_safe_rows.add_argument(
-        "source", help="S3 publication receipt or an HTTP index URL with --http"
+        "source",
+        help="S3 receipt or a Safetensors index with --http or --local",
     )
     build_safe_rows.add_argument("catalog", type=Path)
     build_safe_rows.add_argument("names", nargs="+")
-    build_safe_rows.add_argument("--http", action="store_true")
+    row_catalog_source = build_safe_rows.add_mutually_exclusive_group()
+    row_catalog_source.add_argument("--http", action="store_true")
+    row_catalog_source.add_argument(
+        "--local",
+        action="store_true",
+        help="read selected members from a trusted local index",
+    )
     build_safe_rows.add_argument("--fingerprint-file", type=Path)
     build_safe_rows.add_argument("--receipt-sha256")
     build_safe_rows.add_argument(

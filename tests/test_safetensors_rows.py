@@ -586,7 +586,7 @@ def test_http_row_catalog_accepts_verified_local_header_fingerprints(
 
 
 def test_local_safetensors_catalog_matches_remote_and_rejects_payload_tampering(
-    publication, tmp_path, monkeypatch
+    publication, tmp_path, monkeypatch, capsys
 ):
     from tensorizer import (
         build_local_safetensors_row_catalog,
@@ -624,6 +624,26 @@ def test_local_safetensors_catalog_matches_remote_and_rejects_payload_tampering(
             reader, local_catalog, expected_sha256=anchor
         )
         assert rows.read_rows(_NAME, 8, 31).equal(expected[8:31])
+
+    cli_catalog, report = tmp_path / "local-cli.rows", tmp_path / "pins.json"
+    report.write_text(json.dumps(pins))
+    server.events.clear()
+    main(
+        [
+            "build-safetensors-row-catalog",
+            str(local_index),
+            str(cli_catalog),
+            _NAME,
+            "--local",
+            "--fingerprint-file",
+            str(report),
+            "--block-bytes",
+            str(_BLOCK),
+        ]
+    )
+    assert capsys.readouterr().out.strip() == anchor
+    assert cli_catalog.read_bytes() == local_catalog.read_bytes()
+    assert not server.events
 
     with pytest.raises(ValueError, match="separate files"):
         build_local_safetensors_row_catalog(
