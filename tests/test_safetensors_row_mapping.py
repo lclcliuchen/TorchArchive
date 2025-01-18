@@ -1,0 +1,154 @@
+import json
+import mmap
+import os
+import struct
+
+import numpy as np
+import pytest
+import torch
+
+from tensorizer import (
+    ArchiveError,
+    IntegrityError,
+    build_local_safetensors_row_catalog,
+    map_safetensors_numpy_rows,
+    safetensors_rows,
+)
+
+
+@pytest.fixture
+def cached_rows(tmp_path):
+    safetensors = pytest.importorskip("safetensors.torch")
+    member = tmp_path / "embedding.safetensors"
+    omitted = tmp_path / "other.safetensors"
+    index = tmp_path / "model.safetensors.index.json"
+    values = torch.arange(8196, dtype=torch.float32).reshape(2049, 4)
+    bfloat = torch.arange(36, dtype=torch.bfloat16).reshape(12, 3)
+    safetensors.save_file({"embedding": values, "opaque": bfloat}, member)
+    safetensors.save_file({"omitted": torch.ones(3)}, omitted)
+    index.write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embedding": member.name,
+                    "opaque": member.name,
+                    "omitted": omitted.name,
+                },
+                "metadata": {"total_size": values.nbytes + bfloat.nbytes + 12},
+            }
+        )
+    )
+    catalog = tmp_path / "model.rows"
+    anchor = build_local_safetensors_row_catalog(
+        index, catalog, names=["embedding", "opaque"], block_bytes=4096
+    )
+    omitted.unlink()
+    return index, member, catalog, anchor, values, bfloat
+
+
+def test_local_safetensors_maps_only_the_verified_row_blocks(
+    cached_rows, monkeypatch
+):
+    index, _, catalog, anchor, values, opaque = cached_rows
+    checked = []
+    verify = safetensors_rows._verify_row_block
+
+    def watch(name, block, table, data, expected):
+        checked.append((name, block, len(data)))
+        return verify(name, block, table, data, expected)
+
+    monkeypatch.setattr(safetensors_rows, "_verify_row_block", watch)
+    with pytest.raises(ArchiveError, match="exceeding the limit"):
+        map_safetensors_numpy_rows(
+            index,
+            catalog,
+            "embedding",
+            253,
+            259,
+            expected_sha256=anchor,
+            max_mapping_bytes=4096,
+        )
+    assert not checked
+    selected = map_safetensors_numpy_rows(
+        index,
+        catalog,
+        "embedding",
+        253,
+        259,
+        expected_sha256=anchor,
+        max_mapping_bytes=mmap.ALLOCATIONGRANULARITY + 8192,
+    )
+    assert checked == [("embedding", 0, 4096), ("embedding", 1, 4096)]
+    assert not selected.flags.owndata and not selected.flags.writeable
+    np.testing.assert_array_equal(selected, values[253:259].numpy())
+    empty = map_safetensors_numpy_rows(
+        index,
+        catalog,
+        "embedding",
+        8,
+        8,
+        expected_sha256=anchor,
+        max_mapping_bytes=0,
+    )
+    assert empty.shape == (0, 4) and not empty.flags.writeable
+    with pytest.raises(ArchiveError, match="allow_opaque"):
+        map_safetensors_numpy_rows(
+            index, catalog, "opaque", 1, 3, expected_sha256=anchor
+        )
+    opaque_rows = map_safetensors_numpy_rows(
+        index,
+        catalog,
+        "opaque",
+        1,
+        3,
+        expected_sha256=anchor,
+        allow_opaque=True,
+    )
+    assert opaque_rows.shape == (2, 3) and opaque_rows.dtype == np.dtype("V2")
+    assert (
+        opaque_rows.tobytes() == opaque[1:3].view(torch.uint8).numpy().tobytes()
+    )
+
+
+def test_local_safetensors_row_map_rejects_selected_corruption_and_replacement(
+    cached_rows, monkeypatch
+):
+    index, member, catalog, anchor, values, _ = cached_rows
+    wire = member.read_bytes()
+    length = struct.unpack_from("<Q", wire)[0]
+    header = json.loads(wire[8 : 8 + length])
+    tensor = 8 + length + header["embedding"]["data_offsets"][0]
+    skipped = tensor + 2 * 4096
+    altered = wire[:skipped] + bytes((wire[skipped] ^ 1,)) + wire[skipped + 1 :]
+    member.write_bytes(altered)
+    np.testing.assert_array_equal(
+        map_safetensors_numpy_rows(
+            index, catalog, "embedding", 253, 259, expected_sha256=anchor
+        ),
+        values[253:259].numpy(),
+    )
+    with pytest.raises(IntegrityError, match="row block 2"):
+        map_safetensors_numpy_rows(
+            index, catalog, "embedding", 510, 520, expected_sha256=anchor
+        )
+
+    member.write_bytes(wire)
+    verify = safetensors_rows._verify_row_block
+    initial = member.stat()
+
+    def change_metadata_after_verification(*args):
+        verify(*args)
+        os.utime(
+            member,
+            ns=(initial.st_atime_ns, initial.st_mtime_ns + 2_000_000_000),
+        )
+
+    monkeypatch.setattr(
+        safetensors_rows,
+        "_verify_row_block",
+        change_metadata_after_verification,
+    )
+    with pytest.raises(IntegrityError, match="changed"):
+        map_safetensors_numpy_rows(
+            index, catalog, "embedding", 5, 9, expected_sha256=anchor
+        )

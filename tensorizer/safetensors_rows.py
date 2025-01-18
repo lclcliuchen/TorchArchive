@@ -4,13 +4,14 @@ import hashlib
 import json
 import struct
 import sys
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
 import torch
 
+from ._mapped_numpy import _array_view, _mapping_budget, _open_mapping
 from ._prefetch import coalesce_ranges, sequential_ranges
 from ._ranges import MAX_RANGE_BYTES
 from .archive import (
@@ -18,6 +19,7 @@ from .archive import (
     _AtomicFile,
     _copy_payload_bytes,
     _numpy_destination,
+    _numpy_format,
     _numpy_output_header,
     _separate_paths,
     _write,
@@ -64,7 +66,7 @@ from .safetensors_io import (
     _tensor_digest_map,
     _verify_source,
 )
-from .safetensors_remote import RemoteSafetensorsIndexReader
+from .safetensors_remote import RemoteSafetensorsIndexReader, _TensorInfo
 
 _MAGIC = b"TZSFROW\x01"
 _HEADER = struct.Struct("<8sI")
@@ -345,6 +347,125 @@ def _read_catalog(path, expected_sha256):
     return fingerprint, block_bytes, locations, data
 
 
+def _row_bounds(height, nbytes, start, stop):
+    first, last = _row_index(start), _row_index(stop)
+    if not 0 <= first <= last <= height:
+        raise ValueError(
+            f"Safetensors row bounds must be between 0 and {height} in order"
+        )
+    return first, last, nbytes // height if height else 0
+
+
+def _verify_row_block(name, block, table, data, expected):
+    digest = table + block * _DIGEST_BYTES
+    if (
+        hashlib.sha256(data).digest()
+        != expected[digest : digest + _DIGEST_BYTES]
+    ):
+        raise IntegrityError(
+            f"Safetensors tensor {name!r} row block {block} failed SHA-256 verification"
+        )
+
+
+def _check_catalog_location(location, path, shard, name):
+    if location != _wire_location(path, shard, name):
+        raise IntegrityError(
+            f"Safetensors row catalog header or extent mismatch for {name!r}"
+        )
+
+
+def map_safetensors_numpy_rows(
+    index,
+    catalog,
+    name,
+    start,
+    stop,
+    *,
+    expected_sha256,
+    allow_opaque=False,
+    max_mapping_bytes=None,
+):
+    """Return a read-only NumPy map of verified contiguous local rows.
+
+    The checkpoint files must stay immutable while the result is in use.
+    Only the intersecting digest blocks are checked and mapped.
+    """
+    if not isinstance(allow_opaque, bool):
+        raise TypeError("allow_opaque must be a boolean")
+    budget = _mapping_budget(max_mapping_bytes)
+    index = Path(index)
+    expected_index, block_bytes, locations, checksums = _read_catalog(
+        Path(catalog), expected_sha256
+    )
+    location, table = locations[name]
+    directory = _CheckpointDirectory(index.parent.resolve(strict=True))
+    index_member = (index.name,)
+    file, initial = directory.open(index_member)
+    with file:
+        weights, sources, strings, total = _read_index(
+            file, initial, expected_index
+        )
+    path = weights[name]
+    if path != _shard_path(location.member):
+        raise IntegrityError(
+            f"Safetensors row catalog member mismatch for {name!r}"
+        )
+    shards, _ = _plan_import(
+        directory,
+        {path: sources[path]},
+        strings,
+        total,
+        complete=len(sources) == 1,
+        header_digests={path: location.header_sha256},
+        include_header_sha256=True,
+    )
+    shard = shards[path]
+    _check_catalog_location(location, path, shard, name)
+    record = shard.records[name]
+    first, last, row_bytes = _row_bounds(
+        record.shape[0], location.nbytes, start, stop
+    )
+    shape = (last - first, *record.shape[1:])
+    info = _TensorInfo(name, record.dtype, record.shape, location.nbytes, None)
+    dtype, _ = _numpy_format(info, allow_opaque=allow_opaque)
+    dtype = dtype.newbyteorder("<")
+    if first == last or not row_bytes:
+        _check_selected_snapshots(
+            directory, index, index_member, initial, shards
+        )
+        return _array_view(None, dtype, shape)
+
+    first_block = first * row_bytes // block_bytes
+    last_block = (last * row_bytes - 1) // block_bytes
+    beginning = location.offset + first_block * block_bytes
+    ending = location.offset + min(
+        location.nbytes, (last_block + 1) * block_bytes
+    )
+    with (
+        _require_member(directory, path, shard.snapshot) as member,
+        ExitStack() as mapping_scope,
+    ):
+        mapping, base = _open_mapping(
+            member.fileno(), beginning, ending, budget
+        )
+        mapping_scope.callback(mapping.close)
+        with memoryview(mapping) as raw:
+            for block in range(first_block, last_block + 1):
+                left = location.offset + block * block_bytes
+                right = min(left + block_bytes, ending)
+                with raw[left - base : right - base] as data:
+                    _verify_row_block(name, block, table, data, checksums)
+        _check_fstat(member, shard.snapshot)
+        _check_selected_snapshots(
+            directory, index, index_member, initial, shards
+        )
+        result = _array_view(
+            mapping, dtype, shape, location.offset + first * row_bytes - base
+        )
+        mapping_scope.pop_all()
+        return result
+
+
 class SafetensorsRowReader:
     """Borrow a remote reader and verify only the blocks used by a row slice."""
 
@@ -374,20 +495,14 @@ class SafetensorsRowReader:
         path = reader._weights[name]
         shard = reader._shards[path]
         record = shard.records[name]
-        if location != _wire_location(path, shard, name):
-            raise IntegrityError(
-                f"Safetensors row catalog header or extent mismatch for {name!r}"
-            )
+        _check_catalog_location(location, path, shard, name)
         return path, shard, record, location, table
 
     def _selection(self, name, start, stop):
         path, shard, record, location, table = self._bound_tensor(name)
-        first, last = _row_index(start), _row_index(stop)
-        if not 0 <= first <= last <= record.shape[0]:
-            raise ValueError(
-                f"Safetensors row bounds must be between 0 and {record.shape[0]} in order"
-            )
-        row_bytes = location.nbytes // record.shape[0] if record.shape[0] else 0
+        first, last, row_bytes = _row_bounds(
+            record.shape[0], location.nbytes, start, stop
+        )
         shape = (last - first, *record.shape[1:])
         return (
             record.dtype,
@@ -404,22 +519,11 @@ class SafetensorsRowReader:
             ),
         )
 
-    def _read_block(self, name, location, table, file, block, *, read_at=None):
+    def _read_block(self, name, location, table, block, *, read_at):
         offset = block * self._block_bytes
         size = min(self._block_bytes, location.nbytes - offset)
-        if read_at is None:
-            file.seek(location.offset + offset)
-            data = _read_exact(file, size, "row block")
-        else:
-            data = read_at(location.offset + offset, size)
-        digest = table + block * _DIGEST_BYTES
-        if (
-            hashlib.sha256(data).digest()
-            != self._data[digest : digest + _DIGEST_BYTES]
-        ):
-            raise IntegrityError(
-                f"Safetensors tensor {name!r} row block {block} failed SHA-256 verification"
-            )
+        data = read_at(location.offset + offset, size)
+        _verify_row_block(name, block, table, data, self._data)
         return memoryview(data)
 
     def _blocks(self, name, path, shard, location, table, start, stop):
@@ -437,7 +541,7 @@ class SafetensorsRowReader:
                 for block in blocks:
                     offset = block * width
                     data = self._read_block(
-                        name, location, table, file, block, read_at=read
+                        name, location, table, block, read_at=read
                     )
                     left = max(offset, start)
                     right = min(offset + len(data), stop)
@@ -570,7 +674,6 @@ class SafetensorsRowReader:
                                 name,
                                 location,
                                 table,
-                                file,
                                 read_at=read,
                             ),
                             target,
