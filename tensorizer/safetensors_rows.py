@@ -136,8 +136,18 @@ def build_safetensors_row_catalog(
             reader._index_sha256,
             block_bytes,
             locations,
-            partial(reader.iter_bytes, chunk_bytes=block_bytes),
+            partial(_catalog_tensor_blocks, reader, block_bytes),
         )
+
+
+def _catalog_tensor_blocks(reader, block_bytes, name):
+    chunk_bytes = MAX_RANGE_BYTES // block_bytes * block_bytes
+    with closing(reader.iter_bytes(name, chunk_bytes=chunk_bytes)) as chunks:
+        for chunk in chunks:
+            with memoryview(chunk) as data:
+                for offset in range(0, len(data), block_bytes):
+                    with data[offset : offset + block_bytes] as block:
+                        yield block
 
 
 def _write_row_catalog(

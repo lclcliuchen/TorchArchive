@@ -86,6 +86,29 @@ def _build(tmp_path, receipt, client, *, names=(_NAME,)):
     return path, anchor
 
 
+@pytest.mark.parametrize("block_bytes", [4096, 6000])
+def test_catalog_creation_batches_digest_blocks_in_one_s3_range(
+    publication, tmp_path, block_bytes
+):
+    server, client, receipt, _, reference, path, wire = publication
+    catalog = tmp_path / "bounded.rows"
+    with receipt.open_reader(s3_client=client) as reader:
+        reader.info(_NAME)
+        server.events.clear()
+        anchor = build_safetensors_row_catalog(
+            reader, catalog, names=[_NAME], block_bytes=block_bytes
+        )
+        payload = 8 + struct.unpack_from("<Q", wire)[0]
+        received = [
+            (start, stop)
+            for _, _, start, stop in _ranges(server, path)
+            if start is not None and start >= payload
+        ]
+        assert received == [(payload, len(wire) - 1)]
+        rows = SafetensorsRowReader(reader, catalog, expected_sha256=anchor)
+        assert rows.read_rows(_NAME, 359, 390).equal(reference[359:390])
+
+
 def test_s3_read_rows_checks_only_intersecting_blocks(publication, tmp_path):
     server, client, receipt, model, reference, path, wire = publication
     catalog, anchor = _build(
