@@ -467,6 +467,15 @@ tensorizer read-safetensors-rows "$INDEX_URL" model.rows selected.npy embedding.
   --http --catalog-sha256 "$ROW_SHA256" --numpy
 ```
 
+If the checkpoint is already cached, create the same catalog directly from
+its trusted local shards. Include `--fingerprint-file` to check existing
+trusted index, header, and tensor digests while building the catalog.
+
+```sh
+ROW_SHA256="$(tensorizer build-safetensors-row-catalog model.safetensors.index.json model.rows embedding.weight \
+  --local --block-bytes 4096)"
+```
+
 NumPy output streams selected rows into a standard little-endian `.npy`
 file. The command publishes it after every required block verifies.
 Use `numpy.load("selected.npy", mmap_mode="r", allow_pickle=False)` for a
@@ -500,3 +509,23 @@ def read_embeddings(index_url, catalog_sha256):
 The caller owns the writable C-contiguous destination. Discard or refill its
 contents when a payload read fails. Adjacent verified digest blocks share
 HTTP or S3 requests of up to 1 MiB for both contiguous and sparse reads.
+
+#### Map checked local Safetensors rows
+
+A catalog built from a cached checkpoint or a byte-identical mirror can
+also authenticate a read-only NumPy mapping of consecutive local rows.
+
+```python
+from tensorizer import map_safetensors_numpy_rows
+
+def map_embeddings(catalog_sha256):
+    return map_safetensors_numpy_rows(
+        "model.safetensors.index.json", "model.rows", "embedding.weight",
+        128, 256, expected_sha256=catalog_sha256, max_mapping_bytes=1 << 20,
+    )
+```
+
+The reader checks the trusted index, the member header, and every digest
+block that intersects the slice. The budget includes the operating system's
+leading alignment. Keep the local checkpoint files immutable throughout the
+view's lifetime.
