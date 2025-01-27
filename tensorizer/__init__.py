@@ -83,6 +83,7 @@ from .safetensors_rows import (
     build_local_safetensors_row_catalog,
     build_safetensors_row_catalog,
     map_safetensors_numpy_rows,
+    map_safetensors_tensor_rows,
 )
 from .shards import (
     ShardedArchiveReader,
@@ -162,6 +163,7 @@ __all__ = [
     "import_safetensors_stream",
     "map_safetensors_index_state_dict",
     "map_safetensors_numpy_rows",
+    "map_safetensors_tensor_rows",
     "map_safetensors_state_dict",
     "import_torch_checkpoint",
     "load_s3_safetensors_receipt",

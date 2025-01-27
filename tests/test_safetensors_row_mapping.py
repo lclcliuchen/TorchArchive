@@ -12,6 +12,7 @@ from tensorizer import (
     IntegrityError,
     build_local_safetensors_row_catalog,
     map_safetensors_numpy_rows,
+    map_safetensors_tensor_rows,
     safetensors_rows,
 )
 
@@ -152,3 +153,56 @@ def test_local_safetensors_row_map_rejects_selected_corruption_and_replacement(
         map_safetensors_numpy_rows(
             index, catalog, "embedding", 5, 9, expected_sha256=anchor
         )
+
+
+def test_mapped_torch_rows_match_embedding_inference_and_keep_edits_private(
+    cached_rows, monkeypatch
+):
+    import sys
+
+    if sys.byteorder != "little":
+        pytest.skip("copy-on-write Torch maps require little-endian CPU")
+    index, member, catalog, anchor, values, bfloat = cached_rows
+    original = member.read_bytes()
+    span = (253, 259)
+    chosen = torch.tensor([2, 0, 5, 2])
+    expected = torch.nn.functional.embedding(chosen, values[slice(*span)])
+
+    def reject_allocation(*args, **kwargs):
+        pytest.fail(
+            "Mapped PyTorch rows should avoid allocating an output tensor"
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty", reject_allocation)
+        mapped = map_safetensors_tensor_rows(
+            index,
+            catalog,
+            "embedding",
+            *span,
+            expected_sha256=anchor,
+            max_mapping_bytes=mmap.ALLOCATIONGRANULARITY + 8192,
+        )
+    assert mapped.device.type == "cpu" and mapped.dtype == torch.float32
+    assert torch.nn.functional.embedding(chosen, mapped).equal(expected)
+    mapped[2].add_(15)
+    assert not torch.nn.functional.embedding(chosen, mapped).equal(expected)
+    assert member.read_bytes() == original
+    pristine = map_safetensors_tensor_rows(
+        index, catalog, "embedding", *span, expected_sha256=anchor
+    )
+    assert torch.nn.functional.embedding(chosen, pristine).equal(expected)
+    short = map_safetensors_tensor_rows(
+        index, catalog, "opaque", 1, 3, expected_sha256=anchor
+    )
+    assert short.dtype == torch.bfloat16 and short.equal(bfloat[1:3])
+    empty = map_safetensors_tensor_rows(
+        index,
+        catalog,
+        "opaque",
+        4,
+        4,
+        expected_sha256=anchor,
+        max_mapping_bytes=0,
+    )
+    assert empty.dtype == torch.bfloat16 and empty.shape == (0, 3)

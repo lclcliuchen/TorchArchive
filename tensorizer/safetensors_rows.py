@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import struct
 import sys
 from contextlib import ExitStack, closing
@@ -402,6 +403,88 @@ def map_safetensors_numpy_rows(
     """
     if not isinstance(allow_opaque, bool):
         raise TypeError("allow_opaque must be a boolean")
+
+    def make_view(info, shape):
+        dtype, _ = _numpy_format(info, allow_opaque=allow_opaque)
+        dtype = dtype.newbyteorder("<")
+
+        def view(mapping, offset):
+            return _array_view(mapping, dtype, shape, offset)
+
+        return view
+
+    return _map_safetensors_rows(
+        index,
+        catalog,
+        name,
+        start,
+        stop,
+        expected_sha256=expected_sha256,
+        max_mapping_bytes=max_mapping_bytes,
+        make_view=make_view,
+        copy_on_write=False,
+    )
+
+
+def map_safetensors_tensor_rows(
+    index,
+    catalog,
+    name,
+    start,
+    stop,
+    *,
+    expected_sha256,
+    max_mapping_bytes=None,
+):
+    """Return verified local rows as a copy-on-write CPU tensor.
+
+    Keep the backing checkpoint files immutable throughout the view's lifetime.
+    Edits to the returned tensor use private pages.
+    """
+    if sys.byteorder != "little":
+        raise ArchiveError("PyTorch row mapping requires a little-endian CPU")
+
+    def make_view(info, shape):
+        dtype = getattr(torch, info.dtype, None)
+        if not isinstance(dtype, torch.dtype):
+            raise ArchiveError(
+                f"This PyTorch build does not support dtype {info.dtype!r}"
+            )
+
+        def view(mapping, offset):
+            if mapping is None:
+                return torch.empty(shape, dtype=dtype, device="cpu")
+            return torch.frombuffer(
+                mapping, dtype=dtype, count=math.prod(shape), offset=offset
+            ).reshape(shape)
+
+        return view
+
+    return _map_safetensors_rows(
+        index,
+        catalog,
+        name,
+        start,
+        stop,
+        expected_sha256=expected_sha256,
+        max_mapping_bytes=max_mapping_bytes,
+        make_view=make_view,
+        copy_on_write=True,
+    )
+
+
+def _map_safetensors_rows(
+    index,
+    catalog,
+    name,
+    start,
+    stop,
+    *,
+    expected_sha256,
+    max_mapping_bytes,
+    make_view,
+    copy_on_write,
+):
     budget = _mapping_budget(max_mapping_bytes)
     index = Path(index)
     expected_index, block_bytes, locations, checksums = _read_catalog(
@@ -437,13 +520,12 @@ def map_safetensors_numpy_rows(
     )
     shape = (last - first, *record.shape[1:])
     info = _TensorInfo(name, record.dtype, record.shape, location.nbytes, None)
-    dtype, _ = _numpy_format(info, allow_opaque=allow_opaque)
-    dtype = dtype.newbyteorder("<")
+    view = make_view(info, shape)
     if first == last or not row_bytes:
         _check_selected_snapshots(
             directory, index, index_member, initial, shards
         )
-        return _array_view(None, dtype, shape)
+        return view(None, 0)
 
     first_block = first * row_bytes // block_bytes
     last_block = (last * row_bytes - 1) // block_bytes
@@ -456,7 +538,11 @@ def map_safetensors_numpy_rows(
         ExitStack() as mapping_scope,
     ):
         mapping, base = _open_mapping(
-            member.fileno(), beginning, ending, budget
+            member.fileno(),
+            beginning,
+            ending,
+            budget,
+            copy_on_write=copy_on_write,
         )
         mapping_scope.callback(mapping.close)
         with memoryview(mapping) as raw:
@@ -469,9 +555,7 @@ def map_safetensors_numpy_rows(
         _check_selected_snapshots(
             directory, index, index_member, initial, shards
         )
-        result = _array_view(
-            mapping, dtype, shape, location.offset + first * row_bytes - base
-        )
+        result = view(mapping, location.offset + first * row_bytes - base)
         mapping_scope.pop_all()
         return result
 
