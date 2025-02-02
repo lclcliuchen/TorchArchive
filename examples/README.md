@@ -268,6 +268,18 @@ frame to selected Safetensors over two pipes and compares the result with
 ordinary file export. It verifies that the next input record is readable and
 that a damaged footer yields a short stream and preserves an existing file.
 
+## Map verified rows from an offline Safetensors checkpoint
+
+```sh
+python examples/local_safetensors_row_views.py
+```
+
+Install `safetensors` and run the script on a little-endian CPU. It writes
+an official Safetensors member, builds its row catalog locally, and maps a
+small embedding range into NumPy and PyTorch. It compares the lookups against
+the original model, checks the mapping budget, and then verifies that a
+private edit leaves the source bytes and NumPy view intact.
+
 ## Pipe a native model into independent shards
 
 ```sh

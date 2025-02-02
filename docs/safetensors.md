@@ -529,3 +529,10 @@ The reader checks the trusted index, the member header, and every digest
 block that intersects the slice. The budget includes the operating system's
 leading alignment. Keep the local checkpoint files immutable throughout the
 view's lifetime.
+
+Use `map_safetensors_tensor_rows` with the same index, catalog, and bounds
+for a PyTorch CPU tensor on a little-endian machine. The tensor uses a
+private copy-on-write mapping, so changes to its values stay in the
+process. The [row-view example](../examples/local_safetensors_row_views.py)
+runs embedding lookup with the mapped rows and checks that private writes
+leave the source and its read-only NumPy view intact.
