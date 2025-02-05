@@ -82,6 +82,7 @@ from .safetensors_rows import (
     SafetensorsRowReader,
     build_local_safetensors_row_catalog,
     build_safetensors_row_catalog,
+    gather_safetensors_numpy_rows_into,
     map_safetensors_numpy_rows,
     map_safetensors_tensor_rows,
 )
@@ -154,6 +155,7 @@ __all__ = [
     "export_safetensors_stream",
     "fingerprint_safetensors",
     "fingerprint_safetensors_index",
+    "gather_safetensors_numpy_rows_into",
     "export_torch_checkpoint",
     "extract_delta",
     "extract_torch_checkpoint",

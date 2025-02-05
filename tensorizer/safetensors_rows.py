@@ -3,9 +3,10 @@
 import hashlib
 import json
 import math
+import os
 import struct
 import sys
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -15,6 +16,7 @@ import torch
 from ._mapped_numpy import _array_view, _mapping_budget, _open_mapping
 from ._prefetch import coalesce_ranges, sequential_ranges
 from ._ranges import MAX_RANGE_BYTES
+from ._stream_region import BlockingInput
 from .archive import (
     ArchiveWriter,
     _AtomicFile,
@@ -473,19 +475,8 @@ def map_safetensors_tensor_rows(
     )
 
 
-def _map_safetensors_rows(
-    index,
-    catalog,
-    name,
-    start,
-    stop,
-    *,
-    expected_sha256,
-    max_mapping_bytes,
-    make_view,
-    copy_on_write,
-):
-    budget = _mapping_budget(max_mapping_bytes)
+@contextmanager
+def _open_local_row_tensor(index, catalog, name, expected_sha256):
     index = Path(index)
     expected_index, block_bytes, locations, checksums = _read_catalog(
         Path(catalog), expected_sha256
@@ -515,49 +506,149 @@ def _map_safetensors_rows(
     shard = shards[path]
     _check_catalog_location(location, path, shard, name)
     record = shard.records[name]
-    first, last, row_bytes = _row_bounds(
-        record.shape[0], location.nbytes, start, stop
-    )
-    shape = (last - first, *record.shape[1:])
     info = _TensorInfo(name, record.dtype, record.shape, location.nbytes, None)
-    view = make_view(info, shape)
-    if first == last or not row_bytes:
-        _check_selected_snapshots(
-            directory, index, index_member, initial, shards
-        )
-        return view(None, 0)
 
-    first_block = first * row_bytes // block_bytes
-    last_block = (last * row_bytes - 1) // block_bytes
-    beginning = location.offset + first_block * block_bytes
-    ending = location.offset + min(
-        location.nbytes, (last_block + 1) * block_bytes
-    )
-    with (
-        _require_member(directory, path, shard.snapshot) as member,
-        ExitStack() as mapping_scope,
-    ):
-        mapping, base = _open_mapping(
-            member.fileno(),
-            beginning,
-            ending,
-            budget,
-            copy_on_write=copy_on_write,
-        )
-        mapping_scope.callback(mapping.close)
-        with memoryview(mapping) as raw:
-            for block in range(first_block, last_block + 1):
-                left = location.offset + block * block_bytes
-                right = min(left + block_bytes, ending)
-                with raw[left - base : right - base] as data:
-                    _verify_row_block(name, block, table, data, checksums)
+    def verify(block, data):
+        _verify_row_block(name, block, table, data, checksums)
+
+    with _require_member(directory, path, shard.snapshot) as member:
+        yield member, info, location.offset, block_bytes, verify
         _check_fstat(member, shard.snapshot)
-        _check_selected_snapshots(
-            directory, index, index_member, initial, shards
-        )
-        result = view(mapping, location.offset + first * row_bytes - base)
+    _check_selected_snapshots(directory, index, index_member, initial, shards)
+
+
+def _map_safetensors_rows(
+    index,
+    catalog,
+    name,
+    start,
+    stop,
+    *,
+    expected_sha256,
+    max_mapping_bytes,
+    make_view,
+    copy_on_write,
+):
+    budget = _mapping_budget(max_mapping_bytes)
+    with ExitStack() as mapping_scope:
+        with _open_local_row_tensor(index, catalog, name, expected_sha256) as (
+            member,
+            info,
+            offset,
+            block_bytes,
+            verify,
+        ):
+            first, last, row_bytes = _row_bounds(
+                info.shape[0], info.nbytes, start, stop
+            )
+            shape = (last - first, *info.shape[1:])
+            view = make_view(info, shape)
+            if first == last or not row_bytes:
+                return view(None, 0)
+            first_block = first * row_bytes // block_bytes
+            last_block = (last * row_bytes - 1) // block_bytes
+            beginning = offset + first_block * block_bytes
+            ending = offset + min(info.nbytes, (last_block + 1) * block_bytes)
+            mapping, base = _open_mapping(
+                member.fileno(),
+                beginning,
+                ending,
+                budget,
+                copy_on_write=copy_on_write,
+            )
+            mapping_scope.callback(mapping.close)
+            with memoryview(mapping) as raw:
+                for block in range(first_block, last_block + 1):
+                    left = offset + block * block_bytes
+                    right = min(left + block_bytes, ending)
+                    with raw[left - base : right - base] as data:
+                        verify(block, data)
+        result = view(mapping, offset + first * row_bytes - base)
         mapping_scope.pop_all()
         return result
+
+
+def _check_numpy_row_source(member, index, catalog, destination):
+    import numpy as np
+
+    array = destination
+    while isinstance(array, np.ndarray):
+        if isinstance(array, np.memmap) and array.filename is not None:
+            with suppress(FileNotFoundError):
+                target = Path(array.filename).stat()
+                protected = (
+                    (os.fstat(member.fileno()), "member"),
+                    (Path(index).stat(), "index"),
+                    (Path(catalog).stat(), "row catalog"),
+                )
+                for source, label in protected:
+                    if os.path.samestat(source, target):
+                        raise ArchiveError(
+                            f"Row destination must be separate from the Safetensors {label}"
+                        )
+        array = array.base
+
+
+def gather_safetensors_numpy_rows_into(
+    index,
+    catalog,
+    name,
+    indices,
+    destination,
+    *,
+    expected_sha256,
+    allow_opaque=False,
+):
+    """Verify sparse local rows into NumPy storage in requested order.
+
+    Use a destination independent of the checkpoint. Discard or refill it
+    after a payload error. Duplicate row IDs share the same block reads.
+    """
+    with _open_local_row_tensor(index, catalog, name, expected_sha256) as (
+        member,
+        info,
+        offset,
+        block_bytes,
+        verify,
+    ):
+        count = len(indices)
+        raw, lane = _numpy_destination(
+            info,
+            destination,
+            allow_opaque=allow_opaque,
+            shape=(count, *info.shape[1:]),
+        )
+        _check_numpy_row_source(member, index, catalog, destination)
+        height = info.shape[0]
+        chosen = _gather_indices(
+            indices, count, height, materialize=bool(raw.nbytes)
+        )
+        if raw.nbytes:
+            source = BlockingInput(member, block_bytes, "Safetensors")
+
+            def read_block(block):
+                start = block * block_bytes
+                size = min(block_bytes, info.nbytes - start)
+                member.seek(offset + start)
+                data = source.read_block(size, full=True)
+                if len(data) != size:
+                    raise IntegrityError(
+                        f"Safetensors tensor {name!r} row block {block} is truncated"
+                    )
+                verify(block, data)
+                return data
+
+            with memoryview(raw) as target:
+                _copy_sparse_rows(
+                    info.nbytes // height,
+                    chosen,
+                    block_bytes,
+                    read_block,
+                    target,
+                )
+    if lane > 1:
+        raw.view(f"u{lane}").byteswap(inplace=True)
+    return destination
 
 
 class SafetensorsRowReader:

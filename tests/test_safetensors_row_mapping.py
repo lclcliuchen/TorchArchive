@@ -206,3 +206,112 @@ def test_mapped_torch_rows_match_embedding_inference_and_keep_edits_private(
         max_mapping_bytes=0,
     )
     assert empty.dtype == torch.bfloat16 and empty.shape == (0, 3)
+
+
+def test_gather_local_safetensors_rows_reuses_a_page_buffer_and_output(
+    cached_rows, monkeypatch
+):
+    from tensorizer import gather_safetensors_numpy_rows_into
+
+    index, _, catalog, anchor, values, _ = cached_rows
+    indices = (522, 3, 521, 3, 259)
+    arena = np.full((8, 4), -43, dtype=">f4")
+    destination = arena[2:7]
+    observed = []
+    verify = safetensors_rows._verify_row_block
+
+    def checked(name, block, table, data, expected):
+        observed.append((block, len(data), id(data.obj)))
+        return verify(name, block, table, data, expected)
+
+    monkeypatch.setattr(safetensors_rows, "_verify_row_block", checked)
+    assert (
+        gather_safetensors_numpy_rows_into(
+            index,
+            catalog,
+            "embedding",
+            indices,
+            destination,
+            expected_sha256=anchor,
+        )
+        is destination
+    )
+    expected = values[list(indices)].numpy()
+    np.testing.assert_array_equal(destination, expected)
+    np.testing.assert_array_equal(arena[:2], -43)
+    np.testing.assert_array_equal(arena[7:], -43)
+    assert [entry[:2] for entry in observed] == [
+        (0, 4096),
+        (1, 4096),
+        (2, 4096),
+    ]
+    assert len({pointer for _, _, pointer in observed}) == 1
+
+    before = destination.tobytes()
+    with pytest.raises(ValueError, match="row index"):
+        gather_safetensors_numpy_rows_into(
+            index,
+            catalog,
+            "embedding",
+            [0, -1, 2, 3, 4],
+            destination,
+            expected_sha256=anchor,
+        )
+    assert destination.tobytes() == before
+    assert len(observed) == 3
+
+
+def test_gather_local_safetensors_rows_keeps_source_intact_and_rejects_late_digest(
+    cached_rows, tmp_path
+):
+    from tensorizer import gather_safetensors_numpy_rows_into
+
+    index, member, catalog, anchor, expected, _ = cached_rows
+    wire = member.read_bytes()
+    length = struct.unpack_from("<Q", wire)[0]
+    header = json.loads(wire[8 : 8 + length])
+    offset = 8 + length + header["embedding"]["data_offsets"][0]
+    alternate = tmp_path / "same-safetensors-member"
+    os.link(member, alternate)
+    mapped = np.memmap(
+        alternate, mode="r+", dtype="<f4", offset=offset, shape=(4, 4)
+    )
+    indices = [525, 7, 526, 7]
+    with pytest.raises(
+        ArchiveError, match="separate from the Safetensors member"
+    ):
+        gather_safetensors_numpy_rows_into(
+            index, catalog, "embedding", indices, mapped, expected_sha256=anchor
+        )
+    del mapped
+    assert member.read_bytes() == wire
+    catalog_bytes = catalog.read_bytes()
+    catalog_map = np.memmap(catalog, mode="r+", dtype="<f4", shape=(4, 4))
+    with pytest.raises(
+        ArchiveError, match="separate from the Safetensors row catalog"
+    ):
+        gather_safetensors_numpy_rows_into(
+            index,
+            catalog,
+            "embedding",
+            indices,
+            catalog_map,
+            expected_sha256=anchor,
+        )
+    del catalog_map
+    assert catalog.read_bytes() == catalog_bytes
+
+    target = np.full((4, 4), -1, dtype=np.float32)
+    bad = offset + 2 * 4096
+    member.write_bytes(wire[:bad] + bytes((wire[bad] ^ 1,)) + wire[bad + 1 :])
+    with pytest.raises(IntegrityError, match="row block 2"):
+        gather_safetensors_numpy_rows_into(
+            index, catalog, "embedding", indices, target, expected_sha256=anchor
+        )
+    np.testing.assert_array_equal(target[[0, 2]], -1)
+    np.testing.assert_array_equal(target[[1, 3]], expected[[7, 7]].numpy())
+    member.write_bytes(wire)
+    gather_safetensors_numpy_rows_into(
+        index, catalog, "embedding", indices, target, expected_sha256=anchor
+    )
+    np.testing.assert_array_equal(target, expected[indices].numpy())
