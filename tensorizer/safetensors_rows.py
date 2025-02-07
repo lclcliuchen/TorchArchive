@@ -20,6 +20,7 @@ from ._stream_region import BlockingInput
 from .archive import (
     ArchiveWriter,
     _AtomicFile,
+    _check_output_file,
     _copy_payload_bytes,
     _numpy_destination,
     _numpy_format,
@@ -604,13 +605,10 @@ def gather_safetensors_numpy_rows_into(
     Use a destination independent of the checkpoint. Discard or refill it
     after a payload error. Duplicate row IDs share the same block reads.
     """
-    with _open_local_row_tensor(index, catalog, name, expected_sha256) as (
-        member,
-        info,
-        offset,
-        block_bytes,
-        verify,
-    ):
+    with _open_local_row_tensor(
+        index, catalog, name, expected_sha256
+    ) as source:
+        member, info, *_ = source
         count = len(indices)
         raw, lane = _numpy_destination(
             info,
@@ -624,30 +622,97 @@ def gather_safetensors_numpy_rows_into(
             indices, count, height, materialize=bool(raw.nbytes)
         )
         if raw.nbytes:
-            source = BlockingInput(member, block_bytes, "Safetensors")
-
-            def read_block(block):
-                start = block * block_bytes
-                size = min(block_bytes, info.nbytes - start)
-                member.seek(offset + start)
-                data = source.read_block(size, full=True)
-                if len(data) != size:
-                    raise IntegrityError(
-                        f"Safetensors tensor {name!r} row block {block} is truncated"
-                    )
-                verify(block, data)
-                return data
-
             with memoryview(raw) as target:
-                _copy_sparse_rows(
-                    info.nbytes // height,
-                    chosen,
-                    block_bytes,
-                    read_block,
-                    target,
-                )
+                _copy_local_sparse_rows(source, chosen, target)
     if lane > 1:
         raw.view(f"u{lane}").byteswap(inplace=True)
+    return destination
+
+
+def _copy_local_sparse_rows(source, indices, target):
+    member, info, offset, block_bytes, verify = source
+    payload = BlockingInput(member, block_bytes, "Safetensors")
+
+    def read_block(block):
+        start = block * block_bytes
+        size = min(block_bytes, info.nbytes - start)
+        member.seek(offset + start)
+        data = payload.read_block(size, full=True)
+        if len(data) != size:
+            raise IntegrityError(
+                f"Safetensors tensor {info.name!r} row block {block} is truncated"
+            )
+        verify(block, data)
+        return data
+
+    _copy_sparse_rows(
+        info.nbytes // info.shape[0], indices, block_bytes, read_block, target
+    )
+
+
+class _NumpyPayloadFile:
+    """Write selected row parts at their final offsets in a staged array."""
+
+    def __init__(self, file, offset):
+        self.file = file
+        self.offset = offset
+
+    def __setitem__(self, span, data):
+        self.file.seek(self.offset + span.start)
+        _write(self.file, data)
+
+
+def _write_sparse_numpy_output(file, header, nbytes, fill):
+    _write(file, header)
+    if nbytes:
+        fill(_NumpyPayloadFile(file, len(header)))
+    if file.seek(0, os.SEEK_END) != len(header) + nbytes:
+        raise IntegrityError(
+            "NumPy row output does not match the selected size"
+        )
+
+
+def export_safetensors_numpy_rows(
+    index,
+    catalog,
+    destination,
+    name,
+    indices,
+    *,
+    expected_sha256,
+    allow_opaque=False,
+):
+    """Atomically export verified local sparse rows to a NumPy file."""
+    index, catalog, destination = Path(index), Path(catalog), Path(destination)
+    _separate_paths(index, destination)
+    _separate_paths(catalog, destination)
+    with ExitStack() as resources:
+        with _open_local_row_tensor(
+            index, catalog, name, expected_sha256
+        ) as source:
+            member, info, *_ = source
+            _check_output_file(member, destination)
+            count = len(indices)
+            height = info.shape[0]
+            row_bytes = info.nbytes // height if height else 0
+            shape, nbytes = (count, *info.shape[1:]), count * row_bytes
+            header = _numpy_output_header(
+                info, shape, nbytes, allow_opaque=allow_opaque
+            )
+            chosen = _gather_indices(
+                indices, count, height, materialize=bool(nbytes)
+            )
+            output = resources.enter_context(_AtomicFile(destination))
+            _write_sparse_numpy_output(
+                output.file,
+                header,
+                nbytes,
+                partial(_copy_local_sparse_rows, source, chosen),
+            )
+            _check_output_file(member, destination)
+        _separate_paths(index, destination)
+        _separate_paths(catalog, destination)
+        output.commit()
     return destination
 
 

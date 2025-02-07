@@ -315,3 +315,82 @@ def test_gather_local_safetensors_rows_keeps_source_intact_and_rejects_late_dige
         index, catalog, "embedding", indices, target, expected_sha256=anchor
     )
     np.testing.assert_array_equal(target, expected[indices].numpy())
+
+
+def test_sparse_safetensors_export_publishes_numpy_in_requested_order(
+    cached_rows, tmp_path, monkeypatch
+):
+    from tensorizer import export_safetensors_numpy_rows
+
+    index, member, catalog, anchor, expected, opaque = cached_rows
+    output = tmp_path / "selected.npy"
+    indices = [524, 13, 524, 257]
+    oracle = expected[indices].numpy()
+
+    def no_tensor(*args, **kwargs):
+        pytest.fail(
+            "Sparse NumPy export should write verified blocks to its staged file"
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty", no_tensor)
+        assert (
+            export_safetensors_numpy_rows(
+                index,
+                catalog,
+                output,
+                "embedding",
+                indices,
+                expected_sha256=anchor,
+            )
+            == output
+        )
+    mapped = np.load(output, mmap_mode="r", allow_pickle=False)
+    assert not mapped.flags.writeable
+    np.testing.assert_array_equal(mapped, oracle)
+    del mapped
+
+    opaque_output = tmp_path / "opaque.npy"
+    export_safetensors_numpy_rows(
+        index,
+        catalog,
+        opaque_output,
+        "opaque",
+        [3, 2, 3],
+        expected_sha256=anchor,
+        allow_opaque=True,
+    )
+    opaque_values = np.load(opaque_output, mmap_mode="r", allow_pickle=False)
+    assert opaque_values.dtype == np.dtype("V2")
+    assert (
+        opaque_values.tobytes()
+        == opaque[[3, 2, 3]].view(torch.uint8).numpy().tobytes()
+    )
+    del opaque_values
+
+    original_output = output.read_bytes()
+    wire = member.read_bytes()
+    length = struct.unpack_from("<Q", wire)[0]
+    prefix = 8 + length
+    row_offset = json.loads(wire[8:prefix])["embedding"]["data_offsets"][0]
+    corrupt_at = prefix + row_offset + 2 * 4096
+    member.write_bytes(
+        wire[:corrupt_at]
+        + bytes((wire[corrupt_at] ^ 1,))
+        + wire[corrupt_at + 1 :]
+    )
+    with pytest.raises(IntegrityError, match="row block 2"):
+        export_safetensors_numpy_rows(
+            index, catalog, output, "embedding", indices, expected_sha256=anchor
+        )
+    assert output.read_bytes() == original_output
+    assert not list(tmp_path.glob(".tensorizer-*"))
+
+    with pytest.raises(ValueError, match="Input and output"):
+        export_safetensors_numpy_rows(
+            index, catalog, member, "embedding", [1], expected_sha256=anchor
+        )
+    export_safetensors_numpy_rows(
+        index, catalog, output, "embedding", [], expected_sha256=anchor
+    )
+    assert np.load(output, allow_pickle=False).shape == (0, 4)
