@@ -500,6 +500,23 @@ def test_sparse_numpy_rows_refill_the_original_buffer_after_failed_block(
             is destination
         )
         np.testing.assert_array_equal(destination, expected)
+        output = tmp_path / "gathered.npy"
+        assert rows.export_numpy_rows(output, _NAME, indices) == output
+        mapped = np.load(output, mmap_mode="r", allow_pickle=False)
+        np.testing.assert_array_equal(mapped, expected)
+        assert not mapped.flags.writeable
+        del mapped
+        prior = output.read_bytes()
+        with server.lock:
+            selected.versions[version] = (etag, altered)
+        try:
+            with pytest.raises(IntegrityError, match="row block 2"):
+                rows.export_numpy_rows(output, _NAME, indices)
+            assert output.read_bytes() == prior
+            assert not list(tmp_path.glob(".tensorizer-*"))
+        finally:
+            with server.lock:
+                selected.versions[version] = (etag, original)
         empty = np.empty((0, 4), dtype=np.float32)
         server.events.clear()
         assert rows.gather_numpy_rows_into(_NAME, [], empty) is empty

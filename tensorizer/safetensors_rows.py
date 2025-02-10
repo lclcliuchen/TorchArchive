@@ -876,8 +876,24 @@ class SafetensorsRowReader:
             name, indices, destination=destination, allow_opaque=allow_opaque
         )
 
+    def export_numpy_rows(
+        self, destination, name, indices, *, allow_opaque=False
+    ):
+        """Publish verified sparse remote rows as a standard NumPy file."""
+        destination = Path(destination)
+        _separate_paths(self._catalog, destination)
+        return self._gather_rows(
+            name, indices, output_path=destination, allow_opaque=allow_opaque
+        )
+
     def _gather_rows(
-        self, name, indices, *, destination=None, allow_opaque=False
+        self,
+        name,
+        indices,
+        *,
+        destination=None,
+        output_path=None,
+        allow_opaque=False,
     ):
         with self._reader._lock:
             path, shard, record, location, table = self._bound_tensor(name)
@@ -886,15 +902,22 @@ class SafetensorsRowReader:
             row_bytes = location.nbytes // height if height else 0
             nbytes = count * row_bytes
             shape = (count, *record.shape[1:])
-            if destination is None:
-                self._check_selection_size(nbytes)
-            else:
+            if output_path is not None:
+                header = _numpy_output_header(
+                    self._reader.info(name),
+                    shape,
+                    nbytes,
+                    allow_opaque=allow_opaque,
+                )
+            elif destination is not None:
                 raw, swap_lane = _numpy_destination(
                     self._reader.info(name),
                     destination,
                     allow_opaque=allow_opaque,
                     shape=shape,
                 )
+            else:
+                self._check_selection_size(nbytes)
             chosen = _gather_indices(
                 indices, count, height, materialize=bool(nbytes)
             )
@@ -930,6 +953,14 @@ class SafetensorsRowReader:
                             order=order,
                         )
 
+            if output_path is not None:
+                with _AtomicFile(output_path) as output:
+                    _write_sparse_numpy_output(
+                        output.file, header, nbytes, fill
+                    )
+                    _separate_paths(self._catalog, output_path)
+                    output.commit()
+                return output_path
             if destination is None:
                 return self._materialize(record.dtype, shape, nbytes, fill)
             if nbytes:
