@@ -1195,9 +1195,26 @@ def _build_safetensors_row_catalog(args):
     print(checksum)
 
 
-def _read_safetensors_rows(args):
+def _remote_safetensors_rows_source(args):
     from .safetensors_receipt import load_s3_safetensors_receipt
     from .safetensors_remote import RemoteSafetensorsIndexReader
+
+    if args.http:
+        if args.receipt_sha256 is not None:
+            raise ValueError(
+                "A receipt fingerprint requires an S3 receipt source"
+            )
+        return RemoteSafetensorsIndexReader(
+            args.source, http=True, timeout=args.timeout
+        )
+    _separate_paths(Path(args.source), args.destination)
+    receipt = load_s3_safetensors_receipt(
+        args.source, expected_sha256=args.receipt_sha256
+    )
+    return receipt.open_reader(timeout=args.timeout)
+
+
+def _read_safetensors_rows(args):
     from .safetensors_rows import SafetensorsRowReader
 
     _separate_paths(args.catalog, args.destination)
@@ -1208,21 +1225,7 @@ def _read_safetensors_rows(args):
     if args.allow_opaque and not args.numpy:
         raise ValueError("--allow-opaque requires --numpy")
     key = _key_file(args.key_file, output=args.destination)
-    if args.http:
-        if args.receipt_sha256 is not None:
-            raise ValueError(
-                "A receipt fingerprint requires an S3 receipt source"
-            )
-        source = RemoteSafetensorsIndexReader(
-            args.source, http=True, timeout=args.timeout
-        )
-    else:
-        _separate_paths(Path(args.source), args.destination)
-        receipt = load_s3_safetensors_receipt(
-            args.source, expected_sha256=args.receipt_sha256
-        )
-        source = receipt.open_reader(timeout=args.timeout)
-    with source:
+    with _remote_safetensors_rows_source(args) as source:
         rows = SafetensorsRowReader(
             source, args.catalog, expected_sha256=args.catalog_sha256
         )
@@ -1233,6 +1236,63 @@ def _read_safetensors_rows(args):
             rows.write_archive(
                 *selection, compression=args.compression, encryption_key=key
             )
+
+
+def _gather_safetensors_rows(args):
+    from .safetensors_rows import (
+        SafetensorsRowReader,
+        export_safetensors_numpy_rows,
+    )
+
+    _separate_paths(args.catalog, args.destination)
+    if args.local:
+        if args.receipt_sha256 is not None:
+            raise ValueError(
+                "A receipt fingerprint requires an S3 receipt source"
+            )
+        export_safetensors_numpy_rows(
+            args.source,
+            args.catalog,
+            args.destination,
+            args.tensor,
+            args.indices,
+            expected_sha256=args.catalog_sha256,
+            allow_opaque=args.allow_opaque,
+        )
+        return
+    with _remote_safetensors_rows_source(args) as source:
+        rows = SafetensorsRowReader(
+            source, args.catalog, expected_sha256=args.catalog_sha256
+        )
+        rows.export_numpy_rows(
+            args.destination,
+            args.tensor,
+            args.indices,
+            allow_opaque=args.allow_opaque,
+        )
+
+
+def _safetensors_row_arguments(parser, *, supports_local=False):
+    local_source = " or local index with --local" if supports_local else ""
+    parser.add_argument(
+        "source",
+        help=f"S3 publication receipt or an HTTP index URL with --http{local_source}",
+    )
+    parser.add_argument("catalog", type=Path)
+    parser.add_argument("destination", type=Path)
+    parser.add_argument("tensor")
+    transport = parser.add_mutually_exclusive_group()
+    transport.add_argument("--http", action="store_true")
+    if supports_local:
+        transport.add_argument("--local", action="store_true")
+    parser.add_argument("--receipt-sha256")
+    parser.add_argument("--catalog-sha256", required=True)
+    parser.add_argument(
+        "--allow-opaque",
+        action="store_true",
+        help="retain raw bits of unsupported NumPy dtypes",
+    )
+    _timeout_option(parser)
 
 
 def _create_delta(args):
@@ -1821,29 +1881,23 @@ def main(argv=None):
         "read-safetensors-rows",
         help="verify selected Safetensors rows and save them as an archive or NumPy file",
     )
-    read_safe_rows.add_argument(
-        "source", help="S3 publication receipt or an HTTP index URL with --http"
-    )
-    read_safe_rows.add_argument("catalog", type=Path)
-    read_safe_rows.add_argument("destination", type=Path)
-    read_safe_rows.add_argument("tensor")
+    _safetensors_row_arguments(read_safe_rows)
     read_safe_rows.add_argument("start", type=int)
     read_safe_rows.add_argument("stop", type=int)
-    read_safe_rows.add_argument("--http", action="store_true")
-    read_safe_rows.add_argument("--receipt-sha256")
-    read_safe_rows.add_argument("--catalog-sha256", required=True)
     read_safe_rows.add_argument("--compression", choices=CODECS, default="raw")
     read_safe_rows.add_argument(
         "--numpy", action="store_true", help="write a standard NumPy .npy file"
     )
-    read_safe_rows.add_argument(
-        "--allow-opaque",
-        action="store_true",
-        help="retain raw bits of unsupported NumPy dtypes",
-    )
-    _timeout_option(read_safe_rows)
     _key_option(read_safe_rows)
     read_safe_rows.set_defaults(run=_read_safetensors_rows)
+
+    gather_safe_rows = commands.add_parser(
+        "gather-safetensors-rows",
+        help="gather checked Safetensors row IDs into a NumPy file",
+    )
+    _safetensors_row_arguments(gather_safe_rows, supports_local=True)
+    gather_safe_rows.add_argument("indices", type=int, nargs="+")
+    gather_safe_rows.set_defaults(run=_gather_safetensors_rows)
 
     row_index = commands.add_parser(
         "build-row-index",

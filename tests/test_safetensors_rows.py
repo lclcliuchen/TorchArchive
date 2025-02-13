@@ -624,6 +624,26 @@ def test_http_row_catalog_accepts_verified_local_header_fingerprints(
     mapped = np.load(destination, mmap_mode="r", allow_pickle=False)
     np.testing.assert_array_equal(mapped, reference[350:357].numpy())
 
+    gathered = tmp_path / "sparse-http.npy"
+    main(
+        [
+            "gather-safetensors-rows",
+            storage_server.index,
+            str(cli_catalog),
+            str(gathered),
+            _NAME,
+            "355",
+            "8",
+            "355",
+            "--http",
+            "--catalog-sha256",
+            anchor,
+        ]
+    )
+    np.testing.assert_array_equal(
+        np.load(gathered, allow_pickle=False), reference[[355, 8, 355]].numpy()
+    )
+
 
 def test_local_safetensors_catalog_matches_remote_and_rejects_payload_tampering(
     publication, tmp_path, monkeypatch, capsys
@@ -683,6 +703,27 @@ def test_local_safetensors_catalog_matches_remote_and_rejects_payload_tampering(
     )
     assert capsys.readouterr().out.strip() == anchor
     assert cli_catalog.read_bytes() == local_catalog.read_bytes()
+    assert not server.events
+    gathered = tmp_path / "sparse-local.npy"
+    main(
+        [
+            "gather-safetensors-rows",
+            str(local_index),
+            str(cli_catalog),
+            str(gathered),
+            _NAME,
+            "21",
+            "9",
+            "21",
+            "--local",
+            "--catalog-sha256",
+            anchor,
+        ]
+    )
+    np.testing.assert_array_equal(
+        np.load(gathered, mmap_mode="r", allow_pickle=False),
+        expected[[21, 9, 21]].numpy(),
+    )
     assert not server.events
 
     with pytest.raises(ValueError, match="separate files"):
