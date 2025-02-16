@@ -510,6 +510,24 @@ The caller owns the writable C-contiguous destination. Discard or refill its
 contents when a payload read fails. Adjacent verified digest blocks share
 HTTP or S3 requests of up to 1 MiB for both contiguous and sparse reads.
 
+#### Save sparse row IDs in request order
+
+Use the same trusted catalog for an arbitrary row list. The command stages
+the NumPy file, verifies each required block once, and keeps duplicate
+indices in the result. It supports a local index, an HTTP index, and a
+version-pinned S3 receipt.
+
+```sh
+tensorizer gather-safetensors-rows model.safetensors.index.json model.rows selected.npy \
+  embedding.weight 128 5 128 --local --catalog-sha256 "$ROW_SHA256"
+```
+
+In Python, `export_safetensors_numpy_rows` writes a local selection into a
+NumPy file. Use `SafetensorsRowReader.export_numpy_rows` for an HTTP
+checkpoint or receipt. To fill an existing local NumPy buffer instead,
+call `gather_safetensors_numpy_rows_into` with the index, catalog, tensor
+name, row IDs, and destination.
+
 #### Map checked local Safetensors rows
 
 A catalog built from a cached checkpoint or a byte-identical mirror can
