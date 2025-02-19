@@ -18,6 +18,8 @@ from functools import partial
 from itertools import groupby
 from pathlib import Path
 
+from ._archive_encode import _TensorEncoding
+from ._module_select import _signature
 from ._module_select import load_into_module as _load_into_module
 from ._prefetch import MAX_PREFETCH_WORKERS
 from ._shard_prefetch import iter_prefetched_shards, visit_prefetched_shards
@@ -38,6 +40,8 @@ from .archive import (
     _restore_values,
     _separate_paths,
     _state_dict_selection,
+    _tensor_layout,
+    _trackable_cpu_tensor,
     _write,
 )
 from .format import (
@@ -52,6 +56,7 @@ from .format import (
     _no_duplicate_fields,
     _reject_constant,
     check_name,
+    encode_index,
     state_metadata,
     tensor_nbytes,
 )
@@ -1053,13 +1058,24 @@ class ShardedArchiveReader(Mapping):
 def _pack(archive, names, budget, cancel):
     if isinstance(names, str):
         names = (names,)
+    selected = archive if names is None else names
+
+    def records():
+        for name in selected:
+            _cancel_if_requested(cancel)
+            yield archive.info(name)
+
+    return _pack_records(records(), budget, cancel)
+
+
+def _pack_records(records, budget, cancel):
     groups, current, used, seen = [], [], 0, set()
-    for name in archive if names is None else names:
+    for info in records:
         _cancel_if_requested(cancel)
+        name = info.name
         if name in seen:
             raise ArchiveError(f"Tensor {name!r} was selected more than once")
         seen.add(name)
-        info = archive.info(name)
         if info.nbytes > budget:
             raise ArchiveError(f"Tensor {name!r} exceeds the shard byte budget")
         if current and used + info.nbytes > budget:
@@ -1455,6 +1471,85 @@ def split_archive(
             inputs.close,
             cancel,
         )
+
+
+def save_sharded_state_dict(
+    state_dict,
+    manifest,
+    *,
+    max_shard_bytes,
+    names=None,
+    compression="raw",
+    encryption_key=None,
+    cancel=None,
+):
+    """Write a flat PyTorch state dictionary directly to verified native shards.
+
+    Keep input tensors stable until publication. The budget counts uncompressed
+    bytes per shard and a tensor must fit in one shard.
+    """
+    if not isinstance(state_dict, Mapping):
+        raise TypeError("Expected a mapping from tensor names to tensors")
+    if compression not in CODECS:
+        raise ValueError(f"Compression must be one of {CODECS}")
+    manifest, budget = _check_split_options(
+        manifest, max_shard_bytes, compression, encryption_key, False, cancel
+    )
+    metadata = copy.deepcopy(getattr(state_dict, "_metadata", None))
+    encode_index((), metadata)
+    if isinstance(names, str):
+        names = (names,)
+    tensors, watched = {}, {}
+
+    def records():
+        for name in state_dict if names is None else names:
+            _cancel_if_requested(cancel)
+            check_name(name)
+            tensor = state_dict[name]
+            dtype, shape, nbytes = _tensor_layout(name, tensor)
+            tensors[name] = tensor
+            if _trackable_cpu_tensor(tensor):
+                watched.setdefault(
+                    id(tensor), (name, tensor, _signature(tensor))
+                )
+            yield _TensorEncoding(name, dtype, shape, nbytes, compression)
+
+    groups = _pack_records(records(), budget, cancel)
+
+    def write_shards(directory):
+        verified = []
+        for number, group in enumerate(groups, start=1):
+            path = directory / _filename(number, encryption_key is not None)
+            with ArchiveWriter(
+                path, compression=compression, encryption_key=encryption_key
+            ) as writer:
+                entries = []
+                for record in group:
+                    _cancel_if_requested(cancel)
+                    entries.append(
+                        writer.add(record.name, tensors[record.name])
+                    )
+            verified.append(
+                _verify_written_shard(path, entries, encryption_key, cancel)
+            )
+        return verified
+
+    def check_tensors():
+        for name, tensor, initial in watched.values():
+            if _signature(tensor) != initial:
+                raise IntegrityError(
+                    f"Tensor {name!r} changed during sharded serialization"
+                )
+
+    return _publish_shard_generation(
+        manifest,
+        budget,
+        metadata,
+        encryption_key,
+        write_shards,
+        check_tensors,
+        cancel,
+    )
 
 
 def _merge_names(reader, names, cancel):

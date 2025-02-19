@@ -1,0 +1,155 @@
+import json
+from collections import OrderedDict
+from threading import Event
+
+import pytest
+import torch
+
+from tensorizer import (
+    ArchiveError,
+    ArchiveWriter,
+    IntegrityError,
+    ShardedArchiveReader,
+    ShardPublicationCancelled,
+    save_sharded_state_dict,
+    save_state_dict,
+    shards,
+    split_archive,
+)
+
+
+def _state():
+    base = torch.arange(48, dtype=torch.float32).reshape(8, 6).T
+    state = OrderedDict(
+        left=base,
+        extra=torch.arange(3, dtype=torch.int16),
+        right=base,
+        empty=torch.empty(0, 6, dtype=torch.float32),
+    )
+    state._metadata = {"": {"version": 1}, "layer": {"version": 4}}
+    return state
+
+
+@pytest.mark.parametrize("compression", ["raw", "zlib"])
+def test_direct_sharded_writer_matches_existing_write_and_split(
+    tmp_path, compression
+):
+    state = _state()
+    source, expected, actual = (
+        tmp_path / name
+        for name in ("ordinary.tza", "expected.tzm", "direct.tzm")
+    )
+    names = ("right", "extra", "left", "empty")
+    budget = state["left"].nbytes + state["extra"].nbytes
+    save_state_dict(state, source, compression=compression)
+    split_archive(
+        source,
+        expected,
+        max_shard_bytes=budget,
+        names=names,
+        compression="preserve",
+    )
+    result = save_sharded_state_dict(
+        state,
+        actual,
+        max_shard_bytes=budget,
+        names=(name for name in names),
+        compression=compression,
+    )
+    assert result == actual
+    old, new = [json.loads(path.read_bytes()) for path in (expected, actual)]
+    assert old.pop("directory") != new.pop("directory")
+    assert old == new
+    with ShardedArchiveReader(actual) as reader:
+        assert len(reader.shard_files) == 2 and list(reader) == list(names)
+        assert reader.state_metadata == state._metadata
+        for name in names:
+            assert reader[name].equal(state[name])
+
+
+def test_direct_sharded_writer_keeps_directory_clean_on_invalid_inputs(
+    tmp_path,
+):
+    manifest = tmp_path / "model.tzm"
+    state = _state()
+    with pytest.raises(ArchiveError, match="exceeds the shard byte budget"):
+        save_sharded_state_dict(state, manifest, max_shard_bytes=6)
+    assert not list(tmp_path.iterdir())
+    with pytest.raises(ArchiveError, match="selected more than once"):
+        save_sharded_state_dict(
+            state, manifest, max_shard_bytes=192, names=["left", "left"]
+        )
+    with pytest.raises(KeyError, match="missing"):
+        save_sharded_state_dict(
+            state, manifest, max_shard_bytes=192, names=["missing"]
+        )
+    with pytest.raises(ArchiveError, match="materialized dense strided tensor"):
+        save_sharded_state_dict(
+            {"meta": torch.empty(4, device="meta")},
+            manifest,
+            max_shard_bytes=192,
+        )
+    assert not list(tmp_path.iterdir())
+    save_sharded_state_dict(state, manifest, max_shard_bytes=1, names=[])
+    before = manifest.read_bytes()
+    with pytest.raises(FileExistsError):
+        save_sharded_state_dict(state, manifest, max_shard_bytes=192)
+    assert manifest.read_bytes() == before
+    with ShardedArchiveReader(manifest) as empty:
+        assert not empty.shard_files and empty.state_metadata == state._metadata
+
+
+def test_direct_sharded_writer_checks_cpu_mutation_before_publishing(
+    tmp_path, monkeypatch
+):
+    manifest = tmp_path / "model.tzm"
+    state = _state()
+    write_manifest = shards._write_manifest
+
+    def change_after_last_shard(file, data, key):
+        state["left"].add_(1)
+        return write_manifest(file, data, key)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shards, "_write_manifest", change_after_last_shard)
+        with pytest.raises(
+            IntegrityError, match="changed during sharded serialization"
+        ):
+            save_sharded_state_dict(state, manifest, max_shard_bytes=192)
+    assert not list(tmp_path.iterdir())
+
+
+def test_direct_sharded_writer_handles_cancellation_and_encryption(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("tensorizer._aead")
+    manifest = tmp_path / "model.tzm"
+    state = _state()
+    cancellation = Event()
+    original = ArchiveWriter.add
+
+    def cancel_after_write(self, *args, **kwargs):
+        entry = original(self, *args, **kwargs)
+        cancellation.set()
+        return entry
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ArchiveWriter, "add", cancel_after_write)
+        with pytest.raises(ShardPublicationCancelled):
+            save_sharded_state_dict(
+                state, manifest, max_shard_bytes=192, cancel=cancellation
+            )
+    assert not list(tmp_path.iterdir())
+
+    key = bytes(range(32))
+    save_sharded_state_dict(
+        state,
+        manifest,
+        max_shard_bytes=192,
+        compression="zlib",
+        encryption_key=key,
+    )
+    with ShardedArchiveReader(manifest, encryption_key=key) as reader:
+        assert all(path.suffix == ".tze" for path in reader.shard_files)
+        assert list(reader) == list(state)
+        assert reader["right"].equal(state["right"])

@@ -467,6 +467,23 @@ def _trackable_cpu_tensor(tensor):
     )
 
 
+def _tensor_layout(name, tensor):
+    if (
+        not isinstance(tensor, torch.Tensor)
+        or torch.nn.parameter.is_lazy(tensor)
+        or tensor.is_meta
+        or tensor.is_quantized
+        or tensor.is_nested
+        or tensor.layout != torch.strided
+    ):
+        raise ArchiveError(
+            f"{name!r} must be a materialized dense strided tensor"
+        )
+    dtype = str(tensor.dtype).removeprefix("torch.")
+    shape = tuple(tensor.shape)
+    return dtype, shape, tensor_nbytes(dtype, shape)
+
+
 def _check_restore_storage(targets, reader):
     spans = []
     for name, target in targets.items():
@@ -711,20 +728,7 @@ class ArchiveWriter:
         return compression if nbytes else "raw"
 
     def _tensor_encoding(self, name, tensor, compression=None):
-        if (
-            not isinstance(tensor, torch.Tensor)
-            or torch.nn.parameter.is_lazy(tensor)
-            or tensor.is_meta
-            or tensor.is_quantized
-            or tensor.is_nested
-            or tensor.layout != torch.strided
-        ):
-            raise ArchiveError(
-                f"{name!r} must be a materialized dense strided tensor"
-            )
-        dtype = str(tensor.dtype).removeprefix("torch.")
-        shape = tuple(tensor.shape)
-        nbytes = tensor_nbytes(dtype, shape)
+        dtype, shape, nbytes = _tensor_layout(name, tensor)
         return _TensorEncoding(
             name, dtype, shape, nbytes, self._entry_codec(nbytes, compression)
         )

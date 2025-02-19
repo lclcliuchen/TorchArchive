@@ -92,6 +92,7 @@ from .shards import (
     ShardPublicationCancelled,
     ShardTensorInfo,
     merge_sharded_archive,
+    save_sharded_state_dict,
     split_archive,
 )
 from .stream_shards import split_archive_stream
@@ -186,6 +187,7 @@ __all__ = [
     "restore_s3_safetensors",
     "replicate_archive",
     "replicate_archive_to_s3",
+    "save_sharded_state_dict",
     "save_state_dict",
     "save_state_dict_to_stream",
     "save_torch_checkpoint",
