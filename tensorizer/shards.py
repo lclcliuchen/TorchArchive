@@ -21,6 +21,7 @@ from pathlib import Path
 from ._archive_encode import _TensorEncoding
 from ._module_select import _signature
 from ._module_select import load_into_module as _load_into_module
+from ._ordered_payloads import check_worker_count
 from ._prefetch import MAX_PREFETCH_WORKERS
 from ._shard_prefetch import iter_prefetched_shards, visit_prefetched_shards
 from ._tensor_out import read_into as _read_into
@@ -30,6 +31,7 @@ from .archive import (
     DEFAULT_MAX_TENSOR_BYTES,
     ArchiveReader,
     ArchiveWriter,
+    _append_state_pairs,
     _archive_read_limits,
     _encrypted_archive,
     _index_digest,
@@ -1481,17 +1483,20 @@ def save_sharded_state_dict(
     names=None,
     compression="raw",
     encryption_key=None,
+    encode_workers=1,
     cancel=None,
 ):
     """Write a flat PyTorch state dictionary directly to verified native shards.
 
     Keep input tensors stable until publication. The budget counts uncompressed
     bytes per shard and a tensor must fit in one shard.
+    Optional CPU workers encode independent payloads within each shard in order.
     """
     if not isinstance(state_dict, Mapping):
         raise TypeError("Expected a mapping from tensor names to tensors")
     if compression not in CODECS:
         raise ValueError(f"Compression must be one of {CODECS}")
+    encode_workers = check_worker_count(encode_workers, "encode_workers")
     manifest, budget = _check_split_options(
         manifest, max_shard_bytes, compression, encryption_key, False, cancel
     )
@@ -1516,6 +1521,11 @@ def save_sharded_state_dict(
 
     groups = _pack_records(records(), budget, cancel)
 
+    def pairs(group):
+        for record in group:
+            _cancel_if_requested(cancel)
+            yield record.name, tensors[record.name]
+
     def write_shards(directory):
         verified = []
         for number, group in enumerate(groups, start=1):
@@ -1523,14 +1533,14 @@ def save_sharded_state_dict(
             with ArchiveWriter(
                 path, compression=compression, encryption_key=encryption_key
             ) as writer:
-                entries = []
-                for record in group:
-                    _cancel_if_requested(cancel)
-                    entries.append(
-                        writer.add(record.name, tensors[record.name])
-                    )
+                _append_state_pairs(writer, pairs(group), encode_workers)
             verified.append(
-                _verify_written_shard(path, entries, encryption_key, cancel)
+                _verify_written_shard(
+                    path,
+                    tuple(writer._entries.values()),
+                    encryption_key,
+                    cancel,
+                )
             )
         return verified
 

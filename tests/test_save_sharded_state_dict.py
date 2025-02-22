@@ -1,6 +1,6 @@
 import json
 from collections import OrderedDict
-from threading import Event
+from threading import Barrier, Event, current_thread
 
 import pytest
 import torch
@@ -153,3 +153,39 @@ def test_direct_sharded_writer_handles_cancellation_and_encryption(
         assert all(path.suffix == ".tze" for path in reader.shard_files)
         assert list(reader) == list(state)
         assert reader["right"].equal(state["right"])
+
+
+def test_direct_sharded_writer_uses_the_requested_bounded_cpu_workers(
+    tmp_path, monkeypatch
+):
+    from tensorizer._archive_encode import _TensorEncoding
+
+    state = _state()
+    sequential, threaded = tmp_path / "serial.tzm", tmp_path / "parallel.tzm"
+    save_sharded_state_dict(
+        state, sequential, max_shard_bytes=198, compression="zlib"
+    )
+    used = {}
+    rendezvous = Barrier(2, timeout=5)
+    encode = _TensorEncoding.encode
+
+    def meet(self, chunks, **kwargs):
+        if self.name in {"left", "extra"}:
+            used[self.name] = current_thread().name
+            rendezvous.wait()
+        yield from encode(self, chunks, **kwargs)
+
+    monkeypatch.setattr(_TensorEncoding, "encode", meet)
+    save_sharded_state_dict(
+        state,
+        threaded,
+        max_shard_bytes=198,
+        compression="zlib",
+        encode_workers=2,
+    )
+    assert len(set(used.values())) == 2
+    left, right = (
+        json.loads(path.read_bytes()) for path in (sequential, threaded)
+    )
+    assert left.pop("directory") != right.pop("directory")
+    assert left == right

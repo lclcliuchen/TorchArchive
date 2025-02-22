@@ -2068,11 +2068,15 @@ def _save_state_dict(
         state_metadata=getattr(state_dict, "_metadata", None),
         encryption_key=encryption_key,
     ) as writer:
-        if encode_workers == 1:
-            for name, tensor in state_dict.items():
-                writer.add(name, tensor)
-        else:
-            writer._add_parallel(state_dict.items(), encode_workers)
+        _append_state_pairs(writer, state_dict.items(), encode_workers)
+
+
+def _append_state_pairs(writer, pairs, encode_workers):
+    if encode_workers == 1:
+        for name, tensor in pairs:
+            writer.add(name, tensor)
+    else:
+        writer._add_parallel(pairs, encode_workers)
 
 
 def load_state_dict(
