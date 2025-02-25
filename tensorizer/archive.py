@@ -895,15 +895,19 @@ class ArchiveWriter:
             self.abort()
             raise
 
-    def _add_parallel(self, pairs, workers):
+    def _add_parallel(self, pairs, workers, *, tensor_compression=None):
         watched = {}
+        codecs = tensor_compression or {}
 
         def prepare(group):
             for name, tensor in group:
                 watched.setdefault(
                     id(tensor), (name, tensor, _signature(tensor))
                 )
-                yield self._tensor_encoding(name, tensor), tensor.detach()
+                yield (
+                    self._tensor_encoding(name, tensor, codecs.get(name)),
+                    tensor.detach(),
+                )
 
         def encode(item):
             encoding, tensor = item
@@ -937,7 +941,7 @@ class ArchiveWriter:
                 )
             else:
                 for name, tensor in tensors:
-                    self.add(name, tensor)
+                    self.add(name, tensor, compression=codecs.get(name))
         for name, tensor, signature in watched.values():
             if _signature(tensor) != signature:
                 raise IntegrityError(
@@ -2021,11 +2025,13 @@ def save_state_dict(
     compression="raw",
     encryption_key=None,
     encode_workers=1,
+    tensor_compression=None,
 ):
     """Serialize a flat PyTorch state dictionary using a local archive.
 
     Up to four encoding workers can hash and compress independent dense
     CPU tensors. The writer adds payloads to the archive in state order.
+    Use tensor_compression to override the default codec for named tensors.
     """
     _save_state_dict(
         state_dict,
@@ -2033,6 +2039,7 @@ def save_state_dict(
         compression=compression,
         encryption_key=encryption_key,
         encode_workers=encode_workers,
+        tensor_compression=tensor_compression,
     )
 
 
@@ -2043,10 +2050,12 @@ def save_state_dict_to_stream(
     compression="raw",
     encryption_key=None,
     encode_workers=1,
+    tensor_compression=None,
 ):
     """Serialize a flat PyTorch state dictionary to a blocking binary stream.
 
     The caller owns the stream. A failed write may leave an incomplete frame.
+    Use tensor_compression to override the default codec for named tensors.
     """
     _save_state_dict(
         state_dict,
@@ -2054,29 +2063,62 @@ def save_state_dict_to_stream(
         compression=compression,
         encryption_key=encryption_key,
         encode_workers=encode_workers,
+        tensor_compression=tensor_compression,
     )
 
 
 def _save_state_dict(
-    state_dict, writer_factory, *, compression, encryption_key, encode_workers
+    state_dict,
+    writer_factory,
+    *,
+    compression,
+    encryption_key,
+    encode_workers,
+    tensor_compression,
 ):
     if not isinstance(state_dict, Mapping):
         raise TypeError("Expected a mapping from tensor names to tensors")
     encode_workers = check_worker_count(encode_workers, "encode_workers")
+    codecs = _state_tensor_codecs(state_dict, tensor_compression)
     with writer_factory(
         compression=compression,
         state_metadata=getattr(state_dict, "_metadata", None),
         encryption_key=encryption_key,
     ) as writer:
-        _append_state_pairs(writer, state_dict.items(), encode_workers)
+        _append_state_pairs(
+            writer,
+            state_dict.items(),
+            encode_workers,
+            tensor_compression=codecs,
+        )
 
 
-def _append_state_pairs(writer, pairs, encode_workers):
+def _state_tensor_codecs(state_dict, tensor_compression):
+    if tensor_compression is None:
+        return {}
+    if not isinstance(tensor_compression, Mapping):
+        raise TypeError("Tensor compression must map tensor names to codecs")
+    codecs = dict(tensor_compression)
+    for name, codec in codecs.items():
+        check_name(name)
+        if name not in state_dict:
+            raise KeyError(
+                f"Compression override names unknown tensor {name!r}"
+            )
+        if codec not in CODECS:
+            raise ValueError(f"Compression must be one of {CODECS}")
+    return codecs
+
+
+def _append_state_pairs(
+    writer, pairs, encode_workers, *, tensor_compression=None
+):
+    codecs = tensor_compression or {}
     if encode_workers == 1:
         for name, tensor in pairs:
-            writer.add(name, tensor)
+            writer.add(name, tensor, compression=codecs.get(name))
     else:
-        writer._add_parallel(pairs, encode_workers)
+        writer._add_parallel(pairs, encode_workers, tensor_compression=codecs)
 
 
 def load_state_dict(

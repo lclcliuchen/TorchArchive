@@ -12,6 +12,8 @@ from tensorizer import (
     IntegrityError,
     _archive_encode,
     repack_archive,
+    save_state_dict,
+    save_state_dict_to_stream,
 )
 
 
@@ -174,3 +176,31 @@ def test_repack_preserves_mixed_codecs_through_rekeying(tmp_path):
         assert reader.info("optimizer").codec == "zlib"
         assert reader["weight"].equal(raw_value)
         assert reader["optimizer"].equal(compact_value)
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_state_dict_file_and_pipe_keep_requested_tensor_codecs(
+    tmp_path, workers
+):
+    state = {"weights": torch.arange(256), "history": torch.zeros(8192)}
+    path = tmp_path / "mixed.tza"
+    stream = io.BytesIO()
+    settings = {
+        "compression": "zlib",
+        "tensor_compression": {"weights": "raw"},
+        "encode_workers": workers,
+    }
+    save_state_dict(state, path, **settings)
+    save_state_dict_to_stream(state, stream, **settings)
+    assert path.read_bytes() == stream.getvalue()
+    with ArchiveReader(path) as reader:
+        assert reader.info("weights").codec == "raw"
+        assert reader.info("history").codec == "zlib"
+        assert reader.map_tensor("weights").equal(state["weights"])
+        assert reader["history"].equal(state["history"])
+
+    with pytest.raises(KeyError, match="unknown tensor"):
+        save_state_dict(state, path, tensor_compression={"missing": "zlib"})
+    with pytest.raises(ValueError, match="Compression"):
+        save_state_dict(state, path, tensor_compression={"history": "unknown"})
+    assert path.read_bytes() == stream.getvalue()

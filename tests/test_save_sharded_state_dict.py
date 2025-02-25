@@ -7,6 +7,7 @@ import torch
 
 from tensorizer import (
     ArchiveError,
+    ArchiveReader,
     ArchiveWriter,
     IntegrityError,
     ShardedArchiveReader,
@@ -189,3 +190,26 @@ def test_direct_sharded_writer_uses_the_requested_bounded_cpu_workers(
     )
     assert left.pop("directory") != right.pop("directory")
     assert left == right
+
+
+def test_direct_sharded_writer_keeps_mixed_codecs_and_maps_hot_weights(
+    tmp_path,
+):
+    state = _state()
+    target = tmp_path / "mixed.tzm"
+    save_sharded_state_dict(
+        state,
+        target,
+        max_shard_bytes=198,
+        names=["left", "extra", "right"],
+        compression="zlib",
+        encode_workers=2,
+        tensor_compression={"left": "raw", "right": "raw", "empty": "raw"},
+    )
+    with ShardedArchiveReader(target) as reader:
+        assert list(reader) == ["left", "extra", "right"]
+        restored = reader.map_state_dict(["left", "right"])
+        assert all(restored[name].equal(state[name]) for name in restored)
+        with ArchiveReader(reader.shard_files[0]) as archive:
+            assert archive.info("left").codec == "raw"
+            assert archive.info("extra").codec == "zlib"

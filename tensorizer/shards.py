@@ -42,6 +42,7 @@ from .archive import (
     _restore_values,
     _separate_paths,
     _state_dict_selection,
+    _state_tensor_codecs,
     _tensor_layout,
     _trackable_cpu_tensor,
     _write,
@@ -1484,6 +1485,7 @@ def save_sharded_state_dict(
     compression="raw",
     encryption_key=None,
     encode_workers=1,
+    tensor_compression=None,
     cancel=None,
 ):
     """Write a flat PyTorch state dictionary directly to verified native shards.
@@ -1491,12 +1493,14 @@ def save_sharded_state_dict(
     Keep input tensors stable until publication. The budget counts uncompressed
     bytes per shard and a tensor must fit in one shard.
     Optional CPU workers encode independent payloads within each shard in order.
+    Use tensor_compression to choose a different codec for selected tensors.
     """
     if not isinstance(state_dict, Mapping):
         raise TypeError("Expected a mapping from tensor names to tensors")
     if compression not in CODECS:
         raise ValueError(f"Compression must be one of {CODECS}")
     encode_workers = check_worker_count(encode_workers, "encode_workers")
+    codecs = _state_tensor_codecs(state_dict, tensor_compression)
     manifest, budget = _check_split_options(
         manifest, max_shard_bytes, compression, encryption_key, False, cancel
     )
@@ -1533,7 +1537,12 @@ def save_sharded_state_dict(
             with ArchiveWriter(
                 path, compression=compression, encryption_key=encryption_key
             ) as writer:
-                _append_state_pairs(writer, pairs(group), encode_workers)
+                _append_state_pairs(
+                    writer,
+                    pairs(group),
+                    encode_workers,
+                    tensor_compression=codecs,
+                )
             verified.append(
                 _verify_written_shard(
                     path,
