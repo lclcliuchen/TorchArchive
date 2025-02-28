@@ -213,3 +213,65 @@ def test_direct_sharded_writer_keeps_mixed_codecs_and_maps_hot_weights(
         with ArchiveReader(reader.shard_files[0]) as archive:
             assert archive.info("left").codec == "raw"
             assert archive.info("extra").codec == "zlib"
+
+
+def test_cli_packs_selected_state_shards_with_named_codecs(tmp_path, capsys):
+    from tensorizer.cli import main
+
+    state = _state()
+    source, manifest, archive = (
+        tmp_path / name for name in ("data.pt", "model.tzm", "model.tza")
+    )
+    torch.save(state, source)
+    options = [
+        "--compression",
+        "zlib",
+        "--tensor-compression",
+        "left",
+        "raw",
+        "--encode-workers",
+        "2",
+    ]
+    failed = tmp_path / "failed.tzm"
+    with pytest.raises(SystemExit, match="1"):
+        main(
+            [
+                "pack-shards",
+                str(source),
+                str(failed),
+                "left",
+                "--max-shard-bytes",
+                "198",
+                *options,
+                "--tensor-compression",
+                "left",
+                "zlib",
+            ]
+        )
+    assert "more than one codec override" in capsys.readouterr().err
+    assert not failed.exists()
+    main(
+        [
+            "pack-shards",
+            str(source),
+            str(manifest),
+            "left",
+            "extra",
+            "--max-shard-bytes",
+            "198",
+            *options,
+        ]
+    )
+    main(["pack", str(source), str(archive), *options])
+    with ShardedArchiveReader(manifest) as reader:
+        assert list(reader) == ["left", "extra"]
+        assert reader.state_metadata == state._metadata
+        with (
+            ArchiveReader(reader.shard_files[0]) as member,
+            ArchiveReader(archive) as full,
+        ):
+            assert member.info("left").codec == full.info("left").codec == "raw"
+            assert (
+                member.info("extra").codec == full.info("extra").codec == "zlib"
+            )
+        assert reader["left"].equal(state["left"])

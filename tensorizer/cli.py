@@ -100,6 +100,22 @@ def _reader(args, *, output=None):
     )
 
 
+def _pack_state_options(args, destination):
+    codecs = {}
+    for name, codec in args.tensor_compression:
+        if name in codecs:
+            raise ValueError(
+                f"Tensor {name!r} has more than one codec override"
+            )
+        codecs[name] = codec
+    return {
+        "compression": args.compression,
+        "encryption_key": _key_file(args.key_file, output=destination),
+        "encode_workers": args.encode_workers,
+        "tensor_compression": codecs,
+    }
+
+
 def _pack(args):
     if args.destination == "-":
         archive_file = None
@@ -113,14 +129,23 @@ def _pack(args):
         _separate_paths(args.source, archive_file)
         output = archive_file
         save = save_state_dict
-    key = _key_file(args.key_file, output=archive_file)
+    options = _pack_state_options(args, archive_file)
     state = torch.load(args.source, map_location="cpu", weights_only=True)
-    save(
+    save(state, output, **options)
+
+
+def _pack_shards(args):
+    from .shards import save_sharded_state_dict
+
+    _separate_paths(args.source, args.manifest)
+    options = _pack_state_options(args, args.manifest)
+    state = torch.load(args.source, map_location="cpu", weights_only=True)
+    save_sharded_state_dict(
         state,
-        output,
-        compression=args.compression,
-        encryption_key=key,
-        encode_workers=args.encode_workers,
+        args.manifest,
+        max_shard_bytes=args.max_shard_bytes,
+        names=args.names or None,
+        **options,
     )
 
 
@@ -1447,6 +1472,26 @@ def _key_option(parser):
     )
 
 
+def _state_encoding_arguments(parser):
+    parser.add_argument("--compression", choices=CODECS, default="raw")
+    parser.add_argument(
+        "--tensor-compression",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("NAME", "CODEC"),
+        help="override raw or zlib compression for one tensor",
+    )
+    parser.add_argument(
+        "--encode-workers",
+        type=int,
+        choices=range(1, 5),
+        default=1,
+        help="parallel CPU tensor encoders (default: 1)",
+    )
+    _key_option(parser)
+
+
 def _delta_options(parser, source, *, source_type=Path):
     parser.add_argument("base", type=source_type)
     parser.add_argument(source, type=source_type)
@@ -1491,16 +1536,24 @@ def main(argv=None):
     pack.add_argument(
         "destination", help="archive path or '-' for binary standard output"
     )
-    pack.add_argument("--compression", choices=CODECS, default="raw")
-    pack.add_argument(
-        "--encode-workers",
-        type=int,
-        choices=range(1, 5),
-        default=1,
-        help="parallel CPU tensor encoders (default: 1)",
-    )
-    _key_option(pack)
+    _state_encoding_arguments(pack)
     pack.set_defaults(run=_pack)
+
+    pack_shards = commands.add_parser(
+        "pack-shards",
+        help="write a PyTorch state dictionary directly into verified native shards",
+    )
+    pack_shards.add_argument("source", type=Path)
+    pack_shards.add_argument("manifest", type=Path)
+    pack_shards.add_argument("names", nargs="*")
+    pack_shards.add_argument(
+        "--max-shard-bytes",
+        type=int,
+        required=True,
+        help="uncompressed bytes per shard",
+    )
+    _state_encoding_arguments(pack_shards)
+    pack_shards.set_defaults(run=_pack_shards)
 
     raw = commands.add_parser(
         "pack-raw",
