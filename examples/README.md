@@ -280,6 +280,17 @@ small embedding range into NumPy and PyTorch. It compares the lookups against
 the original model, checks the mapping budget, and then verifies that a
 private edit leaves the source bytes and NumPy view intact.
 
+## Save a model directly into native shards
+
+```sh
+python examples/save_sharded_state.py
+```
+
+The script writes a mixed-codec state dictionary directly into independent
+shards and checks each member digest against a write-then-split run. It maps
+the raw embedding, restores tied weights into a fresh meta module, and
+compares the exact model outputs. The printed times describe the local run.
+
 ## Pipe a native model into independent shards
 
 ```sh

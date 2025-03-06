@@ -3,6 +3,44 @@
 Use a sharded checkpoint to publish a manifest for several independent
 archives. Restore a selection without assembling a single large archive.
 
+## Save a state dictionary directly as shards
+
+Use `save_sharded_state_dict` to write a PyTorch state dictionary directly
+into a shard generation. The budget counts each tensor's uncompressed bytes.
+The manifest preserves state order and module metadata, and is published
+after the member indexes and tensor payloads pass verification.
+
+```python
+from tensorizer import save_sharded_state_dict
+
+save_sharded_state_dict(
+    model.state_dict(),
+    "model.tzm",
+    max_shard_bytes=64 << 20,
+    compression="zlib",
+    tensor_compression={"encoder.weight": "raw"},
+    encode_workers=2,
+)
+```
+
+For a `torch.save` state dictionary, use the weights-only CLI loader.
+
+```sh
+tensorizer pack-shards model.pt model.tzm \
+  --max-shard-bytes 67108864 --compression zlib \
+  --tensor-compression encoder.weight raw --encode-workers 2
+tensorizer verify-shards model.tzm
+```
+
+Keep input tensors stable until the save finishes. The writer checks ordinary
+CPU tensor storage and version counters before publication. CPU encoding
+defaults to one worker and adds each shard's tensors in the original selection
+order. Pass `--key-file` or Python's `encryption_key` to encrypt the
+manifest and all shard files. The
+[direct shard example](../examples/save_sharded_state.py) compares member
+digests with a write-then-split workflow and checks that cross-shard tied
+weights restore correctly.
+
 ## Split a checkpoint into independently readable shards
 
 `split_archive` streams tensors into native indexed shards from a local archive
