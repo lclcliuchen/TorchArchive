@@ -138,3 +138,35 @@ def test_numpy_shards_recheck_source_inode_and_cancel_before_publication(
     assert not destination.exists() and not list(
         tmp_path.glob(".tensorizer-shards-*")
     )
+
+
+def test_fortran_numpy_members_stream_in_c_order_and_keep_canonical_digests(
+    tmp_path,
+):
+    from tensorizer import import_numpy_array
+
+    source = tmp_path / "matrix.npy"
+    matrix = np.asfortranarray(
+        np.arange(131072 * 5, dtype=">i4").reshape(131072, 5)
+    )
+    assert matrix.flags.f_contiguous and not matrix.flags.c_contiguous
+    np.save(source, matrix, allow_pickle=False)
+    expected = hashlib.sha256(
+        matrix.astype("<i4").tobytes(order="C")
+    ).hexdigest()
+    single = tmp_path / "single.tza"
+    with pytest.raises(ArchiveError, match="requires a C-order array"):
+        import_numpy_array(source, single, "matrix")
+    assert not single.exists()
+    target = tmp_path / "model.tzm"
+    import_numpy_shards(
+        {"matrix": source},
+        target,
+        max_shard_bytes=matrix.nbytes,
+        expected_sha256={"matrix": expected},
+    )
+    with ShardedArchiveReader(target) as reader:
+        assert reader.info("matrix").sha256 == expected
+        restored = reader.map_numpy("matrix")
+        assert restored.flags.c_contiguous and not restored.flags.writeable
+        np.testing.assert_array_equal(restored, matrix)

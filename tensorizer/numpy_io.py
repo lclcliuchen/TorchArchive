@@ -155,9 +155,9 @@ def _numpy_array_chunks(array, wire_dtype):
                     yield values.tobytes()
 
 
-def _numpy_file_layout(file, initial, opaque_dtype):
+def _numpy_file_layout(file, initial, opaque_dtype, *, allow_fortran=False):
     shape, fortran, dtype = _read_header(file)
-    if fortran:
+    if fortran and not allow_fortran:
         raise ArchiveError("NumPy import requires a C-order array")
     archive_dtype, swap_lane = _native_dtype(dtype, opaque_dtype)
     size = tensor_nbytes(archive_dtype, shape)
@@ -165,7 +165,7 @@ def _numpy_file_layout(file, initial, opaque_dtype):
         raise IntegrityError(
             "NumPy file size does not match its declared payload"
         )
-    return shape, archive_dtype, swap_lane, size
+    return shape, archive_dtype, swap_lane, size, dtype, fortran
 
 
 def _check_numpy_input(file, source, initial):
@@ -199,7 +199,7 @@ def import_numpy_array(
     _separate_paths(source, destination)
     file, initial = _regular_file(source)
     with file:
-        shape, archive_dtype, swap_lane, size = _numpy_file_layout(
+        shape, archive_dtype, swap_lane, size, _, _ = _numpy_file_layout(
             file, initial, opaque_dtype
         )
         with ArchiveWriter(
@@ -228,6 +228,36 @@ class _NumpyShardInput:
     nbytes: int
     payload_offset: int
     revision: tuple
+    numpy_dtype: object
+    fortran: bool
+
+
+def _shard_numpy_payload(file, source, cancel):
+    if not source.fortran:
+        yield from _payload(
+            file, source.nbytes, source.swap_lane, cancel=cancel
+        )
+        return
+    if not source.nbytes:
+        return
+
+    import numpy as np
+
+    values = np.memmap(
+        file,
+        dtype=source.numpy_dtype,
+        mode="r",
+        offset=source.payload_offset,
+        shape=source.shape,
+        order="F",
+    )
+    wire_dtype = values.dtype
+    if source.swap_lane > 1:
+        wire_dtype = wire_dtype.newbyteorder("<")
+    with closing(_numpy_array_chunks(values, wire_dtype)) as chunks:
+        for chunk in chunks:
+            _cancel_if_requested(cancel)
+            yield chunk
 
 
 def import_numpy_shards(
@@ -246,7 +276,7 @@ def import_numpy_shards(
     """Stream named local NumPy files directly into verified native shards.
 
     The source mapping determines tensor order. Optional digests identify
-    canonical little-endian tensor bytes rather than .npy headers.
+    canonical little-endian C-order values, including for Fortran-order files.
     """
     if not isinstance(sources, Mapping):
         raise TypeError(
@@ -283,8 +313,13 @@ def import_numpy_shards(
             _separate_paths(path, manifest)
             file, initial = _regular_file(path)
             with file:
-                shape, dtype, swap_lane, size = _numpy_file_layout(
-                    file, initial, opaque_dtypes.get(name)
+                shape, dtype, swap_lane, size, numpy_dtype, fortran = (
+                    _numpy_file_layout(
+                        file,
+                        initial,
+                        opaque_dtypes.get(name),
+                        allow_fortran=True,
+                    )
                 )
                 payload_offset = file.tell()
                 _check_numpy_input(file, path, initial)
@@ -297,6 +332,8 @@ def import_numpy_shards(
                 size,
                 payload_offset,
                 _revision(initial),
+                numpy_dtype,
+                fortran,
             )
 
     groups = _pack_records(records(), budget, cancel)
@@ -323,12 +360,7 @@ def import_numpy_shards(
                         check_revision(file, source, initial)
                         file.seek(source.payload_offset)
                         with closing(
-                            _payload(
-                                file,
-                                source.nbytes,
-                                source.swap_lane,
-                                cancel=cancel,
-                            )
+                            _shard_numpy_payload(file, source, cancel)
                         ) as blocks:
                             digest = digests.get(source.name)
                             entries.append(
