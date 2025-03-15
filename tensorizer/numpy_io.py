@@ -399,3 +399,70 @@ def import_numpy_shards(
         finish_sources,
         cancel,
     )
+
+
+def _import_numpy_manifest(
+    source, manifest, *, max_shard_bytes, compression, encryption_key
+):
+    from .raw import _read_tensor_entries
+
+    source, manifest = Path(source), Path(manifest)
+    _separate_paths(source, manifest)
+    entries, metadata = _read_tensor_entries(source, "NumPy shard input")
+    directory = source.parent.resolve(strict=True)
+    paths, opaque, digests, codecs = {}, {}, {}, {}
+    required = {"name", "file"}
+    allowed = required | {"opaque_dtype", "sha256", "compression"}
+    for entry in entries:
+        if (
+            not isinstance(entry, dict)
+            or not required <= entry.keys() <= allowed
+        ):
+            raise ArchiveError("Invalid NumPy shard input descriptor")
+        name = check_name(entry["name"])
+        if name in paths:
+            raise ArchiveError(f"Duplicate tensor name {name!r}")
+        filename = entry["file"]
+        if (
+            not isinstance(filename, str)
+            or "\0" in filename
+            or "\\" in filename
+        ):
+            raise ArchiveError("NumPy shard inputs require relative file paths")
+        relative = Path(filename)
+        if (
+            relative.is_absolute()
+            or relative.drive
+            or not relative.parts
+            or ".." in relative.parts
+        ):
+            raise ArchiveError("NumPy shard inputs require relative file paths")
+        path = directory / relative
+        try:
+            resolved = path.resolve(strict=True)
+        except RuntimeError as error:
+            raise ArchiveError(
+                "Could not resolve the NumPy shard input path"
+            ) from error
+        if not resolved.is_relative_to(directory):
+            raise ArchiveError(
+                "NumPy shard input escapes its manifest directory"
+            )
+        paths[name] = path
+        if "opaque_dtype" in entry:
+            opaque[name] = entry["opaque_dtype"]
+        if "sha256" in entry:
+            digests[name] = entry["sha256"]
+        if "compression" in entry:
+            codecs[name] = entry["compression"]
+    return import_numpy_shards(
+        paths,
+        manifest,
+        max_shard_bytes=max_shard_bytes,
+        compression=compression,
+        encryption_key=encryption_key,
+        tensor_compression=codecs,
+        opaque_dtypes=opaque,
+        expected_sha256=digests,
+        state_metadata=metadata,
+    )

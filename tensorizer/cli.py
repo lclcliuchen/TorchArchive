@@ -337,6 +337,18 @@ def _import_numpy(args):
     )
 
 
+def _import_numpy_shards(args):
+    from .numpy_io import _import_numpy_manifest
+
+    _import_numpy_manifest(
+        args.source,
+        args.manifest,
+        max_shard_bytes=args.max_shard_bytes,
+        compression=args.compression,
+        encryption_key=_key_file(args.key_file, output=args.manifest),
+    )
+
+
 def _import_torch_checkpoint(args):
     from .torch_checkpoint import import_torch_checkpoint
 
@@ -2202,6 +2214,21 @@ def main(argv=None):
     )
     _key_option(import_numpy)
     import_numpy.set_defaults(run=_import_numpy)
+
+    import_numpy_shards = commands.add_parser(
+        "import-numpy-shards",
+        help="stream named NumPy files from JSON directly into verified native shards",
+    )
+    import_numpy_shards.add_argument("source", type=Path)
+    import_numpy_shards.add_argument("manifest", type=Path)
+    import_numpy_shards.add_argument(
+        "--max-shard-bytes", type=int, required=True
+    )
+    import_numpy_shards.add_argument(
+        "--compression", choices=CODECS, default="raw"
+    )
+    _key_option(import_numpy_shards)
+    import_numpy_shards.set_defaults(run=_import_numpy_shards)
 
     for command in (listing, verify, unpack, export_numpy):
         command.add_argument(

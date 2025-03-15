@@ -17,17 +17,17 @@ from .format import (
 from .shards import _assert_unchanged, _regular_file
 
 
-def _inputs(manifest, destination):
+def _read_tensor_entries(manifest, label):
     file, initial = _regular_file(manifest)
     with file:
         if not 2 <= initial.st_size <= MAX_INDEX_BYTES:
-            raise ArchiveError("Raw tensor manifest exceeds its size bounds")
+            raise ArchiveError(f"{label} manifest exceeds its size bounds")
         data = file.read(initial.st_size)
         _assert_unchanged(
-            file, initial, "Raw tensor manifest changed during read"
+            file, initial, f"{label} manifest changed during read"
         )
     if len(data) != initial.st_size:
-        raise IntegrityError("Truncated raw tensor manifest")
+        raise IntegrityError(f"Truncated {label.lower()} manifest")
     try:
         spec = json.loads(
             data.decode("utf-8"),
@@ -36,17 +36,24 @@ def _inputs(manifest, destination):
             parse_constant=_reject_constant,
         )
     except (UnicodeError, ValueError, RecursionError) as error:
-        raise ArchiveError(f"Invalid raw tensor manifest: {error}") from error
+        raise ArchiveError(
+            f"Invalid {label.lower()} manifest: {error}"
+        ) from error
     if not isinstance(spec, dict) or spec.keys() not in (
         {"tensors"},
         {"tensors", "state_metadata"},
     ):
         raise ArchiveError(
-            "Raw tensor manifest must contain tensors and optional state_metadata"
+            f"{label} manifest must contain tensors and optional state_metadata"
         )
     entries = spec["tensors"]
     if not isinstance(entries, list) or not entries:
-        raise ArchiveError("Raw tensor manifest needs a nonempty tensor list")
+        raise ArchiveError(f"{label} manifest needs a nonempty tensor list")
+    return entries, spec.get("state_metadata")
+
+
+def _inputs(manifest, destination):
+    entries, metadata = _read_tensor_entries(manifest, "Raw tensor")
     seen = set()
     inputs = []
     required = {"file", "name", "dtype", "shape"}
@@ -77,7 +84,7 @@ def _inputs(manifest, destination):
         inputs.append(
             (path, name, dtype, tuple(shape), count, descriptor.get("sha256"))
         )
-    return inputs, spec.get("state_metadata")
+    return inputs, metadata
 
 
 def pack_raw_archive(

@@ -170,3 +170,72 @@ def test_fortran_numpy_members_stream_in_c_order_and_keep_canonical_digests(
         restored = reader.map_numpy("matrix")
         assert restored.flags.c_contiguous and not restored.flags.writeable
         np.testing.assert_array_equal(restored, matrix)
+
+
+def test_cli_imports_numpy_shards_from_a_portable_json_manifest(
+    tmp_path, capsys
+):
+    import json
+
+    from tensorizer.cli import main
+
+    input_root = tmp_path / "inputs"
+    data = input_root / "values"
+    data.mkdir(parents=True)
+    left = np.asfortranarray(np.arange(64, dtype=">f4").reshape(8, 8))
+    right = np.zeros((11, 3), dtype=np.int16)
+    np.save(data / "left.npy", left, allow_pickle=False)
+    np.save(data / "right.npy", right, allow_pickle=False)
+    manifest = input_root / "sources.json"
+    metadata = {"encoder": {"version": 6}}
+    spec = {
+        "tensors": [
+            {
+                "file": "values/left.npy",
+                "name": "encoder.weight",
+                "compression": "raw",
+                "sha256": hashlib.sha256(
+                    left.astype("<f4").tobytes()
+                ).hexdigest(),
+            },
+            {"file": "values/right.npy", "name": "history"},
+        ],
+        "state_metadata": metadata,
+    }
+    manifest.write_text(json.dumps(spec))
+    output = tmp_path / "assembled.tzm"
+    main(
+        [
+            "import-numpy-shards",
+            str(manifest),
+            str(output),
+            "--max-shard-bytes",
+            str(left.nbytes),
+            "--compression",
+            "zlib",
+        ]
+    )
+    with ShardedArchiveReader(output) as reader:
+        assert list(reader) == ["encoder.weight", "history"]
+        assert reader.state_metadata == metadata
+        np.testing.assert_array_equal(reader.map_numpy("encoder.weight"), left)
+        np.testing.assert_array_equal(reader["history"].numpy(), right)
+
+    outside = tmp_path / "not-in-manifest.npy"
+    np.save(outside, right, allow_pickle=False)
+    (data / "outside.npy").symlink_to(outside)
+    spec["tensors"][1]["file"] = "values/outside.npy"
+    manifest.write_text(json.dumps(spec))
+    invalid = tmp_path / "invalid.tzm"
+    with pytest.raises(SystemExit, match="1"):
+        main(
+            [
+                "import-numpy-shards",
+                str(manifest),
+                str(invalid),
+                "--max-shard-bytes",
+                str(left.nbytes),
+            ]
+        )
+    assert "escapes its manifest directory" in capsys.readouterr().err
+    assert not invalid.exists()
