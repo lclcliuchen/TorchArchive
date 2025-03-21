@@ -291,6 +291,17 @@ shards and checks each member digest against a write-then-split run. It maps
 the raw embedding, restores tied weights into a fresh meta module, and
 compares the exact model outputs. The printed times describe the local run.
 
+## Write native shards from NumPy files
+
+```sh
+python examples/shard_numpy_files.py
+```
+
+The example imports Fortran-order and C-order NumPy files with different
+codecs, checks the exact canonical tensor bytes, and opens the raw weights
+as a read-only array. A failed digest check removes the unpublished
+generation.
+
 ## Pipe a native model into independent shards
 
 ```sh

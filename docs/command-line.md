@@ -78,7 +78,10 @@ tensorizer verify https://example.com/model.tza weight --http --max-range-retrie
 Use `import-numpy` to bring a C-order `.npy` file back into a native archive.
 The importer normalizes numeric byte order, validates the file size against
 its header, and reads the payload in bounded blocks. It accepts NumPy 1.0 and
-2.0 file headers with plain numeric dtypes. To recover an exported array of
+2.0 file headers with plain numeric dtypes.
+Use [`import-numpy-shards`](sharded-checkpoints.md#import-numpy-files-directly-into-shards)
+to pack a JSON list of C-order or Fortran-order source files into native
+shards. To recover an exported array of
 void items, specify its native dtype, such as `--opaque-dtype bfloat16`.
 Use `--expected-sha256` with a trusted digest of the canonical little-endian
 tensor bytes, or `--key-file` to encrypt the new archive.

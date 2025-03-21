@@ -41,6 +41,42 @@ manifest and all shard files. The
 digests with a write-then-split workflow and checks that cross-shard tied
 weights restore correctly.
 
+## Import NumPy files directly into shards
+
+Use a JSON source manifest to name local NumPy files. Paths are relative to
+the source manifest's directory. Each file provides its own dtype and shape.
+The importer supports C-order files and converts Fortran-order files to
+canonical little-endian C-order values in buffered blocks.
+
+```json
+{
+  "tensors": [
+    {"name": "encoder.weight", "file": "arrays/encoder.npy", "compression": "raw"},
+    {"name": "optimizer.accumulator", "file": "arrays/accumulator.npy"}
+  ]
+}
+```
+
+```sh
+tensorizer import-numpy-shards sources.json model.tzm \
+  --max-shard-bytes 67108864 --compression zlib
+tensorizer verify-shards model.tzm
+```
+
+An optional `sha256` in a tensor record checks its logical little-endian
+payload, independent of the NumPy header or source byte order. Use
+`opaque_dtype` when a file stores native bits in NumPy void items. A
+top-level `state_metadata` preserves per-module restore metadata.
+The importer checks the source file revisions and verifies the staged
+members before publishing the manifest. Use `--key-file` for encrypted
+shards and manifest.
+
+The Python entry point is `import_numpy_shards`, which takes an ordered
+mapping from tensor names to file paths. The
+[NumPy shard example](../examples/shard_numpy_files.py) compares the exact
+values from big-endian Fortran-order weights and a C-order accumulator,
+then checks cleanup after a wrong tensor digest.
+
 ## Split a checkpoint into independently readable shards
 
 `split_archive` streams tensors into native indexed shards from a local archive
