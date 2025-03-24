@@ -34,6 +34,49 @@ def test_command_line_pack_inspect_verify_and_unpack(tmp_path, capsys):
     )
 
 
+def test_list_summary_counts_stored_and_decoded_bytes(tmp_path, capsys):
+    path = tmp_path / "weights.tza"
+    values = {
+        "z": torch.zeros(512, dtype=torch.float32),
+        "a": torch.zeros(512, dtype=torch.float32),
+        "empty": torch.empty(0, dtype=torch.uint8),
+        **{f"small{i}": torch.ones(i, dtype=torch.int32) for i in range(1, 5)},
+    }
+    save_state_dict(
+        values, path, compression="zlib", tensor_compression={"small4": "raw"}
+    )
+    main(["list", str(path), "--summary"])
+    report = json.loads(capsys.readouterr().out)
+    with ArchiveReader(path) as reader:
+        assert report["index_sha256"] == reader.index_sha256
+        stored = sum(reader.info(n).stored_nbytes for n in reader)
+        assert reader.index_summary(largest=0)["largest"] == []
+        assert (
+            reader.index_summary(largest=1)["largest"] == report["largest"][:1]
+        )
+        for invalid in (-1, True, 0.5):
+            with pytest.raises(ValueError, match="largest"):
+                reader.index_summary(largest=invalid)
+    assert report["tensors"] == 7
+    assert report["nbytes"] == 4136
+    assert report["stored_nbytes"] == stored < 4136
+    assert report["by_dtype"]["float32"]["nbytes"] == 4096
+    assert report["by_dtype"]["uint8"]["nbytes"] == 0
+    assert report["by_codec"]["raw"] == {
+        "tensors": 2,  # Empty tensors are always stored raw.
+        "nbytes": 16,
+        "stored_nbytes": 16,
+    }
+    assert report["by_codec"]["zlib"]["stored_nbytes"] == stored - 16
+    assert [t["name"] for t in report["largest"]] == [
+        "a",
+        "z",
+        "small4",
+        "small3",
+        "small2",
+    ]
+
+
 def test_cli_does_not_replace_input_or_leave_partial_output(tmp_path, capsys):
     source = tmp_path / "source.pt"
     destination = tmp_path / "output.tza"

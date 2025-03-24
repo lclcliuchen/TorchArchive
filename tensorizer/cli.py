@@ -246,6 +246,9 @@ def _list(args):
         if args.index_digest:
             print(reader.index_sha256)
             return
+        if args.summary:
+            print(json.dumps(reader.index_summary()))
+            return
         if args.json:
             print(json.dumps([asdict(reader.info(name)) for name in reader]))
             return
@@ -2142,6 +2145,11 @@ def main(argv=None):
     )
     _archive_input(listing)
     list_format = listing.add_mutually_exclusive_group()
+    list_format.add_argument(
+        "--summary",
+        action="store_true",
+        help="show byte totals by dtype and codec and the five largest tensors as JSON",
+    )
     list_format.add_argument(
         "--json", action="store_true", help="emit the index entries as JSON"
     )

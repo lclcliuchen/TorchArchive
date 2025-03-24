@@ -240,6 +240,7 @@ def test_http_open_reads_metadata_and_named_payloads_with_bounded_ranges(
 
     with ArchiveReader(endpoint.url, http=True) as remote:
         assert list(remote) == ["weight", "large"]
+        assert remote.index_summary()["largest"][0]["name"] == "large"
         assert [(start, end) for start, end, *_ in endpoint.requests] == [
             (0, 0),
             (0, HEADER.size - 1),

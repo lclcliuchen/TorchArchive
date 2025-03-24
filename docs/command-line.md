@@ -26,6 +26,23 @@ commands are available through `python -m tensorizer`. Pass
 Use [`split-stream`](sharded-checkpoints.md#publish-shards-from-a-native-pipe)
 to publish verified shards from one native frame on standard input.
 
+### Estimate tensor storage
+
+```sh
+tensorizer list model.tza --summary
+tensorizer list https://storage.example/model.tza --http --summary
+```
+
+The JSON report lists the tensor count, decoded bytes (`nbytes`), stored
+payload bytes (`stored_nbytes`), and totals by dtype and codec. The five
+largest tensors appear in descending decoded size, with ties sorted by
+name. Call `reader.index_summary(largest=0)` to skip that list in Python.
+
+These totals exclude container framing, the index, encryption overhead and
+runtime buffers. The summary uses only the open index. Opening a native
+HTTP archive reads its framing and index through range requests. Standard
+input still spools the archive. Use `verify` to check payload integrity.
+
 Use `--max-selection-bytes` with `unpack` to bound the combined decoded
 tensor sizes. The command checks the index before reading selected payloads or
 replacing the output file.

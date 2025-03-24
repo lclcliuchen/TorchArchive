@@ -3,6 +3,7 @@
 import contextlib
 import copy
 import hashlib
+import heapq
 import io
 import operator
 import os
@@ -11,7 +12,7 @@ import sys
 import tempfile
 import threading
 import zlib
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Mapping
 from functools import partial
 from itertools import groupby, pairwise
@@ -1261,6 +1262,43 @@ class ArchiveReader(Mapping):
     def info(self, name):
         """Return an indexed tensor's metadata without reading its payload."""
         return self._entries[name]
+
+    def index_summary(self, *, largest=5):
+        """Count decoded and stored payload bytes using only the open index."""
+        if type(largest) is not int or largest < 0:
+            raise ValueError("largest must be a nonnegative integer")
+
+        def counts():
+            return {"tensors": 0, "nbytes": 0, "stored_nbytes": 0}
+
+        totals = counts()
+        by_dtype = defaultdict(counts)
+        by_codec = defaultdict(counts)
+        for info in self._entries.values():
+            for group in (totals, by_dtype[info.dtype], by_codec[info.codec]):
+                group["tensors"] += 1
+                group["nbytes"] += info.nbytes
+                group["stored_nbytes"] += info.stored_nbytes
+        top = heapq.nsmallest(
+            largest,
+            self._entries.values(),
+            key=lambda item: (-item.nbytes, item.name),
+        )
+        return {
+            "index_sha256": self.index_sha256,
+            **totals,
+            "by_dtype": dict(by_dtype),
+            "by_codec": dict(by_codec),
+            "largest": [
+                {
+                    "name": info.name,
+                    "dtype": info.dtype,
+                    "nbytes": info.nbytes,
+                    "stored_nbytes": info.stored_nbytes,
+                }
+                for info in top
+            ],
+        }
 
     @staticmethod
     def _read_from(file, offset, length):

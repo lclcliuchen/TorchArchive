@@ -36,8 +36,12 @@ Inspect the generated archive or verify one tensor from the shell.
 
 ```sh
 tensorizer list model.tza --json
+tensorizer list model.tza --summary
 tensorizer verify model.tza weight
 ```
+
+Use [the index summary](docs/command-line.md#estimate-tensor-storage) to
+estimate decoded tensor sizes before loading a remote checkpoint.
 
 ## Guides
 
