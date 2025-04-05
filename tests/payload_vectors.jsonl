@@ -1,3 +1,4 @@
 {"id":"uint8-scalar-minimum","dtype":"uint8","shape":[],"values":[0],"hex":"00"}
 {"id":"uint8-scalar-maximum","dtype":"uint8","shape":[],"values":[255],"hex":"ff"}
 {"id":"uint8-empty-columns","dtype":"uint8","shape":[4,0],"values":[],"hex":""}
+{"id":"uint8-length-one","dtype":"uint8","shape":[1],"values":[1],"hex":"01"}
