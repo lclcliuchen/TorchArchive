@@ -4,3 +4,4 @@
 {"id":"uint8-length-one","dtype":"uint8","shape":[1],"values":[1],"hex":"01"}
 {"id":"uint8-near-lower-limit","dtype":"uint8","shape":[3],"values":[0,1,2],"hex":"000102"}
 {"id":"uint8-near-upper-limit","dtype":"uint8","shape":[3],"values":[255,254,253],"hex":"fffefd"}
+{"id":"uint8-alternating-extremes","dtype":"uint8","shape":[3,2],"values":[0,255,0,255,0,255],"hex":"00ff00ff00ff"}
