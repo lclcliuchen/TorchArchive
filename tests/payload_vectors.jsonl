@@ -17,3 +17,4 @@
 {"id":"int8-empty-columns","dtype":"int8","shape":[4,0],"values":[],"hex":""}
 {"id":"int8-length-one","dtype":"int8","shape":[1],"values":[1],"hex":"01"}
 {"id":"int8-near-lower-limit","dtype":"int8","shape":[3],"values":[-128,-127,-126],"hex":"808182"}
+{"id":"int8-near-upper-limit","dtype":"int8","shape":[3],"values":[127,126,125],"hex":"7f7e7d"}
