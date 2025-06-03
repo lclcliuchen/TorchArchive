@@ -21,3 +21,4 @@
 {"id":"int8-alternating-extremes","dtype":"int8","shape":[3,2],"values":[-128,127,-128,127,-128,127],"hex":"807f807f807f"}
 {"id":"int8-ordered-octets","dtype":"int8","shape":[3],"values":[0,1,126],"hex":"00017e"}
 {"id":"int8-single-high-bit","dtype":"int8","shape":[7],"values":[1,2,4,8,16,32,64],"hex":"01020408102040"}
+{"id":"int8-descending-mask","dtype":"int8","shape":[6],"values":[127,63,31,15,7,3],"hex":"7f3f1f0f0703"}
