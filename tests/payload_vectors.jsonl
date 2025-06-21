@@ -27,3 +27,4 @@
 {"id":"int8-uniform-block","dtype":"int8","shape":[2,2,4],"values":[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7],"hex":"07070707070707070707070707070707"}
 {"id":"int8-odd-stride-row","dtype":"int8","shape":[2,5],"values":[0,5,-128,127,2,3,1,4,7,8],"hex":"0005807f020301040708"}
 {"id":"int16-scalar-minimum","dtype":"int16","shape":[],"values":[-32768],"hex":"0080"}
+{"id":"int16-scalar-maximum","dtype":"int16","shape":[],"values":[32767],"hex":"ff7f"}
