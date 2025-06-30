@@ -30,3 +30,4 @@
 {"id":"int16-scalar-maximum","dtype":"int16","shape":[],"values":[32767],"hex":"ff7f"}
 {"id":"int16-empty-columns","dtype":"int16","shape":[4,0],"values":[],"hex":""}
 {"id":"int16-length-one","dtype":"int16","shape":[1],"values":[1],"hex":"0100"}
+{"id":"int16-near-lower-limit","dtype":"int16","shape":[3],"values":[-32768,-32767,-32766],"hex":"008001800280"}
