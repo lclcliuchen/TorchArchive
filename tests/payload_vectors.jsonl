@@ -32,3 +32,4 @@
 {"id":"int16-length-one","dtype":"int16","shape":[1],"values":[1],"hex":"0100"}
 {"id":"int16-near-lower-limit","dtype":"int16","shape":[3],"values":[-32768,-32767,-32766],"hex":"008001800280"}
 {"id":"int16-near-upper-limit","dtype":"int16","shape":[3],"values":[32767,32766,32765],"hex":"ff7ffe7ffd7f"}
+{"id":"int16-alternating-extremes","dtype":"int16","shape":[3,2],"values":[-32768,32767,-32768,32767,-32768,32767],"hex":"0080ff7f0080ff7f0080ff7f"}
