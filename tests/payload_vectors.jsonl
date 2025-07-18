@@ -36,3 +36,4 @@
 {"id":"int16-ordered-octets","dtype":"int16","shape":[3],"values":[0,513,32254],"hex":"00000102fe7d"}
 {"id":"int16-single-high-bit","dtype":"int16","shape":[15],"values":[1,2,4,8,16,32,64,128,256,512,1024,2048,4096,8192,16384],"hex":"010002000400080010002000400080000001000200040008001000200040"}
 {"id":"int16-descending-mask","dtype":"int16","shape":[6],"values":[32767,16383,8191,4095,2047,1023],"hex":"ff7fff3fff1fff0fff07ff03"}
+{"id":"int16-transposed-rows","dtype":"int16","shape":[2,3],"values":[1,-32768,7,32767,0,3],"hex":"0100070000000080ff7f0300","transpose":true}
