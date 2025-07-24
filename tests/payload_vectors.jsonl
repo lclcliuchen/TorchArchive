@@ -38,3 +38,4 @@
 {"id":"int16-descending-mask","dtype":"int16","shape":[6],"values":[32767,16383,8191,4095,2047,1023],"hex":"ff7fff3fff1fff0fff07ff03"}
 {"id":"int16-transposed-rows","dtype":"int16","shape":[2,3],"values":[1,-32768,7,32767,0,3],"hex":"0100070000000080ff7f0300","transpose":true}
 {"id":"int16-singleton-axes","dtype":"int16","shape":[1,3,1],"values":[-32768,1,32767],"hex":"00800100ff7f"}
+{"id":"int16-uniform-block","dtype":"int16","shape":[2,2,4],"values":[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7],"hex":"0700070007000700070007000700070007000700070007000700070007000700"}
