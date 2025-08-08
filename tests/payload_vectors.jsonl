@@ -43,3 +43,4 @@
 {"id":"int32-scalar-minimum","dtype":"int32","shape":[],"values":[-2147483648],"hex":"00000080"}
 {"id":"int32-scalar-maximum","dtype":"int32","shape":[],"values":[2147483647],"hex":"ffffff7f"}
 {"id":"int32-empty-columns","dtype":"int32","shape":[4,0],"values":[],"hex":""}
+{"id":"int32-length-one","dtype":"int32","shape":[1],"values":[1],"hex":"01000000"}
