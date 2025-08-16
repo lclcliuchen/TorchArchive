@@ -46,3 +46,4 @@
 {"id":"int32-length-one","dtype":"int32","shape":[1],"values":[1],"hex":"01000000"}
 {"id":"int32-near-lower-limit","dtype":"int32","shape":[3],"values":[-2147483648,-2147483647,-2147483646],"hex":"000000800100008002000080"}
 {"id":"int32-near-upper-limit","dtype":"int32","shape":[3],"values":[2147483647,2147483646,2147483645],"hex":"ffffff7ffeffff7ffdffff7f"}
+{"id":"int32-alternating-extremes","dtype":"int32","shape":[3,2],"values":[-2147483648,2147483647,-2147483648,2147483647,-2147483648,2147483647],"hex":"00000080ffffff7f00000080ffffff7f00000080ffffff7f"}
