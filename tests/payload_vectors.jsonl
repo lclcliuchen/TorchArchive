@@ -56,3 +56,4 @@
 {"id":"int32-odd-stride-row","dtype":"int32","shape":[2,5],"values":[0,5,-2147483648,2147483647,2,3,1,4,7,8],"hex":"000000000500000000000080ffffff7f020000000300000001000000040000000700000008000000"}
 {"id":"int64-scalar-minimum","dtype":"int64","shape":[],"values":[-9223372036854775808],"hex":"0000000000000080"}
 {"id":"int64-scalar-maximum","dtype":"int64","shape":[],"values":[9223372036854775807],"hex":"ffffffffffffff7f"}
+{"id":"int64-empty-columns","dtype":"int64","shape":[4,0],"values":[],"hex":""}
