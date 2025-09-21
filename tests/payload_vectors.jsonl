@@ -58,3 +58,4 @@
 {"id":"int64-scalar-maximum","dtype":"int64","shape":[],"values":[9223372036854775807],"hex":"ffffffffffffff7f"}
 {"id":"int64-empty-columns","dtype":"int64","shape":[4,0],"values":[],"hex":""}
 {"id":"int64-length-one","dtype":"int64","shape":[1],"values":[1],"hex":"0100000000000000"}
+{"id":"int64-near-lower-limit","dtype":"int64","shape":[3],"values":[-9223372036854775808,-9223372036854775807,-9223372036854775806],"hex":"000000000000008001000000000000800200000000000080"}
