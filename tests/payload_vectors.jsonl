@@ -70,3 +70,4 @@
 {"id":"int64-odd-stride-row","dtype":"int64","shape":[2,5],"values":[0,5,-9223372036854775808,9223372036854775807,2,3,1,4,7,8],"hex":"000000000000000005000000000000000000000000000080ffffffffffffff7f020000000000000003000000000000000100000000000000040000000000000007000000000000000800000000000000"}
 {"id":"float16-positive-zero","dtype":"float16","shape":[],"values":[0.0],"hex":"0000"}
 {"id":"float16-negative-zero","dtype":"float16","shape":[],"values":[-0.0],"hex":"0080"}
+{"id":"float16-max-finite","dtype":"float16","shape":[],"values":[65504.0],"hex":"ff7b"}
