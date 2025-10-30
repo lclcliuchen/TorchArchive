@@ -71,3 +71,4 @@
 {"id":"float16-positive-zero","dtype":"float16","shape":[],"values":[0.0],"hex":"0000"}
 {"id":"float16-negative-zero","dtype":"float16","shape":[],"values":[-0.0],"hex":"0080"}
 {"id":"float16-max-finite","dtype":"float16","shape":[],"values":[65504.0],"hex":"ff7b"}
+{"id":"float16-min-finite","dtype":"float16","shape":[],"values":[-65504.0],"hex":"fffb"}
