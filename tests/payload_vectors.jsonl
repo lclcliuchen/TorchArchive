@@ -77,3 +77,4 @@
 {"id":"float16-negative-subnormal","dtype":"float16","shape":[],"values":[-5.960464477539063e-08],"hex":"0180"}
 {"id":"float16-normal-boundary","dtype":"float16","shape":[3],"values":[6.097555160522461e-05,6.103515625e-05,6.109476089477539e-05],"hex":"ff0300040104"}
 {"id":"float16-subnormal-pair","dtype":"float16","shape":[2],"values":[5.960464477539063e-08,-5.960464477539063e-08],"hex":"01000180"}
+{"id":"float16-ulp-around-one","dtype":"float16","shape":[3],"values":[0.99951171875,1,1.0009765625],"hex":"ff3b003c013c"}
