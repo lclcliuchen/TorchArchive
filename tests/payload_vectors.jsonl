@@ -80,3 +80,4 @@
 {"id":"float16-ulp-around-one","dtype":"float16","shape":[3],"values":[0.99951171875,1,1.0009765625],"hex":"ff3b003c013c"}
 {"id":"float16-halfway-round-to-even","dtype":"float16","shape":[2],"values":[1.00048828125,1.00146484375],"hex":"003c023c"}
 {"id":"float16-empty-leading-axis","dtype":"float16","shape":[0,2,3],"values":[],"hex":""}
+{"id":"float16-odd-mantissas","dtype":"float16","shape":[3],"values":[1.0009765625,1.0029296875,1.0068359375],"hex":"013c033c073c"}
