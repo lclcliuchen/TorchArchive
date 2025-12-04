@@ -83,3 +83,4 @@
 {"id":"float16-odd-mantissas","dtype":"float16","shape":[3],"values":[1.0009765625,1.0029296875,1.0068359375],"hex":"013c033c073c"}
 {"id":"float16-alternating-sign","dtype":"float16","shape":[2,2],"values":[0.0,-0.0,-1.0,1.0],"hex":"0000008000bc003c"}
 {"id":"float16-binary-fractions","dtype":"float16","shape":[4],"values":[0.25,0.125,0.5,-0.75],"hex":"00340030003800ba"}
+{"id":"float16-decimal-rounding","dtype":"float16","shape":[3],"values":[0.1,-0.2,0.3],"hex":"662e66b2cd34"}
