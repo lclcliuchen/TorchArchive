@@ -85,3 +85,4 @@
 {"id":"float16-binary-fractions","dtype":"float16","shape":[4],"values":[0.25,0.125,0.5,-0.75],"hex":"00340030003800ba"}
 {"id":"float16-decimal-rounding","dtype":"float16","shape":[3],"values":[0.1,-0.2,0.3],"hex":"662e66b2cd34"}
 {"id":"float16-repeating-fractions","dtype":"float16","shape":[3],"values":[0.3333333333333333,-0.6666666666666666,0.7142857142857143],"hex":"553555b9b739"}
+{"id":"float16-wide-exponent-range","dtype":"float16","shape":[1,4],"values":[5.960464477539063e-08,6.103515625e-05,1.0,65504.0],"hex":"01000004003cff7b"}
