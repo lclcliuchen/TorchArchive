@@ -87,3 +87,4 @@
 {"id":"float16-repeating-fractions","dtype":"float16","shape":[3],"values":[0.3333333333333333,-0.6666666666666666,0.7142857142857143],"hex":"553555b9b739"}
 {"id":"float16-wide-exponent-range","dtype":"float16","shape":[1,4],"values":[5.960464477539063e-08,6.103515625e-05,1.0,65504.0],"hex":"01000004003cff7b"}
 {"id":"float16-transposed-grid","dtype":"float16","shape":[2,3],"values":[1,-2,0.5,-0.0,6.103515625e-05,5.960464477539063e-08],"hex":"003c0038000400c000800100","transpose":true}
+{"id":"float16-rank-four-kernel","dtype":"float16","shape":[2,1,2,2],"values":[0.0,-0.25,1.0,-2.0,3.0,4.0,-1.0,0.5],"hex":"000000b4003c00c00042004400bc0038"}
