@@ -91,3 +91,4 @@
 {"id":"float16-padded-axis","dtype":"float16","shape":[1,3,1],"values":[1,-1,3],"hex":"003c00bc0042"}
 {"id":"float16-nearly-maximum","dtype":"float16","shape":[2],"values":[65504.0,65472.0],"hex":"ff7bfe7b"}
 {"id":"float16-descending-exponents","dtype":"float16","shape":[9],"values":[16.0,8.0,4.0,2.0,1.0,0.5,0.25,0.125,0.0625],"hex":"004c004800440040003c003800340030002c"}
+{"id":"float32-positive-zero","dtype":"float32","shape":[],"values":[0.0],"hex":"00000000"}
