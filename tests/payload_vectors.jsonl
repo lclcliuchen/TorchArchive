@@ -93,3 +93,4 @@
 {"id":"float16-descending-exponents","dtype":"float16","shape":[9],"values":[16.0,8.0,4.0,2.0,1.0,0.5,0.25,0.125,0.0625],"hex":"004c004800440040003c003800340030002c"}
 {"id":"float32-positive-zero","dtype":"float32","shape":[],"values":[0.0],"hex":"00000000"}
 {"id":"float32-negative-zero","dtype":"float32","shape":[],"values":[-0.0],"hex":"00000080"}
+{"id":"float32-max-finite","dtype":"float32","shape":[],"values":[3.4028234663852886e+38],"hex":"ffff7f7f"}
