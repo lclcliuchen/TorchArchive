@@ -94,3 +94,4 @@
 {"id":"float32-positive-zero","dtype":"float32","shape":[],"values":[0.0],"hex":"00000000"}
 {"id":"float32-negative-zero","dtype":"float32","shape":[],"values":[-0.0],"hex":"00000080"}
 {"id":"float32-max-finite","dtype":"float32","shape":[],"values":[3.4028234663852886e+38],"hex":"ffff7f7f"}
+{"id":"float32-min-finite","dtype":"float32","shape":[],"values":[-3.4028234663852886e+38],"hex":"ffff7fff"}
