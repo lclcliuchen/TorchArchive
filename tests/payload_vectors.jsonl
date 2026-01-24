@@ -100,3 +100,4 @@
 {"id":"float32-negative-subnormal","dtype":"float32","shape":[],"values":[-1.401298464324817e-45],"hex":"01000080"}
 {"id":"float32-normal-boundary","dtype":"float32","shape":[3],"values":[1.1754942106924411e-38,1.1754943508222875e-38,1.175494490952134e-38],"hex":"ffff7f000000800001008000"}
 {"id":"float32-subnormal-pair","dtype":"float32","shape":[2],"values":[1.401298464324817e-45,-1.401298464324817e-45],"hex":"0100000001000080"}
+{"id":"float32-ulp-around-one","dtype":"float32","shape":[3],"values":[0.9999999403953552,1,1.0000001192092896],"hex":"ffff7f3f0000803f0100803f"}
