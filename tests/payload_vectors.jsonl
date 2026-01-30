@@ -102,3 +102,4 @@
 {"id":"float32-subnormal-pair","dtype":"float32","shape":[2],"values":[1.401298464324817e-45,-1.401298464324817e-45],"hex":"0100000001000080"}
 {"id":"float32-ulp-around-one","dtype":"float32","shape":[3],"values":[0.9999999403953552,1,1.0000001192092896],"hex":"ffff7f3f0000803f0100803f"}
 {"id":"float32-halfway-round-to-even","dtype":"float32","shape":[2],"values":[1.0000000596046448,1.0000001788139343],"hex":"0000803f0200803f"}
+{"id":"float32-empty-leading-axis","dtype":"float32","shape":[0,2,3],"values":[],"hex":""}
