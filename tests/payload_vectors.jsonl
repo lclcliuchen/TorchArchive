@@ -104,3 +104,4 @@
 {"id":"float32-halfway-round-to-even","dtype":"float32","shape":[2],"values":[1.0000000596046448,1.0000001788139343],"hex":"0000803f0200803f"}
 {"id":"float32-empty-leading-axis","dtype":"float32","shape":[0,2,3],"values":[],"hex":""}
 {"id":"float32-odd-mantissas","dtype":"float32","shape":[3],"values":[1.0000001192092896,1.0000003576278687,1.0000008344650269],"hex":"0100803f0300803f0700803f"}
+{"id":"float32-alternating-sign","dtype":"float32","shape":[2,2],"values":[0.0,-0.0,-1.0,1.0],"hex":"0000000000000080000080bf0000803f"}
