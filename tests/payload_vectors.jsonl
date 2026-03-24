@@ -120,3 +120,4 @@
 {"id":"complex64-negative-imaginary-zero","dtype":"complex64","shape":[],"values":[[0.0,-0.0]],"hex":"0000000000000080"}
 {"id":"complex64-double-negative-zero","dtype":"complex64","shape":[],"values":[[-0.0,-0.0]],"hex":"0000008000000080"}
 {"id":"complex64-conjugate-pair","dtype":"complex64","shape":[2],"values":[[1,2],[1,-2]],"hex":"0000803f000000400000803f000000c0"}
+{"id":"complex64-opposite-quadrants","dtype":"complex64","shape":[2],"values":[[1,-2],[-1,2]],"hex":"0000803f000000c0000080bf00000040"}
