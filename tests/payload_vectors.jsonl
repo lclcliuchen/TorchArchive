@@ -122,3 +122,4 @@
 {"id":"complex64-conjugate-pair","dtype":"complex64","shape":[2],"values":[[1,2],[1,-2]],"hex":"0000803f000000400000803f000000c0"}
 {"id":"complex64-opposite-quadrants","dtype":"complex64","shape":[2],"values":[[1,-2],[-1,2]],"hex":"0000803f000000c0000080bf00000040"}
 {"id":"complex64-unit-circle","dtype":"complex64","shape":[2,2],"values":[[1,0],[0,1],[-1,0],[0,-1]],"hex":"0000803f00000000000000000000803f000080bf0000000000000000000080bf"}
+{"id":"complex64-extreme-lanes","dtype":"complex64","shape":[2],"values":[[3.4028234663852886e+38,-3.4028234663852886e+38],[-3.4028234663852886e+38,3.4028234663852886e+38]],"hex":"ffff7f7fffff7fffffff7fffffff7f7f"}
