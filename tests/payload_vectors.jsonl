@@ -125,3 +125,4 @@
 {"id":"complex64-extreme-lanes","dtype":"complex64","shape":[2],"values":[[3.4028234663852886e+38,-3.4028234663852886e+38],[-3.4028234663852886e+38,3.4028234663852886e+38]],"hex":"ffff7f7fffff7fffffff7fffffff7f7f"}
 {"id":"complex64-real-subnormal","dtype":"complex64","shape":[1],"values":[[1.401298464324817e-45,1]],"hex":"010000000000803f"}
 {"id":"complex64-imaginary-subnormal","dtype":"complex64","shape":[1],"values":[[1,-1.401298464324817e-45]],"hex":"0000803f01000080"}
+{"id":"complex64-swapped-lanes","dtype":"complex64","shape":[2],"values":[[0.25,0.5],[0.5,0.25]],"hex":"0000803e0000003f0000003f0000803e"}
