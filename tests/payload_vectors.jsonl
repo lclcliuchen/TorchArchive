@@ -128,3 +128,4 @@
 {"id":"complex64-swapped-lanes","dtype":"complex64","shape":[2],"values":[[0.25,0.5],[0.5,0.25]],"hex":"0000803e0000003f0000003f0000803e"}
 {"id":"complex64-mixed-precision","dtype":"complex64","shape":[2],"values":[[0.1,-0.2],[0.3333333333333333,0.6666666666666666]],"hex":"cdcccc3dcdcc4cbeabaaaa3eabaa2a3f"}
 {"id":"complex64-empty-matrix","dtype":"complex64","shape":[2,0],"values":[],"hex":""}
+{"id":"complex64-thin-matrix","dtype":"complex64","shape":[2,1],"values":[[1,1],[2,3]],"hex":"0000803f0000803f0000004000004040"}
