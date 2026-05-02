@@ -133,3 +133,4 @@
 {"id":"complex64-singleton-axes","dtype":"complex64","shape":[1,2,1],"values":[[3,1],[-1,-3]],"hex":"000040400000803f000080bf000040c0"}
 {"id":"complex64-complex-kernel","dtype":"complex64","shape":[1,2,2,1],"values":[[1,2],[3,4],[-2,1],[-4,3]],"hex":"0000803f000000400000404000008040000000c00000803f000080c000004040"}
 {"id":"complex64-phase-rotation","dtype":"complex64","shape":[4],"values":[[2,3],[-3,2],[-2,-3],[3,-2]],"hex":"0000004000004040000040c000000040000000c0000040c000004040000000c0"}
+{"id":"complex64-real-ulp","dtype":"complex64","shape":[1],"values":[[1.0000001192092896,1]],"hex":"0100803f0000803f"}
