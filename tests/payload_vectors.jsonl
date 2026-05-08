@@ -135,3 +135,4 @@
 {"id":"complex64-phase-rotation","dtype":"complex64","shape":[4],"values":[[2,3],[-3,2],[-2,-3],[3,-2]],"hex":"0000004000004040000040c000000040000000c0000040c000004040000000c0"}
 {"id":"complex64-real-ulp","dtype":"complex64","shape":[1],"values":[[1.0000001192092896,1]],"hex":"0100803f0000803f"}
 {"id":"complex64-imaginary-ulp","dtype":"complex64","shape":[1],"values":[[1,0.9999999403953552]],"hex":"0000803fffff7f3f"}
+{"id":"complex64-normal-boundary","dtype":"complex64","shape":[2],"values":[[1.1754942106924411e-38,1.1754943508222875e-38],[1.1754943508222875e-38,1.175494490952134e-38]],"hex":"ffff7f00000080000000800001008000"}
