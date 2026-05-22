@@ -140,3 +140,4 @@
 {"id":"complex64-constant-block","dtype":"complex64","shape":[2,2,2],"values":[[0.5,-0.125],[0.5,-0.125],[0.5,-0.125],[0.5,-0.125],[0.5,-0.125],[0.5,-0.125],[0.5,-0.125],[0.5,-0.125]],"hex":"0000003f000000be0000003f000000be0000003f000000be0000003f000000be0000003f000000be0000003f000000be0000003f000000be0000003f000000be"}
 {"id":"float64-positive-zero","dtype":"float64","shape":[],"values":[0.0],"hex":"0000000000000000"}
 {"id":"float64-negative-zero","dtype":"float64","shape":[],"values":[-0.0],"hex":"0000000000000080"}
+{"id":"float64-max-finite","dtype":"float64","shape":[],"values":[1.7976931348623157e+308],"hex":"ffffffffffffef7f"}
