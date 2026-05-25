@@ -141,3 +141,4 @@
 {"id":"float64-positive-zero","dtype":"float64","shape":[],"values":[0.0],"hex":"0000000000000000"}
 {"id":"float64-negative-zero","dtype":"float64","shape":[],"values":[-0.0],"hex":"0000000000000080"}
 {"id":"float64-max-finite","dtype":"float64","shape":[],"values":[1.7976931348623157e+308],"hex":"ffffffffffffef7f"}
+{"id":"float64-min-finite","dtype":"float64","shape":[],"values":[-1.7976931348623157e+308],"hex":"ffffffffffffefff"}
