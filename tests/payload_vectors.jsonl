@@ -149,3 +149,4 @@
 {"id":"float64-subnormal-pair","dtype":"float64","shape":[2],"values":[5e-324,-5e-324],"hex":"01000000000000000100000000000080"}
 {"id":"float64-ulp-around-one","dtype":"float64","shape":[3],"values":[0.9999999999999999,1,1.0000000000000002],"hex":"ffffffffffffef3f000000000000f03f010000000000f03f"}
 {"id":"float64-halfway-round-to-even","dtype":"float64","shape":[2],"values":[1.0,1.0000000000000004],"hex":"000000000000f03f020000000000f03f"}
+{"id":"float64-empty-leading-axis","dtype":"float64","shape":[0,2,3],"values":[],"hex":""}
