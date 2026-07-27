@@ -162,3 +162,4 @@
 {"id":"float64-nearly-maximum","dtype":"float64","shape":[2],"values":[1.7976931348623157e+308,1.7976931348623155e+308],"hex":"ffffffffffffef7ffeffffffffffef7f"}
 {"id":"float64-descending-exponents","dtype":"float64","shape":[9],"values":[16.0,8.0,4.0,2.0,1.0,0.5,0.25,0.125,0.0625],"hex":"0000000000003040000000000000204000000000000010400000000000000040000000000000f03f000000000000e03f000000000000d03f000000000000c03f000000000000b03f"}
 {"id":"complex128-real-unit","dtype":"complex128","shape":[],"values":[[1,0]],"hex":"000000000000f03f0000000000000000"}
+{"id":"complex128-imaginary-unit","dtype":"complex128","shape":[],"values":[[0,1]],"hex":"0000000000000000000000000000f03f"}
