@@ -164,3 +164,4 @@
 {"id":"complex128-real-unit","dtype":"complex128","shape":[],"values":[[1,0]],"hex":"000000000000f03f0000000000000000"}
 {"id":"complex128-imaginary-unit","dtype":"complex128","shape":[],"values":[[0,1]],"hex":"0000000000000000000000000000f03f"}
 {"id":"complex128-negative-real-zero","dtype":"complex128","shape":[],"values":[[-0.0,0.0]],"hex":"00000000000000800000000000000000"}
+{"id":"complex128-negative-imaginary-zero","dtype":"complex128","shape":[],"values":[[0.0,-0.0]],"hex":"00000000000000000000000000000080"}
