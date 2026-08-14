@@ -168,3 +168,4 @@
 {"id":"complex128-double-negative-zero","dtype":"complex128","shape":[],"values":[[-0.0,-0.0]],"hex":"00000000000000800000000000000080"}
 {"id":"complex128-conjugate-pair","dtype":"complex128","shape":[2],"values":[[1,2],[1,-2]],"hex":"000000000000f03f0000000000000040000000000000f03f00000000000000c0"}
 {"id":"complex128-opposite-quadrants","dtype":"complex128","shape":[2],"values":[[1,-2],[-1,2]],"hex":"000000000000f03f00000000000000c0000000000000f0bf0000000000000040"}
+{"id":"complex128-unit-circle","dtype":"complex128","shape":[2,2],"values":[[1,0],[0,1],[-1,0],[0,-1]],"hex":"000000000000f03f00000000000000000000000000000000000000000000f03f000000000000f0bf00000000000000000000000000000000000000000000f0bf"}
