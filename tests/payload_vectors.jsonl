@@ -171,3 +171,4 @@
 {"id":"complex128-unit-circle","dtype":"complex128","shape":[2,2],"values":[[1,0],[0,1],[-1,0],[0,-1]],"hex":"000000000000f03f00000000000000000000000000000000000000000000f03f000000000000f0bf00000000000000000000000000000000000000000000f0bf"}
 {"id":"complex128-extreme-lanes","dtype":"complex128","shape":[2],"values":[[1.7976931348623157e+308,-1.7976931348623157e+308],[-1.7976931348623157e+308,1.7976931348623157e+308]],"hex":"ffffffffffffef7fffffffffffffefffffffffffffffefffffffffffffffef7f"}
 {"id":"complex128-real-subnormal","dtype":"complex128","shape":[1],"values":[[5e-324,1]],"hex":"0100000000000000000000000000f03f"}
+{"id":"complex128-imaginary-subnormal","dtype":"complex128","shape":[1],"values":[[1,-5e-324]],"hex":"000000000000f03f0100000000000080"}
