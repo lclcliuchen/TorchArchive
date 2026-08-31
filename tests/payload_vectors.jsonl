@@ -174,3 +174,4 @@
 {"id":"complex128-imaginary-subnormal","dtype":"complex128","shape":[1],"values":[[1,-5e-324]],"hex":"000000000000f03f0100000000000080"}
 {"id":"complex128-swapped-lanes","dtype":"complex128","shape":[2],"values":[[0.25,0.5],[0.5,0.25]],"hex":"000000000000d03f000000000000e03f000000000000e03f000000000000d03f"}
 {"id":"complex128-mixed-precision","dtype":"complex128","shape":[2],"values":[[0.1,-0.2],[0.3333333333333333,0.6666666666666666]],"hex":"9a9999999999b93f9a9999999999c9bf555555555555d53f555555555555e53f"}
+{"id":"complex128-empty-matrix","dtype":"complex128","shape":[2,0],"values":[],"hex":""}
