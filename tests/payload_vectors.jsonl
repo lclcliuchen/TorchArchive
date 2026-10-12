@@ -188,3 +188,4 @@
 {"id":"bool-scalar-on","dtype":"bool","shape":[],"values":[true],"hex":"01"}
 {"id":"bool-scalar-off","dtype":"bool","shape":[],"values":[false],"hex":"00"}
 {"id":"bool-empty-vector","dtype":"bool","shape":[0],"values":[],"hex":""}
+{"id":"bool-singleton-vector","dtype":"bool","shape":[1],"values":[true],"hex":"01"}
