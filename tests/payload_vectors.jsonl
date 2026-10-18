@@ -190,3 +190,4 @@
 {"id":"bool-empty-vector","dtype":"bool","shape":[0],"values":[],"hex":""}
 {"id":"bool-singleton-vector","dtype":"bool","shape":[1],"values":[true],"hex":"01"}
 {"id":"bool-alternating","dtype":"bool","shape":[8],"values":[false,true,false,true,false,true,false,true],"hex":"0001000100010001"}
+{"id":"bool-odd-tail","dtype":"bool","shape":[5],"values":[true,false,true,true,false],"hex":"0100010100"}
