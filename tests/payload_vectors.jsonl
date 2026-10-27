@@ -193,3 +193,4 @@
 {"id":"bool-odd-tail","dtype":"bool","shape":[5],"values":[true,false,true,true,false],"hex":"0100010100"}
 {"id":"bool-byte-boundary","dtype":"bool","shape":[9],"values":[false,false,false,false,false,false,false,false,true],"hex":"000000000000000001"}
 {"id":"bool-row-mask","dtype":"bool","shape":[2,3],"values":[true,true,true,false,false,false],"hex":"010101000000"}
+{"id":"bool-column-mask","dtype":"bool","shape":[3,2],"values":[true,false,true,false,true,false],"hex":"010001000100"}
