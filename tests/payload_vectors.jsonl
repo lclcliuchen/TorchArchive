@@ -195,3 +195,4 @@
 {"id":"bool-row-mask","dtype":"bool","shape":[2,3],"values":[true,true,true,false,false,false],"hex":"010101000000"}
 {"id":"bool-column-mask","dtype":"bool","shape":[3,2],"values":[true,false,true,false,true,false],"hex":"010001000100"}
 {"id":"bool-transposed-mask","dtype":"bool","shape":[2,3],"values":[true,true,false,true,false,true],"hex":"010000010101","transpose":true}
+{"id":"bool-rank-three-mask","dtype":"bool","shape":[2,2,2],"values":[false,false,true,false,true,false,true,true],"hex":"0000010001000101"}
