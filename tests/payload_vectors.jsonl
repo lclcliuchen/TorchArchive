@@ -196,3 +196,4 @@
 {"id":"bool-column-mask","dtype":"bool","shape":[3,2],"values":[true,false,true,false,true,false],"hex":"010001000100"}
 {"id":"bool-transposed-mask","dtype":"bool","shape":[2,3],"values":[true,true,false,true,false,true],"hex":"010000010101","transpose":true}
 {"id":"bool-rank-three-mask","dtype":"bool","shape":[2,2,2],"values":[false,false,true,false,true,false,true,true],"hex":"0000010001000101"}
+{"id":"bool-only-leading-bit","dtype":"bool","shape":[8],"values":[true,false,false,false,false,false,false,false],"hex":"0100000000000000"}
