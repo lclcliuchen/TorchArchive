@@ -144,3 +144,21 @@ tensorizer pack-raw weights.json weights.tza --compression zlib
 
 `--key-file` encrypts the output. A size mismatch, digest mismatch, or source
 read failure aborts publication and preserves an existing destination.
+
+## Verify payload bytes
+
+From a source checkout, run `python -m pytest -q tests/test_payload_vectors.py`.
+Use `-k "negative-zero or transposed"` to focus on sign bits and strided
+inputs. The tests build two small CPU archives and check the same cases
+under both raw and zlib encoding. Empty tensors always use the raw codec.
+
+Each row of `tests/payload_vectors.jsonl` records a dtype, logical shape,
+source values and expected little-endian bytes in hex. A transposed row
+starts with the reversed shape and swaps its axes before writing. Complex
+values use real and imaginary pairs, in that order. The reference bytes
+come from packing the individual lanes with Python's `struct` module.
+
+The checks compare the indexed payload span, decoded digest and restored
+tensor against each row, including signed zeros and subnormals. They also
+cross-check the totals shown by `list --summary` against the byte counts
+in the reference file.
