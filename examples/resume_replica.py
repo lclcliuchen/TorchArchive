@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     ArchiveReplicationCancelled,
     build_replica_manifest,
@@ -27,14 +27,14 @@ class StopAfterPrefix:
     def is_set(self):
         return any(
             path.stat().st_size >= self.threshold
-            for path in self.directory.glob(".tensorizer-replica-*.part")
+            for path in self.directory.glob(".torcharchive-replica-*.part")
         )
 
 
 def main():
     torch.set_num_threads(1)
     values = torch.arange(1 << 17, dtype=torch.uint8)
-    with TemporaryDirectory(prefix="tensorizer-replica-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-replica-") as directory:
         scratch = Path(directory)
         source, manifest, destination = (
             scratch / name
@@ -90,7 +90,7 @@ def main():
         assert updated.transferred_bytes == update_plan.remaining_bytes
         assert 0 < updated.transferred_bytes < updated.size
         assert destination.read_bytes() == source.read_bytes()
-        assert not list(scratch.glob(".tensorizer-replica-*.part"))
+        assert not list(scratch.glob(".torcharchive-replica-*.part"))
         with ArchiveReader(destination) as archive:
             torch.testing.assert_close(
                 archive.read("weights"), values, rtol=0, atol=0

@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each range. Load adjacent plaintext tensors together in bounded requests.
 - Publish verified archives into Redis through atomic staging, then read
   bounded ranges pinned to the published generation.
-- Verify and stream materialized plaintext Tensorizer 2.x checkpoints into the
+- Verify and stream materialized plaintext TorchArchive 2.x checkpoints into the
   current archive format, with optional selection and destination encryption.
 - Authenticate, read, and migrate XSalsa20-Poly1305 blocks in legacy wire
   versions 3, 4, and 5. Accept exact binary keys and bounded Argon2id password
@@ -37,7 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `tensorizer` is now compatible with Python 3.14
+- `torcharchive` is now compatible with Python 3.14
 
 ## [2.12.0] - 2025-08-20
 
@@ -48,33 +48,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `tensorizer.utils.CPUMemoryUsage.free` now reports available memory
+- `torcharchive.utils.CPUMemoryUsage.free` now reports available memory
   rather than free memory
 
 ### Fixed
 
-- `tensorizer.torch_compat` can now serialize and deserialize tensors that have
+- `torcharchive.torch_compat` can now serialize and deserialize tensors that have
   storages with sizes ≥ `2 ** 32`
 
 ## [2.11.1] - 2025-08-05
 
 ### Fixed
 
-- Fixed an incompatibility between `tensorizer.torch_compat` and `torch<2.7.1`
+- Fixed an incompatibility between `torcharchive.torch_compat` and `torch<2.7.1`
   - Thank you to `stuart-mv` for catching this
 
 ## [2.11.0] - 2025-08-04
 
 ### Added
 
-- `tensorizer.torch_compat` is a new module for using `tensorizer` as a backend
+- `torcharchive.torch_compat` is a new module for using `torcharchive` as a backend
   for handling tensor data during standard `torch.save` and `torch.load` calls
-  - To use `tensorizer` as a backend for `torch.save`,
-    wrap the call in the `tensorizer_saving` context manager
-    - The file created must then be loaded using `tensorizer_loading`
-  - To use `tensorizer` as a backend for `torch.load`,
-    wrap the call in the `tensorizer_loading` context manager
-    - The file to load must have been created using `tensorizer_saving`
+  - To use `torcharchive` as a backend for `torch.save`,
+    wrap the call in the `torcharchive_saving` context manager
+    - The file created must then be loaded using `torcharchive_loading`
+  - To use `torcharchive` as a backend for `torch.load`,
+    wrap the call in the `torcharchive_loading` context manager
+    - The file to load must have been created using `torcharchive_saving`
 
 ## [2.10.1] - 2025-06-27
 
@@ -185,8 +185,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       as the `start` and `end` parameters for the created `CURLStreamFile`
       object
 
-[#87]: https://github.com/coreweave/tensorizer/pull/87
-[#115]: https://github.com/coreweave/tensorizer/pull/115
 
 ### Changed
 
@@ -201,9 +199,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `TensorDeserializer.read_tensors`'s behaviour is no longer affected by
   the position of the file descriptor at the time of the call
   - Sequential calls to `read_tensors` still read consecutive parts of the file
-- Importing `tensorizer` doesn't implicitly initialize `torch.cuda`
+- Importing `torcharchive` doesn't implicitly initialize `torch.cuda`
   whenever a GPU is available
-  - This allows forking after importing `tensorizer`, and using the library
+  - This allows forking after importing `torcharchive`, and using the library
     in a subprocess
 - `TensorDeserializer.read_numpy_arrays` now throws an error when used with
   CUDA deserialization, since numpy arrays can't be deserialized to CUDA
@@ -295,7 +293,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Tensor encryption
-  - Refer to [docs/encryption.md](https://github.com/coreweave/tensorizer/blob/ff36daeff9d9f64bc87520b0493dad80146a3190/docs/encryption.md) for details
+  - Refer to docs/encryption.md for details
   - Encrypts all tensor weights in a file with minimal overhead
   - Doesn't encrypt tensor metadata, such as:
     - Tensor name
@@ -308,9 +306,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - Takes up less than 500 KiB once installed
   - Uses a parallelized version of XSalsa20-Poly1305 as its encryption algorithm
     - Splits each tensor's weights into &leq; 2 MiB chunks, encrypted separately
-  - Example usage: see [examples/encryption.py](https://github.com/coreweave/tensorizer/blob/ff36daeff9d9f64bc87520b0493dad80146a3190/examples/encryption.py)
+  - Example usage: see examples/encryption.py
   - Example CLI tool to add or remove encryption from pre-serialized models:
-    [examples/encrypt_existing.py](https://github.com/coreweave/tensorizer/blob/ff36daeff9d9f64bc87520b0493dad80146a3190/examples/encrypt_existing.py)
+    examples/encrypt_existing.py
 
 ### Changed
 
@@ -457,7 +455,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Requests now include a custom `User-Agent` header specific to `tensorizer`
+- Requests now include a custom `User-Agent` header specific to `torcharchive`
 
 ## [2.1.1] - 2023-08-10
 
@@ -486,7 +484,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Newly serialized files now use the `TENSORIZER_VERSION = 2` binary format
+- Newly serialized files now use the `TORCHARCHIVE_VERSION = 2` binary format
   - Format v2 allows for `bfloat16` and `complex32` dtypes to be stored
   - Existing format v1 files can still be deserialized (backwards-compatible)
 - `TensorDeserializer`'s `dtype` parameter now only accepts the types
@@ -508,7 +506,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Better docstrings for the public `tensorizer` interface
+- Better docstrings for the public `torcharchive` interface
 - More memory utilities in `utils`:
   - `MemoryUsage`: Same information as `get_mem_usage` as a structured type
   - `GlobalGPUMemoryUsage`: GPU information subset of `MemoryUsage`
@@ -542,32 +540,3 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `get_mem_usage`
   - `get_gpu_name`
   - `no_init_or_tensor`
-
-[2.12.1]: https://github.com/coreweave/tensorizer/compare/v2.12.0...v2.12.1
-[2.12.0]: https://github.com/coreweave/tensorizer/compare/v2.11.1...v2.12.0
-[2.11.1]: https://github.com/coreweave/tensorizer/compare/v2.11.0...v2.11.1
-[2.11.0]: https://github.com/coreweave/tensorizer/compare/v2.10.1...v2.11.0
-[2.10.1]: https://github.com/coreweave/tensorizer/compare/v2.10.0...v2.10.1
-[2.10.0]: https://github.com/coreweave/tensorizer/compare/v2.9.3...v2.10.0
-[2.9.3]: https://github.com/coreweave/tensorizer/compare/v2.9.2...v2.9.3
-[2.9.2]: https://github.com/coreweave/tensorizer/compare/v2.9.1...v2.9.2
-[2.9.1]: https://github.com/coreweave/tensorizer/compare/v2.9.0...v2.9.1
-[2.9.0]: https://github.com/coreweave/tensorizer/compare/v2.8.1...v2.9.0
-[2.8.1]: https://github.com/coreweave/tensorizer/compare/v2.8.0...v2.8.1
-[2.8.0]: https://github.com/coreweave/tensorizer/compare/v2.7.2...v2.8.0
-[2.7.2]: https://github.com/coreweave/tensorizer/compare/v2.7.1...v2.7.2
-[2.7.1]: https://github.com/coreweave/tensorizer/compare/v2.7.0...v2.7.1
-[2.7.0]: https://github.com/coreweave/tensorizer/compare/v2.6.0...v2.7.0
-[2.6.0]: https://github.com/coreweave/tensorizer/compare/v2.5.1...v2.6.0
-[2.5.1]: https://github.com/coreweave/tensorizer/compare/v2.5.0...v2.5.1
-[2.5.0]: https://github.com/coreweave/tensorizer/compare/v2.4.0...v2.5.0
-[2.4.0]: https://github.com/coreweave/tensorizer/compare/v2.3.0...v2.4.0
-[2.3.0]: https://github.com/coreweave/tensorizer/compare/v2.2.0...v2.3.0
-[2.2.0]: https://github.com/coreweave/tensorizer/compare/v2.1.2...v2.2.0
-[2.1.2]: https://github.com/coreweave/tensorizer/compare/v2.1.1...v2.1.2
-[2.1.1]: https://github.com/coreweave/tensorizer/compare/v2.1.0...v2.1.1
-[2.1.0]: https://github.com/coreweave/tensorizer/compare/v2.0.0...v2.1.0
-[2.0.0]: https://github.com/coreweave/tensorizer/compare/v1.1.0...v2.0.0
-[1.1.0]: https://github.com/coreweave/tensorizer/compare/v1.0.1...v1.1.0
-[1.0.1]: https://github.com/coreweave/tensorizer/compare/v1.0.0...v1.0.1
-[1.0.0]: https://github.com/coreweave/tensorizer/releases/tag/v1.0.0

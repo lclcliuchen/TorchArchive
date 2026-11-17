@@ -1,15 +1,15 @@
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
     _tensor_out,
     save_state_dict,
 )
-from tensorizer.archive import CHUNK_BYTES
-from tensorizer.format import ENCRYPTED_MAGIC
+from torcharchive.archive import CHUNK_BYTES
+from torcharchive.format import ENCRYPTED_MAGIC
 
 
 def test_read_into_preserves_preallocated_storage_and_surrounding_values(
@@ -185,7 +185,7 @@ def test_journal_budget_preflight_and_custom_scratch_directory(
 
     if encrypted:
         pytest.importorskip("cryptography")
-        from tensorizer._aead import _physical_size
+        from torcharchive._aead import _physical_size
     key = b"y" * 32 if encrypted else None
     source, scratch = tmp_path / "source", tmp_path / "scratch"
     scratch.mkdir()
@@ -262,7 +262,7 @@ def test_read_into_channels_last_cpu_keeps_original_layout_and_storage(
 def test_float_downcast_into_existing_storage_uses_target_journal_budget(
     tmp_path, monkeypatch, transactional, target_dtype
 ):
-    from tensorizer import archive as implementation
+    from torcharchive import archive as implementation
 
     path = tmp_path / "weights.tza"
     values = torch.linspace(-3, 4, CHUNK_BYTES // 4 + 17, dtype=torch.float32)

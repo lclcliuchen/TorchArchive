@@ -6,7 +6,7 @@ from threading import Thread
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -23,7 +23,7 @@ OTHER_KEY = bytes(reversed(KEY))
 
 @pytest.fixture
 def encrypted_frame(tmp_path):
-    aead = pytest.importorskip("tensorizer._aead")
+    aead = pytest.importorskip("torcharchive._aead")
     source = tmp_path / "source.tze"
     snapshot = tmp_path / "source.index.tze"
     wanted = torch.arange(65536, dtype=torch.uint8)
@@ -70,10 +70,10 @@ def test_verify_encrypted_native_pipe_checks_one_exact_frame_without_spool(
             monkeypatch.context() as patch,
         ):
             patch.setattr(
-                "tensorizer.archive.tempfile.TemporaryFile", deny_spooling
+                "torcharchive.archive.tempfile.TemporaryFile", deny_spooling
             )
             patch.setattr(
-                "tensorizer.archive.tempfile.NamedTemporaryFile", deny_spooling
+                "torcharchive.archive.tempfile.NamedTemporaryFile", deny_spooling
             )
             assert (
                 verify_archive_stream(
@@ -99,7 +99,7 @@ def test_verify_encrypted_native_pipe_checks_one_exact_frame_without_spool(
 def test_encrypted_sidecar_preflights_trust_and_authenticates_skipped_bytes(
     encrypted_frame,
 ):
-    from tensorizer import _aead
+    from torcharchive import _aead
 
     source, snapshot, anchor = encrypted_frame
     complete = source.read_bytes()
@@ -157,7 +157,7 @@ def test_encrypted_sidecar_preflights_trust_and_authenticates_skipped_bytes(
 def test_encrypted_snapshot_binds_the_exact_source_envelope(
     encrypted_frame, tmp_path
 ):
-    from tensorizer._aead import HEADER
+    from torcharchive._aead import HEADER
 
     source, snapshot, anchor = encrypted_frame
     assert b"optimizer.unused" not in snapshot.read_bytes()

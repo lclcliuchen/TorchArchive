@@ -3,15 +3,15 @@ import os
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
     _tensor_out,
     save_state_dict,
 )
-from tensorizer.archive import CHUNK_BYTES
-from tensorizer.format import ENCRYPTED_MAGIC
+from torcharchive.archive import CHUNK_BYTES
+from torcharchive.format import ENCRYPTED_MAGIC
 
 
 @pytest.mark.parametrize("encrypted", [False, True])
@@ -20,7 +20,7 @@ def test_batch_load_reuses_two_bounded_journals_and_disjoint_views(
 ):
     if encrypted:
         pytest.importorskip("cryptography")
-        from tensorizer._aead import _physical_size
+        from torcharchive._aead import _physical_size
 
     first = torch.linspace(-1, 1, steps=CHUNK_BYTES // 4 + 2)
     second = torch.arange(7, dtype=torch.float32)
@@ -201,7 +201,7 @@ def test_replay_batch_uses_one_destination_sized_undo_journal(
 ):
     if encrypted:
         pytest.importorskip("cryptography")
-        from tensorizer._aead import _physical_size
+        from torcharchive._aead import _physical_size
 
     path = tmp_path / "weights.tza"
     values = {

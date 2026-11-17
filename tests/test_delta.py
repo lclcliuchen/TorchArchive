@@ -4,10 +4,10 @@ from collections import OrderedDict
 import pytest
 import torch
 
-from tensorizer import ArchiveError, ArchiveReader, IntegrityError
-from tensorizer import delta as deltas
-from tensorizer import save_state_dict
-from tensorizer.format import ENCRYPTED_MAGIC
+from torcharchive import ArchiveError, ArchiveReader, IntegrityError
+from torcharchive import delta as deltas
+from torcharchive import save_state_dict
+from torcharchive.format import ENCRYPTED_MAGIC
 
 
 def _save(path, entries, metadata=None, **options):
@@ -112,7 +112,7 @@ def test_reordered_metadata_only_delta_preserves_descriptors_and_allows_recompre
         ],
     }
     old = {"module": {"version": 1}}
-    updated = {"module": {"version": 2}, "__tensorizer_legacy__": legacy}
+    updated = {"module": {"version": 2}, "__torcharchive_legacy__": legacy}
     _save(base, tensors, old)
     _save(canonical_base, tensors, old, compression="zlib")
     _save(target, reversed(list(tensors.items())), updated)
@@ -160,7 +160,7 @@ def test_failed_application_preserves_destination_and_cleans_stage(
     with pytest.raises(IntegrityError, match=message):
         deltas.apply_delta(base, delta, output)
     assert output.read_bytes() == b"existing destination"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_creation_validates_unchanged_target_payload_before_replacing_delta(
@@ -178,7 +178,7 @@ def test_creation_validates_unchanged_target_payload_before_replacing_delta(
     with pytest.raises(IntegrityError, match="shared.*SHA-256"):
         deltas.create_delta(base, target, delta)
     assert delta.read_bytes() == b"previous delta"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_snapshot_detects_in_place_change_with_restored_mtime(
@@ -201,7 +201,7 @@ def test_snapshot_detects_in_place_change_with_restored_mtime(
     with pytest.raises(IntegrityError, match="changed during delta operation"):
         deltas.create_delta(base, target, delta)
     assert not delta.exists()
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 @pytest.mark.parametrize(
@@ -243,7 +243,7 @@ def test_delta_rejects_inconsistent_manifest_and_payload_index(tmp_path, field):
 def test_encryption_requires_explicit_downgrade_and_key_conflicts_are_resolved(
     tmp_path,
 ):
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     base, target, delta, encrypted, plaintext = (
         tmp_path / name
         for name in ("base", "target", "delta", "encrypted", "plaintext")
@@ -319,7 +319,7 @@ def test_encryption_requires_explicit_downgrade_and_key_conflicts_are_resolved(
 def test_plaintext_and_encrypted_inputs_default_to_protected_delta_and_output(
     tmp_path,
 ):
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     base, target, delta, output = (
         tmp_path / name for name in ("base", "target", "delta", "output")
     )

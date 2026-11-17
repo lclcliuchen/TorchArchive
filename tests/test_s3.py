@@ -8,15 +8,15 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
     save_state_dict,
 )
-from tensorizer._ranges import MAX_RANGE_BYTES
-from tensorizer._s3 import S3RangeFile, _object_parameters
-from tensorizer.cli import main
+from torcharchive._ranges import MAX_RANGE_BYTES
+from torcharchive._s3 import S3RangeFile, _object_parameters
+from torcharchive.cli import main
 
 boto3 = pytest.importorskip("boto3")
 Config = pytest.importorskip("botocore.config").Config
@@ -501,7 +501,7 @@ def test_s3_archive_uri_validation(uri):
 def test_verified_rows_use_the_existing_versioned_s3_byte_ranges(
     tmp_path, make_endpoint
 ):
-    from tensorizer.rows import TensorRowReader, build_row_index
+    from torcharchive.rows import TensorRowReader, build_row_index
 
     source, index = tmp_path / "source.tza", tmp_path / "source.tzr"
     tensor = torch.arange(1024 * 256, dtype=torch.int32).reshape(256, 1024)
@@ -534,7 +534,7 @@ def test_verified_rows_use_the_existing_versioned_s3_byte_ranges(
 def test_structured_checkpoint_uses_versioned_s3_ranges_for_typed_selection(
     tmp_path, make_endpoint
 ):
-    from tensorizer import TorchCheckpointReader, save_torch_checkpoint
+    from torcharchive import TorchCheckpointReader, save_torch_checkpoint
 
     source = tmp_path / "training.tza"
     model = torch.arange(64).reshape(8, 8)
@@ -573,7 +573,7 @@ def test_structured_checkpoint_uses_versioned_s3_ranges_for_typed_selection(
 def test_open_versioned_s3_reader_exports_verified_safetensors_stream(
     tmp_path, make_endpoint
 ):
-    from tensorizer import export_safetensors_stream
+    from torcharchive import export_safetensors_stream
 
     safe_torch = pytest.importorskip("safetensors.torch")
     path = tmp_path / "weights.tza"

@@ -8,16 +8,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
     load_state_dict,
     save_state_dict,
 )
-from tensorizer._http import MAX_RANGE_BYTES
-from tensorizer.cli import main
-from tensorizer.format import FOOTER, HEADER
+from torcharchive._http import MAX_RANGE_BYTES
+from torcharchive.cli import main
+from torcharchive.format import FOOTER, HEADER
 
 
 class RangeHandler(BaseHTTPRequestHandler):
@@ -406,7 +406,7 @@ def test_prefetch_preserves_http_snapshot_after_failed_requests(
 def test_encrypted_http_prefetch_uses_original_framing_and_object_tag(
     tmp_path, endpoint
 ):
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     key = bytes(range(32))
     path = tmp_path / "encrypted-prefetch.tze"
     value = torch.zeros(2 * MAX_RANGE_BYTES + 31, dtype=torch.uint8)
@@ -428,7 +428,7 @@ def test_encrypted_http_prefetch_uses_original_framing_and_object_tag(
 def test_encrypted_http_keeps_middle_blocks_out_of_a_selective_read(
     tmp_path, endpoint
 ):
-    frame = pytest.importorskip("tensorizer._aead")
+    frame = pytest.importorskip("torcharchive._aead")
     path = tmp_path / "encrypted.tze"
     key = bytes(range(32))
     state = {
@@ -631,7 +631,7 @@ def test_http_rejects_invalid_timeouts_without_connecting(endpoint, timeout):
 def test_verified_http_rows_transfer_only_covering_pages_and_pin_revision(
     tmp_path, endpoint
 ):
-    from tensorizer.rows import TensorRowReader, build_row_index
+    from torcharchive.rows import TensorRowReader, build_row_index
 
     source, index = tmp_path / "rows.tza", tmp_path / "rows.tzr"
     tensor = torch.arange(1024 * 1024, dtype=torch.int32).reshape(1024, 1024)
@@ -677,7 +677,7 @@ def test_verified_http_rows_transfer_only_covering_pages_and_pin_revision(
 def test_structured_checkpoint_skips_http_gap_and_pins_version(
     tmp_path, endpoint
 ):
-    from tensorizer import TorchCheckpointReader, save_torch_checkpoint
+    from torcharchive import TorchCheckpointReader, save_torch_checkpoint
 
     source = tmp_path / "training.tza"
     base = torch.arange(100, dtype=torch.float32)
@@ -716,7 +716,7 @@ def test_structured_checkpoint_skips_http_gap_and_pins_version(
 def test_structured_checkpoint_http_metadata_budget_and_truncated_storage(
     tmp_path, endpoint
 ):
-    from tensorizer import (
+    from torcharchive import (
         TorchCheckpointReader,
         export_torch_checkpoint,
         save_torch_checkpoint,
@@ -800,7 +800,7 @@ def test_batch_preallocated_http_read_coalesces_ranges_and_verifies_all_outputs(
 def test_replayed_http_batch_rolls_back_after_late_second_pass_corruption(
     tmp_path, endpoint, monkeypatch
 ):
-    from tensorizer import _tensor_out
+    from torcharchive import _tensor_out
 
     path = tmp_path / "replay.tza"
     values = {
@@ -897,7 +897,7 @@ def test_http_state_dict_byte_preflight_needs_no_payload_requests(
 def test_sparse_http_rows_verify_each_page_once_and_reject_late_corruption(
     tmp_path, endpoint
 ):
-    from tensorizer.rows import TensorRowReader, build_row_index
+    from torcharchive.rows import TensorRowReader, build_row_index
 
     source, sidecar = tmp_path / "sparse.tza", tmp_path / "sparse.tzr"
     value = torch.arange(256 * 972, dtype=torch.int16).reshape(256, 972)
@@ -952,7 +952,7 @@ def test_sparse_http_rows_verify_each_page_once_and_reject_late_corruption(
 def test_native_sparse_http_page_windows_remain_under_the_range_limit(
     tmp_path, endpoint
 ):
-    from tensorizer.rows import TensorRowReader, build_row_index
+    from torcharchive.rows import TensorRowReader, build_row_index
 
     source, index = tmp_path / "model.tza", tmp_path / "model.tzr"
     value = (
@@ -975,7 +975,7 @@ def test_native_sparse_http_page_windows_remain_under_the_range_limit(
 def test_encrypted_parallel_prefetch_reads_each_ciphertext_window_once(
     tmp_path, endpoint, stream
 ):
-    framing = pytest.importorskip("tensorizer._aead")
+    framing = pytest.importorskip("torcharchive._aead")
     key = b"q" * 32
     source = tmp_path / "encrypted.tze"
     expected = torch.arange(5 * framing.BLOCK_BYTES + 13, dtype=torch.uint8)
@@ -1107,9 +1107,9 @@ def test_encrypted_index_snapshot_preserves_remote_pinned_framing(
 ):
     import io
 
-    aead = pytest.importorskip("tensorizer._aead")
+    aead = pytest.importorskip("torcharchive._aead")
 
-    from tensorizer import export_archive_index, verify_archive_stream
+    from torcharchive import export_archive_index, verify_archive_stream
 
     source, output = tmp_path / "source.tze", tmp_path / "encrypted.index"
     key = bytes(range(32))
@@ -1146,7 +1146,7 @@ def test_encrypted_index_snapshot_preserves_remote_pinned_framing(
 def test_remote_split_uses_native_index_pin_and_batches_each_output_shard(
     tmp_path, endpoint, capsys
 ):
-    from tensorizer import ShardedArchiveReader
+    from torcharchive import ShardedArchiveReader
 
     source, manifest = tmp_path / "source.tza", tmp_path / "output.tzm"
     values = {
@@ -1204,7 +1204,7 @@ def test_safetensors_export_from_open_http_reader_only_fetches_selected_payloads
 ):
     import io
 
-    from tensorizer import export_safetensors, export_safetensors_stream
+    from torcharchive import export_safetensors, export_safetensors_stream
 
     safe_torch = pytest.importorskip("safetensors.torch")
     source, output = (
@@ -1285,7 +1285,7 @@ def test_safetensors_export_coalesces_adjacent_remote_tensors_in_wire_order(
 ):
     import io
 
-    from tensorizer import export_safetensors, export_safetensors_stream
+    from torcharchive import export_safetensors, export_safetensors_stream
 
     official = pytest.importorskip("safetensors.torch")
     names = ("linear.weight", "linear.bias", "head.weight")
@@ -1328,7 +1328,7 @@ def test_safetensors_export_coalesces_adjacent_remote_tensors_in_wire_order(
 def test_native_http_archive_exports_verified_hf_shards_without_reading_skipped_tensor(
     tmp_path, endpoint
 ):
-    from tensorizer import export_safetensors_index
+    from torcharchive import export_safetensors_index
 
     official = pytest.importorskip("safetensors.torch")
     native, index = (
@@ -1422,7 +1422,7 @@ def test_remote_numpy_row_buffer_preflights_and_can_be_refilled_after_bad_page(
 ):
     import numpy as np
 
-    from tensorizer import TensorRowReader, build_row_index
+    from torcharchive import TensorRowReader, build_row_index
 
     source, index = tmp_path / "weights.tza", tmp_path / "model.tzr"
     weight = torch.arange(2400 * 18, dtype=torch.int16).reshape(2400, 18)
@@ -1463,7 +1463,7 @@ def test_sparse_numpy_row_buffer_keeps_duplicate_order_and_bounds_http_ranges(
 ):
     import numpy as np
 
-    from tensorizer import TensorRowReader, build_row_index
+    from torcharchive import TensorRowReader, build_row_index
 
     source, index = tmp_path / "sparse.tza", tmp_path / "rows.tzr"
     values = torch.arange(1800 * 64, dtype=torch.int16).reshape(1800, 64)
@@ -1498,7 +1498,7 @@ def test_one_pass_safetensors_stream_verifies_remote_payload_in_a_single_range(
 ):
     import io
 
-    from tensorizer import export_safetensors_stream
+    from torcharchive import export_safetensors_stream
 
     official = pytest.importorskip("safetensors.torch")
     source = tmp_path / "archive.tza"
@@ -1528,7 +1528,7 @@ def test_one_pass_safetensors_stream_verifies_remote_payload_in_a_single_range(
 def test_export_archive_index_uses_pinned_remote_metadata_ranges_without_payload_reads(
     tmp_path, endpoint
 ):
-    from tensorizer import export_archive_index
+    from torcharchive import export_archive_index
 
     source, destination = (
         tmp_path / "source-index.tza",

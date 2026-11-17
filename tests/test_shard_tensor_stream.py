@@ -4,7 +4,7 @@ from threading import Thread
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     IntegrityError,
     RemoteShardedArchiveReader,
     ShardedArchiveReader,

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from tensorizer import ArchiveReader, save_state_dict
+from torcharchive import ArchiveReader, save_state_dict
 
 DATA = Path(__file__).with_name("payload_vectors.jsonl")
 CASES = [json.loads(line) for line in DATA.read_text("utf-8").splitlines()]

@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     IntegrityError,
     RemoteSafetensorsIndexReader,
     S3PublicationCancelled,
@@ -15,7 +15,7 @@ from tensorizer import (
     publish_s3_safetensors,
     save_state_dict,
 )
-from tensorizer.cli import main
+from torcharchive.cli import main
 from test_s3_shards import _loopback
 
 INDEX = "s3://synthetic-models/with%20spaces/model.safetensors.index.json"
@@ -344,8 +344,8 @@ def test_missing_real_object_version_stops_before_index_put(tmp_path, loopback):
 def test_cli_publication_receipt_and_plaintext_authorization(
     tmp_path, loopback, monkeypatch, capsys
 ):
-    pytest.importorskip("tensorizer._aead")
-    from tensorizer import safetensors_publish
+    pytest.importorskip("torcharchive._aead")
+    from torcharchive import safetensors_publish
 
     _, client = loopback
     source, keyfile = tmp_path / "protected.tze", tmp_path / "key"

@@ -64,10 +64,10 @@ from .format import (
     tensor_nbytes,
 )
 
-_FORMAT = "tensorizer-shards"
+_FORMAT = "torcharchive-shards"
 _VERSION = 1
-_PREFIX = ".tensorizer-shards-"
-_DIRECTORY = re.compile(r"\.tensorizer-shards-[a-z0-9_]{8}")
+_PREFIX = ".torcharchive-shards-"
+_DIRECTORY = re.compile(r"\.torcharchive-shards-[a-z0-9_]{8}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -1686,7 +1686,7 @@ def merge_sharded_archive(
             metadata = reader.state_metadata
             with tempfile.NamedTemporaryFile(
                 dir=destination.parent,
-                prefix=".tensorizer-merge-",
+                prefix=".torcharchive-merge-",
                 delete=False,
             ) as placeholder:
                 staged = Path(placeholder.name)

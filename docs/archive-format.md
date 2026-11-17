@@ -23,8 +23,8 @@ supply it to the reader opening the selected revision. The index fixes the
 tensor names, order, shapes, codecs, byte ranges, and expected payload digests.
 
 ```sh
-INDEX_SHA256=$(tensorizer list model.tza --index-digest)
-tensorizer verify https://storage.example/model.tza weight --http \
+INDEX_SHA256=$(torcharchive list model.tza --index-digest)
+torcharchive verify https://storage.example/model.tza weight --http \
   --expected-index-sha256 "$INDEX_SHA256"
 ```
 
@@ -44,7 +44,7 @@ encrypted envelope encloses the native index.
 
 ```python
 import torch
-from tensorizer import ArchiveReader, ArchiveWriter
+from torcharchive import ArchiveReader, ArchiveWriter
 
 with open("checkpoint-container.bin", "w+b") as container:
     container.write(b"checkpoint container\n")
@@ -96,12 +96,12 @@ length and a 16-byte authentication tag. The full encoded size must fit a signed
 64-bit file offset.
 
 Block numbers start at zero. HKDF-SHA256 derives a key per group of 4,096 blocks
-using the archive salt and the context `tensorizer/tze1/aes256-gcm/block` followed
+using the archive salt and the context `torcharchive/tze1/aes256-gcm/block` followed
 by the little-endian 64-bit group number. Each block nonce is its little-endian
 96-bit block number. The associated data is the outer header followed by the
 little-endian 64-bit block number. The footer tag authenticates the header and
 inner length as associated data with empty plaintext, a zero nonce, and the
-separately derived key for `tensorizer/tze1/aes256-gcm/footer`.
+separately derived key for `torcharchive/tze1/aes256-gcm/footer`.
 [AES-GCM API](https://cryptography.io/en/latest/hazmat/primitives/aead/#cryptography.hazmat.primitives.ciphers.aead.AESGCM)
 · [HKDF specification](https://www.rfc-editor.org/rfc/rfc5869)
 
@@ -113,10 +113,10 @@ code.
 
 ```sh
 python -m pip install '.[encryption]'
-tensorizer keygen /path/to/archive.key
-tensorizer pack model.pt model.tze --key-file /path/to/archive.key
-tensorizer verify model.tze weight --key-file /path/to/archive.key
-tensorizer list https://storage.example/model.tze --http --key-file /path/to/archive.key
+torcharchive keygen /path/to/archive.key
+torcharchive pack model.pt model.tze --key-file /path/to/archive.key
+torcharchive verify model.tze weight --key-file /path/to/archive.key
+torcharchive list https://storage.example/model.tze --http --key-file /path/to/archive.key
 ```
 
 `keygen` creates a 32-byte binary file with mode `0600` on POSIX systems,
@@ -126,7 +126,7 @@ file path on the command line. The API takes exactly 32 random bytes.
 ```python
 from pathlib import Path
 
-from tensorizer import ArchiveReader, save_state_dict
+from torcharchive import ArchiveReader, save_state_dict
 
 key = Path("/path/to/archive.key").read_bytes()
 save_state_dict(model.state_dict(), "model.tze", encryption_key=key)

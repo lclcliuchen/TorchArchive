@@ -21,7 +21,7 @@ from pathlib import Path
 
 import torch
 
-from tensorizer import import_torch_checkpoint
+from torcharchive import import_torch_checkpoint
 
 directory = Path("scratch/structured")
 directory.mkdir(parents=True, exist_ok=True)
@@ -49,7 +49,7 @@ bytes, or request `--compression zlib` when checking whether disk size warrants
 the extra compression work.
 
 ```sh
-tensorizer import-torch-checkpoint scratch/structured/training.pt scratch/structured/training-copy.tza
+torcharchive import-torch-checkpoint scratch/structured/training.pt scratch/structured/training-copy.tza
 ```
 
 For direct native writing, call `save_torch_checkpoint` with the assembled state
@@ -106,7 +106,7 @@ from pathlib import Path
 
 import torch
 
-from tensorizer import ArchiveError, TorchCheckpointReader
+from torcharchive import ArchiveError, TorchCheckpointReader
 
 checkpoint = Path("scratch/structured/training.tza")
 with TorchCheckpointReader(checkpoint, max_storage_bytes=1024) as reader:
@@ -156,7 +156,7 @@ with TorchCheckpointReader(checkpoint) as reader:
 ```
 
 ```sh
-tensorizer inspect-torch-checkpoint scratch/structured/training.tza \
+torcharchive inspect-torch-checkpoint scratch/structured/training.tza \
   --path '["optimizer"]'
 ```
 
@@ -181,7 +181,7 @@ with TorchCheckpointReader(checkpoint, max_storage_bytes=1024) as reader:
 ```
 
 ```sh
-tensorizer plan-torch-checkpoint scratch/structured/training.tza \
+torcharchive plan-torch-checkpoint scratch/structured/training.tza \
   --path '["model"]' --max-storage-bytes 1024
 ```
 
@@ -197,7 +197,7 @@ Verification works even when a subsequent read would exceed the configured
 allocation budget. The returned plan reports that budget comparison.
 
 ```sh
-tensorizer verify-torch-checkpoint scratch/structured/training.tza \
+torcharchive verify-torch-checkpoint scratch/structured/training.tza \
   --path '["optimizer"]' --max-storage-bytes 1024
 ```
 
@@ -213,7 +213,7 @@ several subtrees. It retains aliases, strides, offsets, and the metadata
 of selected state dictionaries.
 
 ```sh
-tensorizer extract-torch-checkpoint scratch/structured/training.tza \
+torcharchive extract-torch-checkpoint scratch/structured/training.tza \
   scratch/structured/native-model.tza --path '["model"]'
 ```
 
@@ -233,10 +233,10 @@ selected objects in argument order. Invoke the source model's normal
 state-dictionary loader with the resulting model dictionary.
 
 ```sh
-tensorizer export-torch-checkpoint scratch/structured/training.tza \
+torcharchive export-torch-checkpoint scratch/structured/training.tza \
   scratch/structured/model.pt --path '["model"]' --max-storage-bytes 1024
 
-tensorizer export-torch-checkpoint scratch/structured/training.tza \
+torcharchive export-torch-checkpoint scratch/structured/training.tza \
   scratch/structured/tied-pair.pt --path '["model"]' --path '["optimizer", "weight_view"]'
 ```
 
@@ -271,9 +271,9 @@ from pathlib import Path
 
 import torch
 
-from tensorizer import TorchCheckpointReader
+from torcharchive import TorchCheckpointReader
 
-source_url = os.environ["TENSORIZER_STRUCTURED_TEST_OBJECT"]
+source_url = os.environ["TORCHARCHIVE_STRUCTURED_TEST_OBJECT"]
 local_path = Path("scratch/structured/training.tza")
 with TorchCheckpointReader(local_path) as local:
     expected = local.read(("model",))

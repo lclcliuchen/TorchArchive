@@ -8,13 +8,13 @@ import threading
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     IntegrityError,
     export_safetensors,
     export_safetensors_stream,
 )
-from tensorizer.archive import save_state_dict
+from torcharchive.archive import save_state_dict
 
 
 def test_safetensors_pipe_output_matches_the_official_reader_and_local_export(
@@ -159,7 +159,7 @@ def test_safetensors_stdout_cli_exports_exact_wire_bytes_and_checks_source_pin(
     command = [
         sys.executable,
         "-m",
-        "tensorizer",
+        "torcharchive",
         "export-safetensors",
         str(source),
     ]
@@ -203,7 +203,7 @@ def test_open_encrypted_embedded_reader_stays_open_and_rejects_peer_destination(
 ):
     official = pytest.importorskip("safetensors.torch")
     pytest.importorskip("cryptography")
-    from tensorizer import ArchiveWriter
+    from torcharchive import ArchiveWriter
 
     source = tmp_path / "container.bin"
     prefix = b"outer data"
@@ -280,7 +280,7 @@ def test_one_pass_export_never_completes_a_frame_after_a_final_chunk_digest_fail
 def test_one_pass_export_checks_empty_tensor_before_writing_anything(tmp_path):
     import hashlib
 
-    from tensorizer.format import FOOTER
+    from torcharchive.format import FOOTER
 
     source = tmp_path / "empty.tza"
     save_state_dict({"empty": torch.empty((0, 17), dtype=torch.int32)}, source)
@@ -311,7 +311,7 @@ def test_cli_single_pass_stdout_writes_an_incomplete_frame_on_corrupt_source(
     command = [
         sys.executable,
         "-m",
-        "tensorizer",
+        "torcharchive",
         "export-safetensors",
         str(source),
     ]

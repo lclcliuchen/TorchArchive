@@ -3,7 +3,7 @@ import hashlib
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     IntegrityError,
     RemoteSafetensorsIndexReader,
@@ -156,4 +156,4 @@ def test_corrupt_remote_tensor_keeps_existing_composition(
                 ],
             )
     assert dest.read_bytes() == b"prior"
-    assert not list(tmp_path.glob(".tensorizer-compose-*"))
+    assert not list(tmp_path.glob(".torcharchive-compose-*"))

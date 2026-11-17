@@ -8,7 +8,7 @@ from time import perf_counter
 
 import torch
 
-from tensorizer import ArchiveReader, IntegrityError, save_state_dict
+from torcharchive import ArchiveReader, IntegrityError, save_state_dict
 
 
 class TiedProjection(torch.nn.Module):
@@ -42,7 +42,7 @@ def main():
     original_parameter = initialized.encoder.weight
     deferred = TiedProjection(device="meta").eval()
 
-    with TemporaryDirectory(prefix="tensorizer-model-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-model-") as directory:
         source = Path(directory) / "model.tza"
         damaged = source.with_name("damaged.tza")
         started = perf_counter()

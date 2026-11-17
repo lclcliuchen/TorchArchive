@@ -7,7 +7,7 @@ from threading import Barrier, Event, Lock, Thread, current_thread
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -158,7 +158,7 @@ def test_prefetch_hashes_concurrently_and_parses_only_one_selected_index(
     encrypted,
 ):
     if encrypted:
-        pytest.importorskip("tensorizer._aead")
+        pytest.importorskip("torcharchive._aead")
     key = bytes(range(32)) if encrypted else None
     manifest, source = _checkpoint(tmp_path, key)
     target = _Model(meta=True)
@@ -309,7 +309,7 @@ def test_shard_prefetch_worker_limit_validates_before_opening_manifest(
 def test_authenticated_shard_hydration_uses_protected_private_journals(
     tmp_path, monkeypatch
 ):
-    framing = pytest.importorskip("tensorizer._aead")
+    framing = pytest.importorskip("torcharchive._aead")
     key = bytes(range(32))
     manifest, source = _checkpoint(tmp_path, key)
     target = _Model(meta=True)

@@ -3,10 +3,10 @@ import os
 import pytest
 import torch
 
-from tensorizer import ArchiveError, ArchiveReader, IntegrityError
-from tensorizer._ranges import MAX_RANGE_BYTES
-from tensorizer.cli import main
-from tensorizer.legacy import LegacyArchiveReader, migrate_legacy_archive
+from torcharchive import ArchiveError, ArchiveReader, IntegrityError
+from torcharchive._ranges import MAX_RANGE_BYTES
+from torcharchive.cli import main
+from torcharchive.legacy import LegacyArchiveReader, migrate_legacy_archive
 from test_http import endpoint as _http_endpoint
 from test_legacy import Tensor, binary_checkpoint
 from test_s3_shards import _loopback
@@ -171,7 +171,7 @@ def test_lazy_headers_skip_unselected_remote_record_headers(tmp_path, endpoint):
 
 
 def test_lazy_header_corruption_only_fails_when_selected(tmp_path, endpoint):
-    from tensorizer.legacy import _FILE_PREFIX
+    from torcharchive.legacy import _FILE_PREFIX
 
     source, values = _legacy_fixture(tmp_path)
     contents = bytearray(source.read_bytes())
@@ -203,7 +203,7 @@ def test_lazy_header_corruption_only_fails_when_selected(tmp_path, endpoint):
 def test_lazy_header_cache_reuses_recent_records_and_bounds_memory(
     tmp_path, endpoint
 ):
-    from tensorizer.legacy import _MAX_CACHED_HEADERS
+    from torcharchive.legacy import _MAX_CACHED_HEADERS
 
     names = [f"p{i}" for i in range(_MAX_CACHED_HEADERS + 3)]
     endpoint.archive = binary_checkpoint(

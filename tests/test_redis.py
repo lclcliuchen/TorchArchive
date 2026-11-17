@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -22,14 +22,14 @@ from tensorizer import (
     repack_archive,
     save_state_dict,
 )
-from tensorizer._redis import (
+from torcharchive._redis import (
     _BLOCK_BYTES,
     _PUBLISH,
     _READ_BLOCKS,
     _location,
     open_redis_archive,
 )
-from tensorizer.cli import main
+from torcharchive.cli import main
 
 redis = pytest.importorskip("redis")
 URI = "redis://localhost:6379/0/models%2Fweights"
@@ -39,7 +39,7 @@ URI = "redis://localhost:6379/0/models%2Fweights"
 def redis_server():
     executable = shutil.which("redis-server")
     if executable is None:
-        if os.environ.get("TENSORIZER_REQUIRE_REDIS") == "1":
+        if os.environ.get("TORCHARCHIVE_REQUIRE_REDIS") == "1":
             pytest.fail("redis-server is required by this test run")
         pytest.skip("redis-server is required for isolated transport tests")
     with tempfile.TemporaryDirectory(prefix="tzredis-", dir="/tmp") as folder:
@@ -159,7 +159,7 @@ def test_refresh_never_mixes_archive_generations(client, tmp_path):
             reader.read("x")
     actual = load_state_dict(URI, redis=True, redis_client=client)
     torch.testing.assert_close(actual["x"], torch.ones(9))
-    assert not client.keys("tensorizer:*:staging:*")
+    assert not client.keys("torcharchive:*:staging:*")
 
 
 def test_invalid_staged_payload_leaves_the_prior_publication_intact(
@@ -179,7 +179,7 @@ def test_invalid_staged_payload_leaves_the_prior_publication_intact(
         )
     with ArchiveReader(URI, redis=True, redis_client=client) as reader:
         torch.testing.assert_close(reader["x"], torch.arange(9))
-    assert not client.keys("tensorizer:*:staging:*")
+    assert not client.keys("torcharchive:*:staging:*")
 
 
 def test_missing_block_reports_corruption_without_advancing_the_reader(
@@ -245,7 +245,7 @@ def test_concurrent_publishers_cannot_overwrite_each_other_by_default(
     assert results.count(True) == 1
     actual = load_state_dict(URI, redis=True, redis_client=client)["x"]
     assert actual.item() == results.index(True)
-    assert not client.keys("tensorizer:*:staging:*")
+    assert not client.keys("torcharchive:*:staging:*")
 
 
 def test_redis_cli_can_cache_verify_and_extract(
@@ -255,7 +255,7 @@ def test_redis_cli_can_cache_verify_and_extract(
     result = tmp_path / "result.pt"
     save_state_dict({"x": torch.arange(3)}, source)
     monkeypatch.setattr(
-        "tensorizer._redis._redis_client", lambda **options: client
+        "torcharchive._redis._redis_client", lambda **options: client
     )
     monkeypatch.setattr(client, "close", lambda: None)
     main(["publish-redis", str(source), URI])
@@ -377,7 +377,7 @@ def test_redis_prefetch_cannot_adopt_the_replacement_generation(
 def test_closing_prefetched_redis_stream_closes_owned_client_once(
     client, tmp_path, monkeypatch
 ):
-    from tensorizer import _redis
+    from torcharchive import _redis
 
     source = tmp_path / "weights.tza"
     first = torch.arange(_BLOCK_BYTES * 4 + 32, dtype=torch.uint8)
@@ -495,8 +495,8 @@ def test_sequential_redis_tensor_stream_groups_adjacent_selected_ranges(
 def test_encrypted_redis_state_loads_merge_authenticated_ciphertext_frames(
     client, tmp_path, monkeypatch
 ):
-    framing = pytest.importorskip("tensorizer._aead")
-    from tensorizer.format import HEADER
+    framing = pytest.importorskip("torcharchive._aead")
+    from torcharchive.format import HEADER
 
     source = tmp_path / "ciphertext.tze"
     key = b"q" * 32

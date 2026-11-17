@@ -19,7 +19,7 @@ from pathlib import Path
 
 import torch
 
-from tensorizer import DeltaArchiveReader, create_delta, save_state_dict
+from torcharchive import DeltaArchiveReader, create_delta, save_state_dict
 
 work = Path("scratch/deltas")
 work.mkdir(parents=True, exist_ok=True)
@@ -63,7 +63,7 @@ from pathlib import Path
 
 import torch
 
-from tensorizer import DeltaArchiveReader
+from torcharchive import DeltaArchiveReader
 
 work = Path("scratch/deltas")
 target_sha = (work / "target.sha256").read_text(encoding="ascii").strip()
@@ -85,10 +85,10 @@ arguments and additional deltas in order through `--next-delta`. It writes a
 new destination only after the complete selection verifies.
 
 ```sh
-tensorizer extract-delta scratch/deltas/base.tza scratch/deltas/first.tza \
+torcharchive extract-delta scratch/deltas/base.tza scratch/deltas/first.tza \
   scratch/deltas/selected.tza weight --next-delta scratch/deltas/second.tza \
   --target-sha256 "$(cat scratch/deltas/target.sha256)"
-tensorizer verify scratch/deltas/selected.tza
+torcharchive verify scratch/deltas/selected.tza
 ```
 
 Use a complete `verify()` when the consumer needs evidence of every final
@@ -130,8 +130,8 @@ anchored overlay when the final ordered chain is already available.
 ## Reconstruct a complete archive
 
 ```sh
-tensorizer create-delta base.tza target.tza update.tza
-tensorizer apply-delta base.tza update.tza restored.tza
+torcharchive create-delta base.tza target.tza update.tza
+torcharchive apply-delta base.tza update.tza restored.tza
 ```
 
 The delta carries added or changed payloads and describes the target order,
@@ -158,7 +158,7 @@ Open the overlay with `expected_target_sha256` in Python or supply
 fingerprint.
 
 ```sh
-tensorizer extract-delta https://storage.example/base.tza \
+torcharchive extract-delta https://storage.example/base.tza \
   s3://example-models/checkpoints/update.tza weights.tza encoder.weight \
   --next-delta latest.tza --target-sha256 "$EXPECTED_CHECKPOINT_SHA256"
 ```

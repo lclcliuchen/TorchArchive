@@ -9,14 +9,14 @@ from threading import Thread
 
 import torch
 
-from tensorizer import ArchiveReader, save_state_dict, save_state_dict_to_stream
+from torcharchive import ArchiveReader, save_state_dict, save_state_dict_to_stream
 
 
 def main():
     torch.set_num_threads(1)
     original = torch.arange(131_000, dtype=torch.int32)
     trailer = b"end of stream\n"
-    with TemporaryDirectory(prefix="tensorizer-stream-input-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-stream-input-") as directory:
         directory = Path(directory)
         paths = [directory / name for name in ("first.tza", "next.tza")]
         values = (original, original + 47)

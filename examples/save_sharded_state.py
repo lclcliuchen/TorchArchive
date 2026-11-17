@@ -8,7 +8,7 @@ from time import perf_counter
 import torch
 from shard_from_pipe import TiedDecoder
 
-from tensorizer import (
+from torcharchive import (
     ShardedArchiveReader,
     save_sharded_state_dict,
     save_state_dict,
@@ -26,7 +26,7 @@ def main():
         "decoder.weight": "raw",
     }
     budget = state["embedding.weight"].nbytes
-    with TemporaryDirectory(prefix="tensorizer-direct-shards-") as scratch:
+    with TemporaryDirectory(prefix="torcharchive-direct-shards-") as scratch:
         root = Path(scratch)
         single = root / "intermediate.tza"
         separate = root / "from-intermediate.tzm"

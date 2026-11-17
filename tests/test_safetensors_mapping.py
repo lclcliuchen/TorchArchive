@@ -3,8 +3,8 @@ import hashlib
 import pytest
 import torch
 
-from tensorizer import ArchiveError, IntegrityError, map_safetensors_state_dict
-from tensorizer.safetensors_io import _read_header
+from torcharchive import ArchiveError, IntegrityError, map_safetensors_state_dict
+from torcharchive.safetensors_io import _read_header
 
 
 def _checkpoint(path):
@@ -64,7 +64,7 @@ def test_mapping_selected_safetensors_checks_header_and_required_digest_before_m
     def not_called(*args, **kwargs):
         pytest.fail("failed Safetensors preflight reached the mapper")
 
-    monkeypatch.setattr("tensorizer.safetensors_io.map_raw_torch", not_called)
+    monkeypatch.setattr("torcharchive.safetensors_io.map_raw_torch", not_called)
     with pytest.raises(IntegrityError, match="header SHA-256"):
         map_safetensors_state_dict(
             source,
@@ -171,7 +171,7 @@ def test_mapped_local_hugging_face_selection_omits_missing_shards_and_preserves_
     indexed_checkpoint,
     monkeypatch,
 ):
-    from tensorizer import map_safetensors_index_state_dict, safetensors_index
+    from torcharchive import map_safetensors_index_state_dict, safetensors_index
 
     index, headers, digests, members, state = indexed_checkpoint
     (tmp_path / members["omitted"]).unlink()
@@ -209,7 +209,7 @@ def test_hugging_face_mapping_rejects_missing_headers_and_later_invalid_payload(
     tmp_path,
     indexed_checkpoint,
 ):
-    from tensorizer import map_safetensors_index_state_dict
+    from torcharchive import map_safetensors_index_state_dict
 
     index, headers, digests, members, _ = indexed_checkpoint
     anchor = hashlib.sha256(index.read_bytes()).hexdigest()
@@ -241,7 +241,7 @@ def test_hugging_face_mapping_rejects_missing_headers_and_later_invalid_payload(
 def test_safetensors_fingerprint_reads_only_selected_payload_and_round_trips(
     tmp_path, monkeypatch
 ):
-    from tensorizer import fingerprint_safetensors, safetensors_io
+    from torcharchive import fingerprint_safetensors, safetensors_io
 
     source = tmp_path / "known.safetensors"
     original, records, offset, header, expected = _checkpoint(source)
@@ -273,7 +273,7 @@ def test_safetensors_fingerprint_does_not_return_digests_after_a_revision_change
 ):
     import os
 
-    from tensorizer import fingerprint_safetensors, safetensors_io
+    from torcharchive import fingerprint_safetensors, safetensors_io
 
     source = tmp_path / "weights.safetensors"
     _checkpoint(source)
@@ -297,7 +297,7 @@ def test_hugging_face_fingerprint_can_be_used_to_map_a_partial_local_cache(
     tmp_path,
     indexed_checkpoint,
 ):
-    from tensorizer import (
+    from torcharchive import (
         fingerprint_safetensors_index,
         map_safetensors_index_state_dict,
     )
@@ -322,7 +322,7 @@ def test_hugging_face_fingerprint_can_be_used_to_map_a_partial_local_cache(
 def test_hugging_face_fingerprint_checks_index_did_not_change_after_data_reads(
     indexed_checkpoint, monkeypatch
 ):
-    from tensorizer import fingerprint_safetensors_index, safetensors_index
+    from torcharchive import fingerprint_safetensors_index, safetensors_index
 
     index, _, _, _, _ = indexed_checkpoint
     original = safetensors_index._fingerprint_payloads
@@ -342,8 +342,8 @@ def test_fingerprint_cli_outputs_direct_mapping_arguments_for_file_and_index(
 ):
     import json
 
-    from tensorizer import map_safetensors_index_state_dict
-    from tensorizer.cli import main
+    from torcharchive import map_safetensors_index_state_dict
+    from torcharchive.cli import main
 
     command = "fingerprint-safetensors"
     source = tmp_path / "trusted-file.safetensors"
@@ -376,7 +376,7 @@ def test_local_index_import_accepts_verified_fingerprints_and_preserves_output_o
     tmp_path,
     indexed_checkpoint,
 ):
-    from tensorizer import (
+    from torcharchive import (
         ArchiveReader,
         fingerprint_safetensors_index,
         import_safetensors_index,
@@ -411,8 +411,8 @@ def test_safetensors_import_cli_consumes_a_fingerprint_report_for_file_and_index
     indexed_checkpoint,
     capsys,
 ):
-    from tensorizer import ArchiveReader
-    from tensorizer.cli import main
+    from torcharchive import ArchiveReader
+    from torcharchive.cli import main
 
     file = tmp_path / "trusted.safetensors"
     sample, _, _, _, _ = _checkpoint(file)
@@ -470,7 +470,7 @@ def test_safetensors_index_limits_sum_of_file_mapping_spans(
 ):
     import mmap
 
-    from tensorizer import (
+    from torcharchive import (
         fingerprint_safetensors_index,
         map_safetensors_index_state_dict,
     )

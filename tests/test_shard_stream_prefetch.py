@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     IntegrityError,
     RemoteShardedArchiveReader,
     ShardedArchiveReader,

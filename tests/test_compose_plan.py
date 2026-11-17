@@ -4,8 +4,8 @@ import json
 import pytest
 import torch
 
-from tensorizer import ArchiveReader, save_state_dict, split_archive
-from tensorizer.cli import main
+from torcharchive import ArchiveReader, save_state_dict, split_archive
+from torcharchive.cli import main
 
 
 def _plan(folder, key=None):
@@ -100,13 +100,13 @@ def test_cli_bad_plan_leaves_previous_archive_intact(tmp_path, capsys, kind):
         main(["compose-archive", str(plan), str(previous)])
     assert message in capsys.readouterr().err
     assert previous.read_bytes() == original
-    assert not list(tmp_path.glob(".tensorizer-compose-*"))
+    assert not list(tmp_path.glob(".torcharchive-compose-*"))
 
 
 def test_compose_plan_uses_native_index_pin_before_copying_sources(
     tmp_path, capsys, monkeypatch
 ):
-    from tensorizer import ShardedArchiveReader
+    from torcharchive import ShardedArchiveReader
 
     plan, data = _plan(tmp_path)
     source = tmp_path / data["sources"]["base"]["path"]

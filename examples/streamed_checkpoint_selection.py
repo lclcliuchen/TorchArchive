@@ -10,7 +10,7 @@ from threading import Thread
 
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     export_archive_index,
     repack_archive_stream,
@@ -24,7 +24,7 @@ def main():
     other = torch.ones(1 << 20, dtype=torch.uint8)
     following = b"next application record"
     with TemporaryDirectory(
-        prefix="tensorizer-forward-selection-"
+        prefix="torcharchive-forward-selection-"
     ) as directory:
         directory = Path(directory)
         native, index = directory / "source.tza", directory / "source.index"

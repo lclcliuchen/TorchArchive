@@ -6,15 +6,15 @@ from pathlib import Path
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     ArchiveWriter,
     IntegrityError,
 )
-from tensorizer.archive import save_state_dict
-from tensorizer.legacy import LegacyArchiveReader
-from tensorizer.legacy_export import export_legacy_archive
+from torcharchive.archive import save_state_dict
+from torcharchive.legacy import LegacyArchiveReader
+from torcharchive.legacy_export import export_legacy_archive
 
 _KEY = bytes(range(32))
 _OTHER_KEY = bytes(reversed(range(32)))
@@ -22,7 +22,7 @@ _HEADER = struct.Struct("<5sI32sQ8sQQ")
 
 
 def _require_nacl():
-    if os.environ.get("TENSORIZER_REQUIRE_LEGACY_ENCRYPTION") == "1":
+    if os.environ.get("TORCHARCHIVE_REQUIRE_LEGACY_ENCRYPTION") == "1":
         __import__("nacl.secret")
     else:
         pytest.importorskip("nacl.secret")
@@ -176,7 +176,7 @@ def test_bad_export_arguments_preserve_destination(
     with pytest.raises(error, match=message):
         export_legacy_archive(archive, destination, **kwargs)
     assert destination.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_export_rejects_source_aliases(archive, tmp_path):
@@ -198,7 +198,7 @@ def test_corrupt_source_cannot_replace_existing_export(archive, tmp_path):
     with pytest.raises(IntegrityError, match="'b' SHA-256"):
         export_legacy_archive(archive, destination)
     assert destination.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_legacy_export_preflights_oversized_metadata(archive, tmp_path):
@@ -215,7 +215,7 @@ def test_legacy_export_preflights_oversized_metadata(archive, tmp_path):
     with pytest.raises(ArchiveError, match="index exceeds"):
         export_legacy_archive(source, destination, tensor_paths=tensor_paths)
     assert destination.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def _symbolic_descriptor(**updates):
@@ -233,7 +233,7 @@ def test_export_only_preserves_symbolic_tensors_on_opt_in(tmp_path):
     source = tmp_path / "indexed"
     destination = tmp_path / "checkpoint"
     metadata = {
-        "__tensorizer_legacy__": {
+        "__torcharchive_legacy__": {
             "wire_version": 5,
             "metadata_only": [_symbolic_descriptor()],
         },
@@ -282,7 +282,7 @@ def test_export_rejects_malformed_reserved_metadata(tmp_path, section):
     source = tmp_path / "indexed"
     destination = tmp_path / "checkpoint"
     with ArchiveWriter(
-        source, state_metadata={"__tensorizer_legacy__": section}
+        source, state_metadata={"__torcharchive_legacy__": section}
     ) as writer:
         writer.add("a", torch.ones(3))
     with pytest.raises(ArchiveError, match="Invalid legacy metadata-only"):
@@ -366,7 +366,7 @@ def test_encrypted_export_requires_authenticated_payload(tmp_path):
 
 
 def test_encrypted_export_checks_header_budget(archive, tmp_path, monkeypatch):
-    from tensorizer import legacy_export
+    from torcharchive import legacy_export
 
     _require_nacl()
     destination = tmp_path / "checkpoint"
@@ -393,7 +393,7 @@ def test_failed_atomic_replace_removes_stage(archive, tmp_path, monkeypatch):
     with pytest.raises(PermissionError, match="replace legacy destination"):
         export_legacy_archive(archive, destination)
     assert destination.read_bytes() == b"previous"
-    assert list(tmp_path.glob(".tensorizer-*")) == []
+    assert list(tmp_path.glob(".torcharchive-*")) == []
 
 
 def test_source_close_failure_precedes_publish(archive, tmp_path, monkeypatch):
@@ -409,4 +409,4 @@ def test_source_close_failure_precedes_publish(archive, tmp_path, monkeypatch):
     with pytest.raises(OSError, match="close legacy export source"):
         export_legacy_archive(archive, destination)
     assert destination.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))

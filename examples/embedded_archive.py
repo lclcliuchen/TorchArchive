@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 import torch
 
-from tensorizer import ArchiveError, ArchiveReader, ArchiveWriter
+from torcharchive import ArchiveError, ArchiveReader, ArchiveWriter
 
 
 def _append(file, model):
@@ -26,7 +26,7 @@ def main():
     model = torch.nn.Linear(8, 4)
     sample = torch.arange(8, dtype=torch.float32) / 8
     previous = model(sample).detach()
-    with TemporaryDirectory(prefix="tensorizer-embedded-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-embedded-") as directory:
         path = Path(directory) / "checkpoints.data"
         with path.open("w+b") as file:
             prefix = b"two CPU checkpoints\n"

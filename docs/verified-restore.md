@@ -30,7 +30,7 @@ target model and archive pinned for the duration of the operation.
 
 ## Check a CPU model and its tied weights
 
-Run this example from a directory where Tensorizer and PyTorch are installed.
+Run this example from a directory where TorchArchive and PyTorch are installed.
 It uses a fixed CPU model, an exact equality check, and a scratch archive.
 
 ```python
@@ -38,7 +38,7 @@ from pathlib import Path
 
 import torch
 
-from tensorizer import ArchiveReader, save_state_dict
+from torcharchive import ArchiveReader, save_state_dict
 
 
 class TiedModel(torch.nn.Module):
@@ -89,11 +89,11 @@ and `repack` read only the selected payloads. A complete verification reads
 every indexed payload.
 
 ```sh
-tensorizer list scratch/tied.tza
-tensorizer verify scratch/tied.tza
-tensorizer verify scratch/tied.tza encoder.weight head.weight
-tensorizer repack scratch/tied.tza scratch/encoder.tza encoder.weight
-tensorizer verify scratch/encoder.tza
+torcharchive list scratch/tied.tza
+torcharchive verify scratch/tied.tza
+torcharchive verify scratch/tied.tza encoder.weight head.weight
+torcharchive repack scratch/tied.tza scratch/encoder.tza encoder.weight
+torcharchive verify scratch/encoder.tza
 ```
 
 ## Exercise an integrity failure before copying values
@@ -106,7 +106,7 @@ digest mismatch.
 ```python
 from pathlib import Path
 
-from tensorizer import ArchiveReader, IntegrityError
+from torcharchive import ArchiveReader, IntegrityError
 
 source = Path("scratch/tied.tza")
 damaged = source.with_name("tied-damaged.tza")
@@ -146,7 +146,7 @@ when estimating total memory and disk use.
 ```python
 from pathlib import Path
 
-from tensorizer import ArchiveReader
+from torcharchive import ArchiveReader
 
 with ArchiveReader(Path("scratch/tied.tza")) as archive:
     for name in archive:
@@ -175,9 +175,9 @@ import os
 
 import torch
 
-from tensorizer import ArchiveReader
+from torcharchive import ArchiveReader
 
-url = os.environ["TENSORIZER_TEST_OBJECT"]
+url = os.environ["TORCHARCHIVE_TEST_OBJECT"]
 with ArchiveReader("scratch/tied.tza") as local:
     expected = local["encoder.weight"]
 with ArchiveReader(url, http=True, timeout=5, max_tensor_bytes=1 << 20) as remote:

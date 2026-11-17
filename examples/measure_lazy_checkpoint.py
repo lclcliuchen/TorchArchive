@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 import torch
 
-from tensorizer import (
+from torcharchive import (
     TorchCheckpointReader,
     extract_torch_checkpoint,
     save_torch_checkpoint,
@@ -98,7 +98,7 @@ def main():
         for tensor in model_state.values()
     )
 
-    with TemporaryDirectory(prefix="tensorizer-http-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-http-") as directory:
         path = Path(directory) / "training.tza"
         save_torch_checkpoint(
             {

@@ -328,7 +328,7 @@ def publish_s3_safetensors(
                     "Safetensors shard exceeds the S3 object size limit"
                 )
             with tempfile.TemporaryFile(
-                mode="w+b", prefix="tensorizer-s3-safetensors-"
+                mode="w+b", prefix="torcharchive-s3-safetensors-"
             ) as staged:
                 _write_checkpoint(
                     staged,
@@ -384,7 +384,7 @@ def publish_s3_safetensors(
         _verify_source(file, source, initial)
         digest = hashlib.sha256(data)
         with tempfile.TemporaryFile(
-            mode="w+b", prefix="tensorizer-s3-safetensors-index-"
+            mode="w+b", prefix="torcharchive-s3-safetensors-index-"
         ) as staged:
             if staged.write(data) != len(data):
                 raise OSError("Short write while staging the Safetensors index")

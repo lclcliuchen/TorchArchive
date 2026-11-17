@@ -61,7 +61,7 @@ class _ReplicaParts:
         self.encrypted = prefix == ENCRYPTED_MAGIC
         if prefix not in (MAGIC, ENCRYPTED_MAGIC):
             raise ArchiveError(
-                "Replica source is not a native Tensorizer archive"
+                "Replica source is not a native TorchArchive archive"
             )
 
     def _next_block(self):
@@ -82,7 +82,7 @@ class _ReplicaParts:
             )
         checksum = hashlib.sha256()
         with tempfile.TemporaryFile(
-            mode="w+b", prefix="tensorizer-replica-part-"
+            mode="w+b", prefix="torcharchive-replica-part-"
         ) as file:
             remaining = length
             while remaining:

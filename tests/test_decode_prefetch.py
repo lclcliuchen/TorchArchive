@@ -4,9 +4,9 @@ import threading
 import pytest
 import torch
 
-from tensorizer import ArchiveError, ArchiveReader, save_state_dict
-from tensorizer._decode_prefetch import visit_decoded_payloads
-from tensorizer._ranges import MAX_RANGE_BYTES
+from torcharchive import ArchiveError, ArchiveReader, save_state_dict
+from torcharchive._decode_prefetch import visit_decoded_payloads
+from torcharchive._ranges import MAX_RANGE_BYTES
 
 _WIDTH = MAX_RANGE_BYTES + 39
 _KEY = bytes(range(32))

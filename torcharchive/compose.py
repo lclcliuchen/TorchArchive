@@ -242,7 +242,7 @@ def compose_archive(
             )
         selected = _plan_inputs(selections)
         with tempfile.NamedTemporaryFile(
-            dir=parent, prefix=".tensorizer-compose-", delete=False
+            dir=parent, prefix=".torcharchive-compose-", delete=False
         ) as placeholder:
             staged = Path(placeholder.name)
         try:

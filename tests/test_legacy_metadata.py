@@ -6,14 +6,14 @@ from pathlib import Path
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
     LegacyArchiveReader,
 )
-from tensorizer.cli import main
-from tensorizer.legacy import migrate_legacy_archive
+from torcharchive.cli import main
+from torcharchive.legacy import migrate_legacy_archive
 
 _UPSTREAM_META = {
     4: "a8c87beecee00828269c2547fcbf4aa4094990cbdfc1eb36bd6331016dee1773",
@@ -93,7 +93,7 @@ def test_migration_stores_header_only_descriptors_and_only_selected_weights(
             reader["dense"], torch.tensor([1.25, -4.5, 9])
         )
         assert reader.state_metadata == {
-            "__tensorizer_legacy__": {
+            "__torcharchive_legacy__": {
                 "wire_version": 5,
                 "metadata_only": [
                     {
@@ -130,7 +130,7 @@ def test_malformed_metadata_digest_prevents_publication(tmp_path):
     with pytest.raises(IntegrityError, match="failed hash verification"):
         migrate_legacy_archive(source, destination, preserve_metadata=True)
     assert destination.read_bytes() == b"keep prior"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_wire_versions_before_metadata_records_still_reject_nonempty_descriptors(
@@ -158,7 +158,7 @@ def test_cli_can_import_only_the_metadata_descriptor(tmp_path):
     )
     with ArchiveReader(destination) as reader:
         assert not list(reader)
-        (descriptor,) = reader.state_metadata["__tensorizer_legacy__"][
+        (descriptor,) = reader.state_metadata["__torcharchive_legacy__"][
             "metadata_only"
         ]
         assert descriptor["name"] == "missing"

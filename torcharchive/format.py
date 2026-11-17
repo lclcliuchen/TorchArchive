@@ -1,4 +1,4 @@
-"""The bounded, versioned index and framing for Tensorizer v2 archives."""
+"""The bounded, versioned index and framing for TorchArchive v2 archives."""
 
 import hashlib
 import json
@@ -238,10 +238,10 @@ def read_index(file, *, max_index_bytes=MAX_INDEX_BYTES):
 
 def _decode_index_footer(footer):
     if len(footer) != FOOTER.size:
-        raise ArchiveError("Truncated Tensorizer v2 footer")
+        raise ArchiveError("Truncated TorchArchive v2 footer")
     magic, offset, length, digest = FOOTER.unpack(footer)
     if magic != INDEX_MAGIC:
-        raise ArchiveError("Invalid Tensorizer v2 footer")
+        raise ArchiveError("Invalid TorchArchive v2 footer")
     if (
         not 0 < length <= MAX_INDEX_BYTES
         or not HEADER.size <= offset <= MAX_OFFSET
@@ -263,18 +263,18 @@ def _read_index_trailer(file, *, max_index_bytes, expected_digest=None):
     size = file.tell()
     if size < HEADER.size + FOOTER.size:
         raise ArchiveError(
-            "Archive is too short for a Tensorizer v2 header and footer"
+            "Archive is too short for a TorchArchive v2 header and footer"
         )
     file.seek(0)
     header = file.read(HEADER.size)
     if len(header) != HEADER.size:
-        raise ArchiveError("Truncated Tensorizer v2 header")
+        raise ArchiveError("Truncated TorchArchive v2 header")
     magic, flags = HEADER.unpack(header)
     if magic == ENCRYPTED_MAGIC:
         raise ArchiveError("Encrypted archive requires an encryption key")
     if magic != MAGIC or flags:
         raise ArchiveError(
-            "Expected a Tensorizer v2 archive with supported flags"
+            "Expected a TorchArchive v2 archive with supported flags"
         )
     file.seek(size - FOOTER.size)
     footer = file.read(FOOTER.size)

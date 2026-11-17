@@ -8,7 +8,7 @@ from time import perf_counter
 
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -24,7 +24,7 @@ def main():
     pointer = destination.data_ptr()
     rollback_budget = 2 * expected.nbytes
 
-    with TemporaryDirectory(prefix="tensorizer-preallocated-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-preallocated-") as directory:
         scratch = Path(directory)
         source = scratch / "weights.tza"
         journal_dir = scratch / "journals"

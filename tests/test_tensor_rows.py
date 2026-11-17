@@ -6,14 +6,14 @@ from collections import OrderedDict
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
     save_state_dict,
 )
-from tensorizer.cli import main
-from tensorizer.rows import TensorRowReader, build_row_index
+from torcharchive.cli import main
+from torcharchive.rows import TensorRowReader, build_row_index
 
 
 def test_row_cli_binds_export_to_the_trusted_index(tmp_path, capsys):
@@ -198,7 +198,7 @@ def test_failed_build_does_not_replace_existing_sidecar(tmp_path):
     with pytest.raises(IntegrityError, match="SHA-256"):
         build_row_index(source, index, page_bytes=4096)
     assert index.read_bytes() == b"previous sidecar"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_rejects_compression_encryption_scalar_and_trailing_index_data(
@@ -228,7 +228,7 @@ def test_rejects_compression_encryption_scalar_and_trailing_index_data(
                 expected_sha256=hashlib.sha256(index.read_bytes()).hexdigest(),
             )
 
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     key = bytes(range(32))
     save_state_dict({"ranked": torch.arange(7)}, encrypted, encryption_key=key)
     with pytest.raises(ArchiveError, match="matching key option"):
@@ -286,7 +286,7 @@ def test_sparse_empty_and_zero_width_selections_preserve_shape(tmp_path):
 def test_sparse_row_cli_keeps_encryption_and_preserves_output_on_corruption(
     tmp_path, capsys
 ):
-    aead = pytest.importorskip("tensorizer._aead")
+    aead = pytest.importorskip("torcharchive._aead")
     source, index, key_file, output = (
         tmp_path / name
         for name in ("source.tze", "rows.tzr", "key", "gathered.tze")
@@ -420,7 +420,7 @@ def test_map_numpy_rows_rejects_an_open_source_revision_change_and_supports_opaq
             source, ns=(original.st_atime_ns, original.st_mtime_ns + 2000000000)
         )
         monkeypatch.setattr(
-            "tensorizer.rows._open_mapping",
+            "torcharchive.rows._open_mapping",
             lambda *args: pytest.fail("a changed source reached the OS mapper"),
         )
         with pytest.raises(IntegrityError, match="source changed"):

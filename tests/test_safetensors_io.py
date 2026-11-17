@@ -7,14 +7,14 @@ from collections import OrderedDict
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     ArchiveWriter,
     IntegrityError,
 )
-from tensorizer.archive import save_state_dict
-from tensorizer.safetensors_io import export_safetensors, import_safetensors
+from torcharchive.archive import save_state_dict
+from torcharchive.safetensors_io import export_safetensors, import_safetensors
 
 _U64 = struct.Struct("<Q")
 _KEY = bytes(range(32))
@@ -178,7 +178,7 @@ def test_metadata_override_and_native_module_policy(source, tmp_path):
     state._metadata = {
         "": {"version": 2},
         "layer": {"version": 1},
-        "__tensorizer_safetensors__": {"version": 1},
+        "__torcharchive_safetensors__": {"version": 1},
     }
     save_state_dict(state, archive)
     export_safetensors(archive, destination)
@@ -197,7 +197,7 @@ def test_metadata_override_and_native_module_policy(source, tmp_path):
     with ArchiveWriter(
         archive,
         state_metadata={
-            "__tensorizer_safetensors__": {
+            "__torcharchive_safetensors__": {
                 "format": "safetensors-string-map-v1"
             },
         },
@@ -304,7 +304,7 @@ def test_malformed_safetensors_is_rejected_before_replacement(
     with pytest.raises(ArchiveError, match=message):
         import_safetensors(source, destination)
     assert destination.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 @pytest.mark.parametrize("direction", ["import", "export"])
@@ -348,7 +348,7 @@ def test_cannot_overwrite_input_or_hard_link(source, tmp_path, direction):
 def test_import_detects_input_change_and_preserves_destination(
     source, tmp_path, monkeypatch, mode
 ):
-    from tensorizer import safetensors_io as module
+    from torcharchive import safetensors_io as module
 
     destination = tmp_path / "destination"
     destination.write_bytes(b"previous")
@@ -380,7 +380,7 @@ def test_import_detects_input_change_and_preserves_destination(
     ):
         import_safetensors(source, destination, chunk_bytes=3)
     assert destination.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_export_rejects_source_corruption_and_late_input_changes(
@@ -411,11 +411,11 @@ def test_export_rejects_source_corruption_and_late_input_changes(
     with pytest.raises(IntegrityError, match="changed during conversion"):
         export_safetensors(indexed, destination)
     assert destination.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_native_key_must_be_explicitly_declassified(source, tmp_path):
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     indexed, output = tmp_path / "indexed", tmp_path / "output"
     import_safetensors(source, indexed, encryption_key=_KEY)
     _check_native(indexed, {"weight": torch.tensor([1.5, 2.25])}, key=_KEY)
@@ -447,7 +447,7 @@ def test_native_key_must_be_explicitly_declassified(source, tmp_path):
 def test_export_rejects_unrepresentable_dtype_and_output_header(
     source, tmp_path, monkeypatch
 ):
-    from tensorizer import safetensors_io as module
+    from torcharchive import safetensors_io as module
 
     indexed, output = tmp_path / "indexed", tmp_path / "output"
     output.write_bytes(b"previous")
@@ -473,7 +473,7 @@ def test_export_requires_explicit_selection_for_symbolic_legacy_state(
 ):
     indexed, output = tmp_path / "indexed", tmp_path / "output"
     metadata = {
-        "__tensorizer_legacy__": {
+        "__torcharchive_legacy__": {
             "wire_version": 5,
             "metadata_only": [
                 {
@@ -536,4 +536,4 @@ def test_failed_publish_removes_stage_and_preserves_destination(
     with pytest.raises(PermissionError, match="publish converted archive"):
         convert(source, output)
     assert output.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))

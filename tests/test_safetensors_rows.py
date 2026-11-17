@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -18,7 +18,7 @@ from tensorizer import (
     safetensors_remote,
     save_state_dict,
 )
-from tensorizer.cli import main
+from torcharchive.cli import main
 from test_s3_shards import _loopback
 from test_safetensors_publish import INDEX, INDEX_PATH, OBJECT_ROOT
 from test_safetensors_remote import INDEX_NAME, _Object
@@ -362,7 +362,7 @@ def test_catalog_substitution_and_corrupt_late_block_preserve_prior_output(
         with pytest.raises(IntegrityError, match="row block 2"):
             rows.export_numpy_array(numpy_output, _NAME, 500, 520)
         assert numpy_output.read_bytes() == b"incumbent NumPy file"
-        assert not list(tmp_path.glob(".tensorizer-*"))
+        assert not list(tmp_path.glob(".torcharchive-*"))
         with pytest.raises(IntegrityError, match="SHA-256"):
             build_safetensors_row_catalog(
                 reader, catalog, names=[_NAME], block_bytes=_BLOCK
@@ -513,7 +513,7 @@ def test_sparse_numpy_rows_refill_the_original_buffer_after_failed_block(
             with pytest.raises(IntegrityError, match="row block 2"):
                 rows.export_numpy_rows(output, _NAME, indices)
             assert output.read_bytes() == prior
-            assert not list(tmp_path.glob(".tensorizer-*"))
+            assert not list(tmp_path.glob(".torcharchive-*"))
         finally:
             with server.lock:
                 selected.versions[version] = (etag, original)
@@ -530,7 +530,7 @@ def test_sparse_numpy_rows_refill_the_original_buffer_after_failed_block(
 def test_http_row_catalog_accepts_verified_local_header_fingerprints(
     publication, tmp_path, storage_server, capsys
 ):
-    from tensorizer import fingerprint_safetensors_index
+    from torcharchive import fingerprint_safetensors_index
 
     server, _, _, _, reference, _, wire = publication
     raw_index = server.object(INDEX_PATH).data
@@ -648,7 +648,7 @@ def test_http_row_catalog_accepts_verified_local_header_fingerprints(
 def test_local_safetensors_catalog_matches_remote_and_rejects_payload_tampering(
     publication, tmp_path, monkeypatch, capsys
 ):
-    from tensorizer import (
+    from torcharchive import (
         build_local_safetensors_row_catalog,
         fingerprint_safetensors_index,
         safetensors_rows,
@@ -742,7 +742,7 @@ def test_local_safetensors_catalog_matches_remote_and_rejects_payload_tampering(
             **pins,
         )
     assert local_catalog.read_bytes() == remote_catalog.read_bytes()
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
     local_member.write_bytes(wire)
     replacement = tmp_path / "new-inode.safetensors"
@@ -765,4 +765,4 @@ def test_local_safetensors_catalog_matches_remote_and_rejects_payload_tampering(
             **pins,
         )
     assert local_catalog.read_bytes() == remote_catalog.read_bytes()
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))

@@ -189,7 +189,7 @@ def _publish_shard(
     with (
         file,
         tempfile.TemporaryFile(
-            mode="w+b", prefix="tensorizer-s3-shard-"
+            mode="w+b", prefix="torcharchive-s3-shard-"
         ) as staged,
     ):
         if metadata.st_size != shard.size:
@@ -246,7 +246,7 @@ def publish_s3_shards(
     manifest = Path(manifest)
     _cancel_if_requested(cancel)
     with tempfile.TemporaryFile(
-        mode="w+b", prefix="tensorizer-s3-manifest-"
+        mode="w+b", prefix="torcharchive-s3-manifest-"
     ) as staged:
         size, digest, directory, shards = _stage_manifest(
             manifest, staged, encryption_key, cancel

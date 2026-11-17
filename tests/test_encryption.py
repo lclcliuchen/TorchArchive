@@ -6,7 +6,7 @@ import stat
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     ArchiveWriter,
@@ -15,11 +15,11 @@ from tensorizer import (
     repack_archive,
     save_state_dict,
 )
-from tensorizer.cli import main
-from tensorizer.format import ENCRYPTED_MAGIC, HEADER, MAGIC
+from torcharchive.cli import main
+from torcharchive.format import ENCRYPTED_MAGIC, HEADER, MAGIC
 
 pytest.importorskip("cryptography")
-frame = importlib.import_module("tensorizer._aead")
+frame = importlib.import_module("torcharchive._aead")
 KEY = bytes(range(32))
 OTHER_KEY = bytes(reversed(range(32)))
 
@@ -66,12 +66,12 @@ def test_empty_archive_and_encrypted_staging(tmp_path):
     tensor = torch.frombuffer(data, dtype=torch.uint8)
     with ArchiveWriter(path, encryption_key=KEY) as writer:
         writer.add("private staging label", tensor)
-        (staging,) = tmp_path.glob(".tensorizer-*")
+        (staging,) = tmp_path.glob(".torcharchive-*")
         staged = staging.read_bytes()
         assert len(staged) > frame.HEADER.size + frame.BLOCK_BYTES
         assert staged.startswith(ENCRYPTED_MAGIC) and marker not in staged
         assert not path.exists()
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
     torch.testing.assert_close(
         load_state_dict(path, encryption_key=KEY)["private staging label"],
         tensor,
@@ -89,7 +89,7 @@ def test_encrypted_framing_matches_the_documented_wire_format(tmp_path):
                 algorithm=hashes.SHA256(),
                 length=32,
                 salt=salt,
-                info=b"tensorizer/tze1/aes256-gcm/" + label,
+                info=b"torcharchive/tze1/aes256-gcm/" + label,
             ).derive(KEY)
         )
 
@@ -143,7 +143,7 @@ def test_missing_wrong_and_invalid_keys_fail_without_plaintext_fallback(
     ):
         ArchiveReader(encrypted, encryption_key=OTHER_KEY)
     with pytest.raises(
-        ArchiveError, match="Expected an encrypted Tensorizer archive"
+        ArchiveError, match="Expected an encrypted TorchArchive archive"
     ):
         ArchiveReader(plain, encryption_key=KEY)
     for malformed in (b"", b"password", "this is a string", bytes(33)):
@@ -152,7 +152,7 @@ def test_missing_wrong_and_invalid_keys_fail_without_plaintext_fallback(
         with pytest.raises(ValueError, match="32 raw bytes"):
             save_state_dict(state, encrypted, encryption_key=malformed)
     assert encrypted.read_bytes() == before
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 @pytest.mark.parametrize(
@@ -220,7 +220,7 @@ def test_payload_records_follow_position_and_archive_even_without_sha256(
     with pytest.raises(IntegrityError, match="block authentication failed"):
         repack_archive(path, destination, source_encryption_key=KEY)
     assert destination.read_bytes() == b"previous output"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_encrypted_size_limit_preserves_previous_destination(
@@ -234,7 +234,7 @@ def test_encrypted_size_limit_preserves_previous_destination(
             {"x": torch.ones(1024, dtype=torch.uint8)}, path, encryption_key=KEY
         )
     assert path.read_bytes() == b"previous output"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_reader_reopens_key_groups_on_random_reads(tmp_path, monkeypatch):

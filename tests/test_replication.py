@@ -6,7 +6,7 @@ from contextlib import closing, nullcontext
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     ArchiveReplicationCancelled,
@@ -17,7 +17,7 @@ from tensorizer import (
     replication,
     save_state_dict,
 )
-from tensorizer.cli import main
+from torcharchive.cli import main
 from test_remote_shards import _endpoint
 
 pytestmark = pytest.mark.skipif(
@@ -688,7 +688,7 @@ def test_replica_plan_does_not_report_progress_from_a_changing_file(
 def test_replica_reuses_relocated_blocks_from_a_trusted_previous_manifest(
     tmp_path, damaged_prior
 ):
-    from tensorizer.format import HEADER
+    from torcharchive.format import HEADER
 
     old, current, previous_manifest, manifest = (
         tmp_path / name
@@ -778,7 +778,7 @@ def test_relocated_replica_rejects_untrusted_prior_catalog_before_staging(
 def test_replica_cli_plan_matches_copy_with_a_previous_manifest(
     tmp_path, capsys
 ):
-    from tensorizer.format import HEADER
+    from torcharchive.format import HEADER
 
     source, output, previous, current = (
         tmp_path / name
@@ -819,7 +819,7 @@ def test_http_replica_retries_interrupted_range_on_same_snapshot(
 ):
     from contextlib import contextmanager
 
-    from tensorizer._ranges import MAX_RANGE_BYTES
+    from torcharchive._ranges import MAX_RANGE_BYTES
     from test_http import endpoint
 
     source, catalog, destination = (
@@ -881,7 +881,7 @@ def test_replica_retries_short_s3_body_on_the_recorded_version(
     boto3 = pytest.importorskip("boto3")
     from botocore.config import Config
 
-    from tensorizer._ranges import MAX_RANGE_BYTES
+    from torcharchive._ranges import MAX_RANGE_BYTES
 
     source = tmp_path / "current.tza"
     catalog = tmp_path / "manifest"

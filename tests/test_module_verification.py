@@ -3,7 +3,7 @@ from collections import OrderedDict
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     DeltaArchiveReader,
@@ -61,7 +61,7 @@ def _damage(path, name):
 def test_verifies_selected_strided_tied_state_in_bounded_blocks(
     tmp_path, monkeypatch
 ):
-    from tensorizer import archive, module_verification
+    from torcharchive import archive, module_verification
 
     path, model = tmp_path / "model.tza", _Model()
     _checkpoint(path, model)

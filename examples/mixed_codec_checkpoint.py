@@ -8,7 +8,7 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     ArchiveWriter,
     export_archive_index,
@@ -44,7 +44,7 @@ def main():
     weights = torch.randn(2048, 128)
     history = torch.zeros_like(weights)
     history[-16:].fill_(1)
-    with TemporaryDirectory(prefix="tensorizer-mixed-codecs-") as scratch:
+    with TemporaryDirectory(prefix="torcharchive-mixed-codecs-") as scratch:
         root = Path(scratch)
         source = root / "source.tza"
         all_raw = root / "raw.tza"

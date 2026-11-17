@@ -7,16 +7,16 @@ from pathlib import Path
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
     LegacyArchiveReader,
 )
-from tensorizer.cli import main
-from tensorizer.legacy import migrate_legacy_archive
+from torcharchive.cli import main
+from torcharchive.legacy import migrate_legacy_archive
 
-if os.getenv("TENSORIZER_REQUIRE_LEGACY_ENCRYPTION") == "1":
+if os.getenv("TORCHARCHIVE_REQUIRE_LEGACY_ENCRYPTION") == "1":
     from nacl.secret import SecretBox
 else:
     SecretBox = pytest.importorskip("nacl.secret").SecretBox
@@ -121,7 +121,7 @@ def test_wrong_missing_and_invalid_source_keys_never_replace_destination(
                 legacy_v3, destination, source_encryption_key=key
             )
         assert destination.read_bytes() == b"keep previous archive"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def _first_crypto_offset(raw, header=None):
@@ -171,7 +171,7 @@ def test_malformed_encryption_tables_fail_before_publishing(
             legacy_v3, output, source_encryption_key=_FIXTURE_KEY
         )
     assert not output.exists(), field
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_late_ciphertext_and_unkeyed_digest_damage_abort_migration(
@@ -194,7 +194,7 @@ def test_late_ciphertext_and_unkeyed_digest_damage_abort_migration(
                 legacy_v3, output, source_encryption_key=_FIXTURE_KEY
             )
         assert output.read_bytes() == b"prior"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def _two_block_checkpoint(payload):
@@ -485,7 +485,7 @@ def test_password_migration_requires_explicit_output_and_rejects_bad_password(
             plaintext_output=True,
         )
     assert output.read_bytes() == b"retained"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
     with pytest.raises(ArchiveError, match="exact source key"):
         LegacyArchiveReader(legacy_v3, password=_FIXTURE_PASSWORD)
     with pytest.raises(ValueError, match="source key or password"):
@@ -527,7 +527,7 @@ def test_cli_legacy_password_file_reads_utf8_and_newline_verbatim(
 def test_pinned_sequential_message_authentication_limit_and_stream_slices(
     sequential_source, monkeypatch
 ):
-    import tensorizer.legacy as legacy
+    import torcharchive.legacy as legacy
 
     original = legacy._read_exact
     payload_reads = []
@@ -597,11 +597,11 @@ def test_sequential_corruption_cannot_replace_output(
             sequential_source, output, source_encryption_key=_FIXTURE_KEY
         )
     assert output.read_bytes() == b"keep prior"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_sequential_rejects_a_second_encryption_method():
-    from tensorizer._legacy_encryption import read_authentication_table
+    from torcharchive._legacy_encryption import read_authentication_table
 
     # Each record advertises a distinct encryption method.
     raw = struct.pack("<HQHQH", 2, 2, 2, 2, 3)
@@ -664,7 +664,7 @@ def test_sequential_v5_password_preserves_absent_weights_in_encrypted_output(
             reader["dense"], torch.tensor([1.25, -4.5, 9])
         )
         assert reader["wide_empty"].shape == (1 << 32, 0)
-        record = reader.state_metadata["__tensorizer_legacy__"]
+        record = reader.state_metadata["__torcharchive_legacy__"]
         assert record["wire_version"] == 5
         (descriptor,) = record["metadata_only"]
         assert (

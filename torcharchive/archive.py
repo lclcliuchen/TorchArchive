@@ -1,4 +1,4 @@
-"""Tensorizer v2 archive ownership, streaming payload I/O, and PyTorch conversion."""
+"""TorchArchive v2 archive ownership, streaming payload I/O, and PyTorch conversion."""
 
 import contextlib
 import copy
@@ -85,7 +85,7 @@ def _encrypted_archive():
         if error.name != "cryptography":
             raise
         raise ArchiveError(
-            "Encrypted archives require the tensorizer[encryption] extra"
+            "Encrypted archives require the torcharchive[encryption] extra"
         ) from None
     return _aead
 
@@ -143,7 +143,7 @@ class _AtomicFile:
     def __init__(self, path):
         self.path = Path(path)
         self.file = tempfile.NamedTemporaryFile(
-            prefix=".tensorizer-",
+            prefix=".torcharchive-",
             dir=self.path.parent,
             mode="w+b",
             delete=False,
@@ -229,7 +229,7 @@ def _checked_tensor_chunks(info, chunks, *, verify=True):
 
 def _write(file, data):
     if file.write(data) != len(data):
-        raise OSError("Short write while saving Tensorizer archive")
+        raise OSError("Short write while saving TorchArchive archive")
 
 
 def _spool_archive_stream(source, destination, limit, length, expected_digest):
@@ -938,7 +938,7 @@ class ArchiveWriter:
                     encode,
                     write,
                     workers,
-                    thread_prefix="tensorizer-encode",
+                    thread_prefix="torcharchive-encode",
                 )
             else:
                 for name, tensor in tensors:

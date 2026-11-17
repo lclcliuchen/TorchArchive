@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     DeltaArchiveReader,
@@ -18,8 +18,8 @@ from tensorizer import (
     save_state_dict,
     split_archive,
 )
-from tensorizer._cuda_staging import _CudaStaging, _TorchCudaCopies
-from tensorizer._ranges import MAX_RANGE_BYTES
+from torcharchive._cuda_staging import _CudaStaging, _TorchCudaCopies
+from torcharchive._ranges import MAX_RANGE_BYTES
 
 _KEY = bytes(range(32))
 _PAYLOAD_SIZE = 2 * MAX_RANGE_BYTES + 127

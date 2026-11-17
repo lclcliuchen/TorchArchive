@@ -7,7 +7,7 @@ from urllib.parse import quote
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     DeltaArchiveReader,
@@ -17,12 +17,12 @@ from tensorizer import (
     extract_delta,
     save_state_dict,
 )
-from tensorizer._http import HTTPRangeFile
-from tensorizer._s3 import S3RangeFile
-from tensorizer.archive import CHUNK_BYTES
-from tensorizer.cli import main
-from tensorizer.delta import _MARKER
-from tensorizer.format import ENCRYPTED_MAGIC
+from torcharchive._http import HTTPRangeFile
+from torcharchive._s3 import S3RangeFile
+from torcharchive.archive import CHUNK_BYTES
+from torcharchive.cli import main
+from torcharchive.delta import _MARKER
+from torcharchive.format import ENCRYPTED_MAGIC
 from test_remote_shards import _endpoint
 
 _OLD_KEY = bytes(range(32))
@@ -227,7 +227,7 @@ def test_module_hydration_rolls_back_on_corrupt_selected_delta(tmp_path):
     with pytest.raises(IntegrityError, match="'change' SHA-256"):
         extract_delta(base, delta, output, names=("same", "change"))
     assert output.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 @pytest.mark.parametrize("which", ["base", "delta"])
@@ -320,11 +320,11 @@ def test_interrupted_selective_export_leaves_previous_output(
     with pytest.raises(KeyboardInterrupt):
         extract_delta(base, delta, output, names=("same", "change"))
     assert output.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_distinct_encrypted_sources_require_explicit_output_key(tmp_path):
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     base, target, delta, output = (
         tmp_path / name for name in ("base", "target", "delta", "output")
     )
@@ -394,7 +394,7 @@ def _download(location, path, client):
 def test_remote_selection_compared_with_download_apply_and_read(
     tmp_path, transport
 ):
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     s3 = transport == "s3"
     if s3:
         boto3 = pytest.importorskip("boto3")
@@ -453,7 +453,7 @@ def test_remote_selection_compared_with_download_apply_and_read(
 
 
 def test_cli_selects_latest_values_and_retains_encryption(tmp_path):
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     base, delta, _, target = _checkpoint(tmp_path / "inputs", encrypted=True)
     output = tmp_path / "output"
     key = tmp_path / "synthetic.key"
@@ -488,7 +488,7 @@ def test_cli_selects_latest_values_and_retains_encryption(tmp_path):
 def test_remote_revision_failure_during_module_hydration_preserves_state(
     tmp_path,
 ):
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     base, delta, _, target = _checkpoint(
         tmp_path / "inputs", encrypted=True, large=True
     )
@@ -520,7 +520,7 @@ def test_remote_revision_failure_during_module_hydration_preserves_state(
 def test_reshard_delta_overlay_streams_changed_and_inherited_values(
     tmp_path, compression
 ):
-    from tensorizer.shards import ShardedArchiveReader, split_archive
+    from torcharchive.shards import ShardedArchiveReader, split_archive
 
     metadata = {"": {"version": 2}}
     base, delta, _, target = _checkpoint(tmp_path / "inputs", metadata=metadata)

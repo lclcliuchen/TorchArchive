@@ -16,8 +16,8 @@ jobs:
       OPENBLAS_NUM_THREADS: 1
       MKL_NUM_THREADS: 1
       CUDA_VISIBLE_DEVICES: ""
-      TENSORIZER_REQUIRE_REDIS: "1"
-      TENSORIZER_REQUIRE_LEGACY_ENCRYPTION: "1"
+      TORCHARCHIVE_REQUIRE_REDIS: "1"
+      TORCHARCHIVE_REQUIRE_LEGACY_ENCRYPTION: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -26,14 +26,14 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Build the source distribution and wheel
-        run: uv build --out-dir "$RUNNER_TEMP/tensorizer-dist"
+        run: uv build --out-dir "$RUNNER_TEMP/torcharchive-dist"
       - name: Install the wheel and CPU test dependencies
         run: |
           uv venv --python "${{ matrix.python-version }}"
           uv pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.0'
-          wheels=("$RUNNER_TEMP"/tensorizer-dist/*.whl)
+          wheels=("$RUNNER_TEMP"/torcharchive-dist/*.whl)
           uv pip install "${wheels[0]}[test,encryption,s3,redis,legacy-encryption]" ruff==0.16.9 black==24.3.0 isort==5.13.2
-          .venv/bin/python -I -m tensorizer --help
+          .venv/bin/python -I -m torcharchive --help
       - name: Install Redis for isolated transport tests
         run: |
           if ! command -v redis-server; then
@@ -43,11 +43,11 @@ jobs:
       - name: Lint archive and tests
         run: |
           .venv/bin/ruff check --isolated --select E4,E7,E9,F,EXE
-          .venv/bin/black --preview --line-length 80 --target-version py310 --check tensorizer tests
-          .venv/bin/isort --profile black --line-length 80 --src tensorizer --src tests --check-only tensorizer tests
+          .venv/bin/black --preview --line-length 80 --target-version py310 --check torcharchive tests
+          .venv/bin/isort --profile black --line-length 80 --src torcharchive --src tests --check-only torcharchive tests
       - name: Test the installed archive package
         run: |
-          suite=$(mktemp -d "$RUNNER_TEMP/tensorizer-tests.XXXXXX")
+          suite=$(mktemp -d "$RUNNER_TEMP/torcharchive-tests.XXXXXX")
           cp -R tests pyproject.toml "$suite"
           cd "$suite"
           "$GITHUB_WORKSPACE/.venv/bin/python" -m pytest -q

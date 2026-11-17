@@ -5,14 +5,14 @@ import numpy as np
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     ArchiveWriter,
     IntegrityError,
     numpy_io,
 )
-from tensorizer.archive import CHUNK_BYTES
+from torcharchive.archive import CHUNK_BYTES
 
 
 def test_numpy_writer_streams_a_big_endian_strided_mapped_view(

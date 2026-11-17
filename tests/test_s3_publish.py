@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -26,9 +26,9 @@ from tensorizer import (
     replicate_archive_to_s3,
     save_state_dict,
 )
-from tensorizer._ranges import MAX_RANGE_BYTES
-from tensorizer._s3_publish import _FileSlice
-from tensorizer.cli import main
+from torcharchive._ranges import MAX_RANGE_BYTES
+from torcharchive._s3_publish import _FileSlice
+from torcharchive.cli import main
 from test_remote_shards import _endpoint as _read_endpoint
 
 boto3 = pytest.importorskip("boto3")
@@ -312,7 +312,7 @@ def test_single_put_preserves_exact_archive_and_reads_the_acknowledged_version(
     server.switch_current_after_commit = True
     key = None
     if encrypt:
-        pytest.importorskip("tensorizer._aead")
+        pytest.importorskip("torcharchive._aead")
         key = bytes(range(32))
     path = tmp_path / "weight.tza"
     weight = torch.arange(35, dtype=torch.float32).reshape(5, 7)
@@ -562,7 +562,7 @@ def test_fifo_is_rejected_without_waiting_for_a_writer(tmp_path):
             "-c",
             """
 import sys
-from tensorizer import ArchiveError, publish_s3_archive
+from torcharchive import ArchiveError, publish_s3_archive
 
 try:
     publish_s3_archive(sys.argv[1], 's3://synthetic-models/archive.tza')

@@ -3,7 +3,7 @@ import io
 import pytest
 import torch
 
-from tensorizer import ArchiveError, ArchiveReader, ArchiveWriter
+from torcharchive import ArchiveError, ArchiveReader, ArchiveWriter
 
 
 def test_append_two_independent_archives_and_read_their_relative_offsets(
@@ -154,10 +154,10 @@ def test_forward_writer_handles_short_writes_without_a_seek_or_temporary_file(
 
     with monkeypatch.context() as patch:
         patch.setattr(
-            "tensorizer.archive.tempfile.NamedTemporaryFile", reject_temporary
+            "torcharchive.archive.tempfile.NamedTemporaryFile", reject_temporary
         )
         patch.setattr(
-            "tensorizer.archive.tempfile.TemporaryFile", reject_temporary
+            "torcharchive.archive.tempfile.TemporaryFile", reject_temporary
         )
         with ArchiveWriter.to_stream(
             sink, compression=codec, state_metadata=metadata
@@ -194,7 +194,7 @@ def test_forward_writer_can_commit_an_encrypted_archive():
 
 
 def test_forward_writer_does_not_emit_a_footer_after_bad_source_or_sink():
-    from tensorizer import IntegrityError
+    from torcharchive import IntegrityError
 
     sink = _WriteOnly()
     with pytest.raises(IntegrityError, match="SHA-256"):
@@ -224,7 +224,7 @@ def test_forward_writer_does_not_emit_a_footer_after_bad_source_or_sink():
 def test_save_state_dict_to_stream_retains_module_metadata_and_encoding_order(
     tmp_path,
 ):
-    from tensorizer import save_state_dict, save_state_dict_to_stream
+    from torcharchive import save_state_dict, save_state_dict_to_stream
 
     torch.manual_seed(11)
     model = torch.nn.Sequential(

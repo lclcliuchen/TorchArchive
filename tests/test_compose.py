@@ -4,7 +4,7 @@ from contextlib import contextmanager
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     IntegrityError,
     ShardedArchiveReader,
@@ -129,7 +129,7 @@ def test_composition_rejects_bad_plans_before_reading_payloads(
         with pytest.raises(ValueError, match=message):
             compose_archive(destination, {"base": base}, selections)
     assert output.read_bytes() == b"prior"
-    assert not list(tmp_path.glob(".tensorizer-compose-*"))
+    assert not list(tmp_path.glob(".torcharchive-compose-*"))
 
 
 def test_late_source_corruption_keeps_previous_composition(tmp_path):
@@ -153,13 +153,13 @@ def test_late_source_corruption_keeps_previous_composition(tmp_path):
                 ],
             )
     assert output.read_bytes() == b"prior"
-    assert not list(tmp_path.glob(".tensorizer-compose-*"))
+    assert not list(tmp_path.glob(".torcharchive-compose-*"))
 
 
 def test_composition_reads_back_output_before_publication(
     tmp_path, monkeypatch
 ):
-    from tensorizer import compose
+    from torcharchive import compose
 
     _, first, _, _ = _fixtures(tmp_path)
     output = tmp_path / "model.tza"
@@ -185,7 +185,7 @@ def test_composition_reads_back_output_before_publication(
             [TensorSelection("base", "old.weight", "weight")],
         )
     assert output.read_bytes() == b"prior"
-    assert not list(tmp_path.glob(".tensorizer-compose-*"))
+    assert not list(tmp_path.glob(".torcharchive-compose-*"))
 
 
 def test_encrypted_composition_needs_deliberate_output_policy(tmp_path):

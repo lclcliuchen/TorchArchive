@@ -1534,7 +1534,7 @@ def _delta_options(parser, source, *, source_type=Path):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--version", action="version", version=f"tensorizer {__version__}"
+        "--version", action="version", version=f"torcharchive {__version__}"
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -1678,7 +1678,7 @@ def main(argv=None):
     s3_replica.set_defaults(run=_replicate_archive_to_s3)
 
     legacy = commands.add_parser(
-        "import-legacy", help="migrate an upstream Tensorizer 2.x checkpoint"
+        "import-legacy", help="migrate a TorchArchive 2.x checkpoint"
     )
     legacy.add_argument("source")
     legacy.add_argument("destination", type=Path)
@@ -1731,7 +1731,7 @@ def main(argv=None):
     legacy.set_defaults(run=_import_legacy)
 
     legacy_export = commands.add_parser(
-        "export-legacy", help="write a Tensorizer wire v5 checkpoint"
+        "export-legacy", help="write a TorchArchive wire v5 checkpoint"
     )
     _archive_input(legacy_export, "source")
     legacy_export.add_argument("destination", type=Path)
@@ -2252,7 +2252,7 @@ def main(argv=None):
     )
     torch_export = commands.add_parser(
         "export-torch-checkpoint",
-        help="export nested Tensorizer state as a torch.save ZIP",
+        help="export nested TorchArchive state as a torch.save ZIP",
     )
     torch_import.add_argument("source", type=Path)
     _key_option(torch_import)
@@ -2415,4 +2415,4 @@ def main(argv=None):
         RuntimeError,
         pickle.UnpicklingError,
     ) as error:
-        parser.exit(1, f"tensorizer: {error}\n")
+        parser.exit(1, f"torcharchive: {error}\n")

@@ -10,10 +10,10 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import torch
 
-from tensorizer import ArchiveError, ArchiveReader, IntegrityError
-from tensorizer.archive import CHUNK_BYTES, save_state_dict
-from tensorizer.remote_shards import RemoteShardedArchiveReader
-from tensorizer.shards import ShardedArchiveReader, split_archive
+from torcharchive import ArchiveError, ArchiveReader, IntegrityError
+from torcharchive.archive import CHUNK_BYTES, save_state_dict
+from torcharchive.remote_shards import RemoteShardedArchiveReader
+from torcharchive.shards import ShardedArchiveReader, split_archive
 
 _KEY = bytes(range(32))
 _WIDTH = CHUNK_BYTES + 77
@@ -276,7 +276,7 @@ def test_failed_remote_shard_leaves_module_unchanged_and_retry_succeeds(
 def test_encrypted_remote_hydration_checks_key_and_materializes_only_selected(
     tmp_path,
 ):
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     manifest, files, expected = _fixture(tmp_path, _KEY)
     with _endpoint(manifest, files) as (origin, paths, _, _, requests):
         url = origin + paths[0]
@@ -353,7 +353,7 @@ def test_remote_size_and_inner_index_agree_with_manifest(tmp_path):
 
 
 def test_bounded_nested_streams_and_spool_cleanup(tmp_path, monkeypatch):
-    from tensorizer import remote_shards
+    from torcharchive import remote_shards
 
     manifest, files, values = _fixture(tmp_path)
     stage = remote_shards.tempfile.TemporaryFile
@@ -390,7 +390,7 @@ def test_s3_uses_manifest_and_independently_discovered_shard_versions(
     boto3 = pytest.importorskip("boto3")
     from botocore.config import Config
 
-    from tensorizer import remote_shards
+    from torcharchive import remote_shards
 
     manifest, files, expected = _fixture(tmp_path)
     with _endpoint(manifest, files, s3=True) as (
@@ -465,7 +465,7 @@ def test_verify_shards_cli_uses_only_requested_remote_shard(tmp_path, retry):
             [
                 sys.executable,
                 "-m",
-                "tensorizer",
+                "torcharchive",
                 "verify-shards",
                 origin + paths[0],
                 "right",
@@ -551,7 +551,7 @@ def test_invalid_configuration_rejected_without_requests(url, kwargs, message):
 def test_split_cli_streams_only_selected_remote_shard(
     tmp_path, retry, compression
 ):
-    from tensorizer.cli import main
+    from torcharchive.cli import main
 
     original, files, values = _fixture(tmp_path)
     destination = tmp_path / "reshard.tzm"

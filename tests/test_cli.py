@@ -6,13 +6,13 @@ from pathlib import Path
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     LegacyArchiveReader,
     ShardedArchiveReader,
     save_state_dict,
 )
-from tensorizer.cli import main
+from torcharchive.cli import main
 
 
 def test_command_line_pack_inspect_verify_and_unpack(tmp_path, capsys):
@@ -120,13 +120,13 @@ def test_cli_repack_selects_and_transcodes(tmp_path):
 
 def test_module_command_entrypoint():
     result = subprocess.run(
-        [sys.executable, "-m", "tensorizer", "--version"],
+        [sys.executable, "-m", "torcharchive", "--version"],
         cwd=Path(__file__).resolve().parents[1],
         check=True,
         capture_output=True,
         text=True,
     )
-    assert result.stdout.strip() == "tensorizer 3.0.0a1"
+    assert result.stdout.strip() == "torcharchive 3.0.0a1"
 
 
 def test_cli_exports_legacy_and_verifies_sharded_archive(tmp_path, capsys):

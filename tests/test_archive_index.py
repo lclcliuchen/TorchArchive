@@ -3,21 +3,21 @@ import hashlib
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
     export_archive_index,
     save_state_dict,
 )
-from tensorizer.format import FOOTER, HEADER
+from torcharchive.format import FOOTER, HEADER
 
 
 @pytest.mark.parametrize("codec", ["raw", "zlib"])
 def test_index_export_copies_exact_checked_native_trailer_without_reading_payload(
     tmp_path, monkeypatch, codec
 ):
-    from tensorizer import archive_index
+    from torcharchive import archive_index
 
     checkpoint, exported = tmp_path / "source.tza", tmp_path / "known.index"
     save_state_dict(
@@ -100,7 +100,7 @@ def test_pinned_index_repacks_a_forward_frame_without_input_spool(
     import os
     from threading import Thread
 
-    from tensorizer import ArchiveWriter, repack_archive, repack_archive_stream
+    from torcharchive import ArchiveWriter, repack_archive, repack_archive_stream
 
     source, snapshot, destination, control = (
         tmp_path / name
@@ -148,7 +148,7 @@ def test_pinned_index_repacks_a_forward_frame_without_input_spool(
             assert not pipe.seekable()
             with monkeypatch.context() as patch:
                 patch.setattr(
-                    "tensorizer.archive.tempfile.TemporaryFile",
+                    "torcharchive.archive.tempfile.TemporaryFile",
                     unexpected_spool,
                 )
                 result = repack_archive_stream(
@@ -180,7 +180,7 @@ def test_forward_repack_preflights_the_snapshot_and_preserves_output_on_bad_wire
 ):
     import io
 
-    from tensorizer import repack_archive_stream
+    from torcharchive import repack_archive_stream
 
     source, snapshot, target = (
         tmp_path / name
@@ -260,7 +260,7 @@ def test_repack_checked_native_stream_to_a_write_only_sink_without_temporary_fil
 ):
     import io
 
-    from tensorizer import repack_archive_stream
+    from torcharchive import repack_archive_stream
 
     native, snapshot = tmp_path / "source.tza", tmp_path / "index.bin"
     state = {
@@ -288,10 +288,10 @@ def test_repack_checked_native_stream_to_a_write_only_sink_without_temporary_fil
     source = io.BytesIO(payload + next_record)
     with monkeypatch.context() as patch:
         patch.setattr(
-            "tensorizer.archive.tempfile.TemporaryFile", reject_temporary
+            "torcharchive.archive.tempfile.TemporaryFile", reject_temporary
         )
         patch.setattr(
-            "tensorizer.archive.tempfile.NamedTemporaryFile", reject_temporary
+            "torcharchive.archive.tempfile.NamedTemporaryFile", reject_temporary
         )
         assert (
             repack_archive_stream(
@@ -331,7 +331,7 @@ def test_repack_checked_native_stream_to_a_write_only_sink_without_temporary_fil
 def test_forward_repack_checks_input_and_index_file_aliases_in_stream_outputs(
     tmp_path,
 ):
-    from tensorizer import repack_archive_stream
+    from torcharchive import repack_archive_stream
 
     path, snapshot = tmp_path / "archive.tza", tmp_path / "archive.index"
     save_state_dict({"small": torch.ones(16)}, path)
@@ -351,7 +351,7 @@ def test_verify_selected_forward_frame_checks_payloads_and_keeps_the_framing_bou
 ):
     import io
 
-    from tensorizer import verify_archive_stream
+    from torcharchive import verify_archive_stream
 
     path, snapshot = tmp_path / "model.tza", tmp_path / "model.index"
     save_state_dict({"part": torch.arange(17), "skip": torch.ones(127)}, path)
@@ -364,10 +364,10 @@ def test_verify_selected_forward_frame_checks_payloads_and_keeps_the_framing_bou
         pytest.fail("archive verification started an input or output spool")
 
     monkeypatch.setattr(
-        "tensorizer.archive.tempfile.TemporaryFile", unexpected_scratch
+        "torcharchive.archive.tempfile.TemporaryFile", unexpected_scratch
     )
     monkeypatch.setattr(
-        "tensorizer.archive.tempfile.NamedTemporaryFile", unexpected_scratch
+        "torcharchive.archive.tempfile.NamedTemporaryFile", unexpected_scratch
     )
     result = verify_archive_stream(
         readable,
@@ -403,7 +403,7 @@ def test_native_stream_exports_safetensors_directly_without_spooling(
     import io
 
     safe = pytest.importorskip("safetensors.torch")
-    from tensorizer import export_safetensors_from_archive_stream
+    from torcharchive import export_safetensors_from_archive_stream
 
     native, snapshot = tmp_path / "native.tza", tmp_path / "known.index"
     values = {
@@ -421,9 +421,9 @@ def test_native_stream_exports_safetensors_directly_without_spooling(
         pytest.fail("forward Safetensors stream staged either frame")
 
     with monkeypatch.context() as patch:
-        patch.setattr("tensorizer.archive.tempfile.TemporaryFile", reject_spool)
+        patch.setattr("torcharchive.archive.tempfile.TemporaryFile", reject_spool)
         patch.setattr(
-            "tensorizer.archive.tempfile.NamedTemporaryFile", reject_spool
+            "torcharchive.archive.tempfile.NamedTemporaryFile", reject_spool
         )
         size = export_safetensors_from_archive_stream(
             stream,
@@ -450,7 +450,7 @@ def test_forward_safetensors_holds_last_block_until_native_trailer_checks(
 
     official = pytest.importorskip("safetensors.torch")
     safe = pytest.importorskip("safetensors")
-    from tensorizer import export_safetensors_from_archive_stream
+    from torcharchive import export_safetensors_from_archive_stream
 
     native, snapshot, dest = (
         tmp_path / name

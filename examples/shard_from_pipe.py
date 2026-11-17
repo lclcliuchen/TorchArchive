@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import torch
 from _pipe_input import source_pipe
 
-from tensorizer import (
+from torcharchive import (
     ArchiveWriter,
     IntegrityError,
     ShardedArchiveReader,
@@ -39,7 +39,7 @@ def main():
     budget = state["embedding.weight"].nbytes
     probes = torch.tensor([[6, 18, 23], [43, 42, 41]])
     with (
-        TemporaryDirectory(prefix="tensorizer-shard-pipe-") as scratch,
+        TemporaryDirectory(prefix="torcharchive-shard-pipe-") as scratch,
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         root = Path(scratch)
@@ -111,7 +111,7 @@ def main():
                 )
         assert not failed.exists()
         assert sorted(
-            path.name for path in root.glob(".tensorizer-shards-*")
+            path.name for path in root.glob(".torcharchive-shards-*")
         ) == sorted(directories)
         print(
             json.dumps(

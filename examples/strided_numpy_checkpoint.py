@@ -7,11 +7,11 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from tensorizer import ArchiveReader, ArchiveWriter, IntegrityError
+from torcharchive import ArchiveReader, ArchiveWriter, IntegrityError
 
 
 def main():
-    with TemporaryDirectory(prefix="tensorizer-strided-numpy-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-strided-numpy-") as directory:
         directory = Path(directory)
         source = np.lib.format.open_memmap(
             directory / "features.npy",

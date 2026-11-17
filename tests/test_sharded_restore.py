@@ -4,7 +4,7 @@ from collections import Counter
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     IntegrityError,
     RemoteShardedArchiveReader,
@@ -13,7 +13,7 @@ from tensorizer import (
     shards,
     split_archive,
 )
-from tensorizer.archive import CHUNK_BYTES
+from torcharchive.archive import CHUNK_BYTES
 from test_remote_shards import _endpoint
 
 

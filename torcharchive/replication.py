@@ -140,7 +140,7 @@ def _inspect_archive(file):
     if prefix == MAGIC:
         read_index(file)
     elif prefix != ENCRYPTED_MAGIC:
-        raise ArchiveError("Replica source is not a native Tensorizer archive")
+        raise ArchiveError("Replica source is not a native TorchArchive archive")
     file.seek(0)
 
 
@@ -235,7 +235,7 @@ def _destination_catalog(manifest, expected, destination, stage):
 
 def _stage_name(destination):
     name_hash = hashlib.sha256(os.fsencode(destination.name)).hexdigest()
-    return f".tensorizer-replica-{name_hash}.part"
+    return f".torcharchive-replica-{name_hash}.part"
 
 
 def _sync_directory(descriptor):

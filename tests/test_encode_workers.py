@@ -3,17 +3,17 @@ import threading
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     ArchiveWriter,
     IntegrityError,
 )
-from tensorizer import archive as archive_module
-from tensorizer import save_state_dict
-from tensorizer._archive_encode import _TensorEncoding
-from tensorizer._ranges import MAX_RANGE_BYTES
-from tensorizer.cli import main
+from torcharchive import archive as archive_module
+from torcharchive import save_state_dict
+from torcharchive._archive_encode import _TensorEncoding
+from torcharchive._ranges import MAX_RANGE_BYTES
+from torcharchive.cli import main
 
 
 def _mixed_state():

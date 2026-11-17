@@ -10,14 +10,14 @@ the printed manifest SHA-256 through a trusted channel. The manifest contains a
 digest for each physical block and for the complete archive.
 
 ```sh
-tensorizer build-replica-manifest model.tza model.replica
-tensorizer replicate-archive https://mirror.example/model.tza model-copy.tza \
+torcharchive build-replica-manifest model.tza model.replica
+torcharchive replicate-archive https://mirror.example/model.tza model-copy.tza \
   model.replica --http --manifest-sha256 "$REPLICA_MANIFEST_SHA256"
 ```
 
 The source can be a local file, HTTP(S) endpoint, or S3 object. Replica
 publication requires POSIX file locking. Each destination has one adjacent
-private `.tensorizer-replica-*.part` file. Run the same command after an
+private `.torcharchive-replica-*.part` file. Run the same command after an
 interruption to revalidate retained blocks and fetch missing or damaged ones.
 Valid blocks after a damaged block are reused as well. Adjacent missing
 HTTP or S3 blocks share a range of up to 1 MiB. Each block must match its
@@ -35,7 +35,7 @@ the trusted SHA-256. Earlier failures keep the previous destination in place.
 
 When updating a published replica, pass `--reuse-destination` to copy blocks
 from the existing destination if their bytes match the new catalog. The
-remaining blocks come from the source. Tensorizer verifies the staged archive
+remaining blocks come from the source. TorchArchive verifies the staged archive
 and checks that the original destination has stayed unchanged before replacing
 it.
 
@@ -46,7 +46,7 @@ request count reflects the HTTP or S3 batching limit. Pass the same
 `--reuse-destination` setting when planning and resuming.
 
 ```sh
-tensorizer plan-archive-replica model-copy.tza model.replica \
+torcharchive plan-archive-replica model-copy.tza model.replica \
   --manifest-sha256 "$REPLICA_MANIFEST_SHA256" --reuse-destination
 ```
 
@@ -57,10 +57,10 @@ new catalog before writing. Changed, unaligned, or incomplete ranges are
 fetched from the source as needed.
 
 ```sh
-tensorizer plan-archive-replica model-copy.tza new.replica \
+torcharchive plan-archive-replica model-copy.tza new.replica \
   --manifest-sha256 "$NEW_MANIFEST_SHA256" \
   --destination-manifest prior.replica --destination-manifest-sha256 "$PRIOR_MANIFEST_SHA256"
-tensorizer replicate-archive https://mirror.example/model.tza model-copy.tza new.replica \
+torcharchive replicate-archive https://mirror.example/model.tza model-copy.tza new.replica \
   --http --manifest-sha256 "$NEW_MANIFEST_SHA256" \
   --destination-manifest prior.replica --destination-manifest-sha256 "$PRIOR_MANIFEST_SHA256"
 ```
@@ -73,7 +73,7 @@ to load or verify the replicated tensor payloads.
 ### Replicate into a versioned S3 bucket
 
 ```sh
-tensorizer replicate-archive-to-s3 https://mirror.example/model.tze \
+torcharchive replicate-archive-to-s3 https://mirror.example/model.tze \
   s3://model-registry/model.tze model.replica --http \
   --manifest-sha256 "$REPLICA_MANIFEST_SHA256"
 ```
@@ -98,7 +98,7 @@ a complete tensor. It streams and verifies each selected payload, preserves modu
 metadata, and replaces the destination atomically after all checks pass.
 
 ```python
-from tensorizer import repack_archive
+from torcharchive import repack_archive
 
 repack_archive("model.tza", "weights.tza", names=["weight"], compression="zlib")
 ```
@@ -112,7 +112,7 @@ The reader checks the source index and streams selected payloads through
 bounded ranges into the destination archive.
 
 ```sh
-tensorizer repack https://storage.example/model.tza selected.tza weight bias \
+torcharchive repack https://storage.example/model.tza selected.tza weight bias \
   --http --expected-index-sha256 "$INDEX_SHA256" --compression zlib
 ```
 
@@ -127,7 +127,7 @@ digests. The destination gets a new index and file framing.
 ```python
 import torch
 
-from tensorizer import ArchiveReader, ArchiveWriter, repack_archive
+from torcharchive import ArchiveReader, ArchiveWriter, repack_archive
 
 with ArchiveWriter("mixed.tza", compression="zlib") as writer:
     writer.add("weight", torch.arange(64, dtype=torch.float32), compression="raw")
@@ -151,8 +151,8 @@ Create a snapshot of the exact index and footer from a trusted plaintext
 archive. Keep the printed index SHA-256 with the checkpoint revision.
 
 ```sh
-INDEX_SHA256="$(tensorizer export-archive-index model.tza model.index)"
-cat model.tza | tensorizer repack-stream model.index selected.tza weight bias \
+INDEX_SHA256="$(torcharchive export-archive-index model.tza model.index)"
+cat model.tza | torcharchive repack-stream model.index selected.tza weight bias \
   --expected-index-sha256 "$INDEX_SHA256"
 ```
 
@@ -168,7 +168,7 @@ to set an upper bound.
 Use the same index snapshot to verify a pipe without writing an archive.
 
 ```sh
-cat model.tza | tensorizer verify - weight bias --index-file model.index \
+cat model.tza | torcharchive verify - weight bias --index-file model.index \
   --expected-index-sha256 "$INDEX_SHA256"
 ```
 
@@ -188,16 +188,16 @@ still readable on the original pipe.
 
 ### Verify and rekey an encrypted checkpoint from a pipe
 
-Export a snapshot with the archive's key. Tensorizer encrypts the snapshot
+Export a snapshot with the archive's key. TorchArchive encrypts the snapshot
 with that key and binds it to the source archive's authenticated framing.
 Keep the printed digest of the exact snapshot bytes. Re-exporting the same
 snapshot generates fresh encryption framing and a fresh digest.
 
 ```sh
-SNAPSHOT_SHA256="$(tensorizer export-archive-index model.tze model.index.tze --key-file model.key)"
-cat model.tze | tensorizer verify - weight --index-file model.index.tze \
+SNAPSHOT_SHA256="$(torcharchive export-archive-index model.tze model.index.tze --key-file model.key)"
+cat model.tze | torcharchive verify - weight --index-file model.index.tze \
   --expected-index-sha256 "$SNAPSHOT_SHA256" --key-file model.key
-cat model.tze | tensorizer repack-stream model.index.tze selected.tze weight \
+cat model.tze | torcharchive repack-stream model.index.tze selected.tze weight \
   --expected-index-sha256 "$SNAPSHOT_SHA256" --key-file model.key \
   --output-key-file selected.key --compression preserve
 ```
@@ -225,7 +225,7 @@ order determines the output index order. Specify `state_metadata` for the
 target model when it needs module version metadata.
 
 ```python
-from tensorizer import ArchiveReader, ShardedArchiveReader, TensorSelection, compose_archive
+from torcharchive import ArchiveReader, ShardedArchiveReader, TensorSelection, compose_archive
 
 with ArchiveReader("base.tza") as base, ShardedArchiveReader("head.tzm") as head:
     compose_archive(
@@ -265,7 +265,7 @@ before composition reads tensor payloads or publishes an output.
 ```
 
 ```sh
-tensorizer compose-archive compose.json model.tza --compression zlib
+torcharchive compose-archive compose.json model.tza --compression zlib
 ```
 
 An encrypted source uses `--source-key SOURCE KEY_FILE`, where `SOURCE` is
@@ -278,7 +278,7 @@ tensor digests. A manually configured reader needs the same pins. A selection
 can supply its own payload SHA-256 when the reader lacks that tensor digest.
 
 ```python
-from tensorizer import TensorSelection, compose_archive, load_s3_safetensors_receipt
+from torcharchive import TensorSelection, compose_archive, load_s3_safetensors_receipt
 
 receipt = load_s3_safetensors_receipt("published.receipt.json", expected_sha256=trusted_receipt_sha256)
 with receipt.open_reader() as published:

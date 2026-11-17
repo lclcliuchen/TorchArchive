@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -285,7 +285,7 @@ def test_overlapping_foreign_memory_in_distinct_storage_is_rejected(tmp_path):
 def test_encrypted_source_uses_authenticated_journals_with_a_fresh_key(
     tmp_path, monkeypatch
 ):
-    framing = pytest.importorskip("tensorizer._aead")
+    framing = pytest.importorskip("torcharchive._aead")
     path = tmp_path / "model.tze"
     key = bytes(range(32))
     original = _model().state_dict()
@@ -348,7 +348,7 @@ def test_module_journal_budget_charges_target_dtype_and_tied_values_once(
 ):
     import os
 
-    crypto = pytest.importorskip("tensorizer._aead") if encrypted else None
+    crypto = pytest.importorskip("torcharchive._aead") if encrypted else None
     key = b"q" * 32 if encrypted else None
     path, scratch = tmp_path / "model", tmp_path / "tmp"
     scratch.mkdir()
@@ -420,7 +420,7 @@ def test_module_journal_budget_charges_target_dtype_and_tied_values_once(
 def test_selective_channels_last_meta_materialization_keeps_tied_layout(
     tmp_path, monkeypatch, shape, memory_format, sharded
 ):
-    from tensorizer import ShardedArchiveReader, split_archive
+    from torcharchive import ShardedArchiveReader, split_archive
 
     path, manifest = tmp_path / "model.tza", tmp_path / "model.tzm"
     expected = torch.randn(shape).contiguous(memory_format=memory_format)

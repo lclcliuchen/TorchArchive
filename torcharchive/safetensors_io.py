@@ -43,7 +43,7 @@ _HEADER_BYTES = struct.Struct("<Q")
 _MAX_HEADER_BYTES = 100_000_000
 _MAX_UNSIGNED = (1 << 64) - 1
 _METADATA = "__metadata__"
-_NATIVE_METADATA = "__tensorizer_safetensors__"
+_NATIVE_METADATA = "__torcharchive_safetensors__"
 _METADATA_FORMAT = "safetensors-string-map-v1"
 _DTYPE_FROM_WIRE = {
     "BOOL": "bool",

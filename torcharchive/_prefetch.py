@@ -149,7 +149,7 @@ class RangePrefetch:
         self._resource_lock = threading.Lock()
         self._resources = ExitStack()
         self._executor = ThreadPoolExecutor(
-            max_workers=workers, thread_name_prefix="tensorizer-range"
+            max_workers=workers, thread_name_prefix="torcharchive-range"
         )
 
     def _fetch(self, start, stop):

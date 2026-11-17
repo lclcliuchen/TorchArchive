@@ -3,8 +3,8 @@ from collections import OrderedDict
 import pytest
 import torch
 
-from tensorizer import ArchiveReader, save_state_dict
-from tensorizer.archive import CHUNK_BYTES
+from torcharchive import ArchiveReader, save_state_dict
+from torcharchive.archive import CHUNK_BYTES
 
 
 @pytest.mark.parametrize("compression", ["raw", "zlib"])
@@ -76,7 +76,7 @@ def test_failed_block_conversion_preserves_previous_archive(
 def test_mutation_during_strided_copy_aborts_single_writer(
     tmp_path, monkeypatch
 ):
-    from tensorizer import IntegrityError
+    from torcharchive import IntegrityError
 
     width = CHUNK_BYTES // 4 + 7
     view = torch.arange(width * 2, dtype=torch.float32).reshape(width, 2).T

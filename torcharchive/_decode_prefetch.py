@@ -9,5 +9,5 @@ def check_decode_workers(workers):
 
 def visit_decoded_payloads(names, open_chunks, visit, workers):
     visit_ordered_payloads(
-        names, open_chunks, visit, workers, thread_prefix="tensorizer-decode"
+        names, open_chunks, visit, workers, thread_prefix="torcharchive-decode"
     )

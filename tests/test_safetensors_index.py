@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 import torch
 
-from tensorizer import ArchiveError, ArchiveReader, IntegrityError
-from tensorizer.archive import save_state_dict
-from tensorizer.safetensors_index import (
+from torcharchive import ArchiveError, ArchiveReader, IntegrityError
+from torcharchive.archive import save_state_dict
+from torcharchive.safetensors_index import (
     export_safetensors_index,
     import_safetensors_index,
 )
@@ -100,7 +100,7 @@ def test_import_selection_order_and_metadata(checkpoint, tmp_path):
     )
     _check_native(destination, {name: state[name] for name in names})
     with ArchiveReader(destination) as reader:
-        assert reader.state_metadata["__tensorizer_safetensors__"][
+        assert reader.state_metadata["__torcharchive_safetensors__"][
             "strings"
         ] == {
             "format": "pt",
@@ -202,7 +202,7 @@ def test_index_import_cli_rejects_wrong_payload_sha256_and_accepts_exact_pin(
     checkpoint,
     tmp_path,
 ):
-    from tensorizer.cli import main
+    from torcharchive.cli import main
 
     index, values = checkpoint
     destination = tmp_path / "native.tza"
@@ -225,8 +225,8 @@ def test_index_import_cli_rejects_wrong_payload_sha256_and_accepts_exact_pin(
 def test_selected_only_import_accepts_a_partial_local_hf_checkpoint(
     checkpoint, tmp_path, monkeypatch
 ):
-    from tensorizer import safetensors_index as module
-    from tensorizer.cli import main
+    from torcharchive import safetensors_index as module
+    from torcharchive.cli import main
 
     index, values = checkpoint
     destination = tmp_path / "selected.tza"
@@ -295,7 +295,7 @@ def test_selected_only_import_checks_payload_size_lower_bound(
 
 
 def test_encrypted_input_output_and_zero_tensor(tmp_path):
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     source, index = (
         tmp_path / "source.tze",
         tmp_path / "model.safetensors.index.json",
@@ -481,7 +481,7 @@ def test_import_cross_checks_all_shard_descriptors(
 def test_import_rejects_last_shard_truncation_during_copy(
     checkpoint, tmp_path, monkeypatch
 ):
-    from tensorizer import safetensors_index as module
+    from torcharchive import safetensors_index as module
 
     index, state = checkpoint
     later = index.parent / "second.safetensors"
@@ -500,7 +500,7 @@ def test_import_rejects_last_shard_truncation_during_copy(
         with pytest.raises(IntegrityError, match="changed"):
             import_safetensors_index(index, destination, chunk_bytes=1)
     assert destination.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
     later.write_bytes(prior)
     import_safetensors_index(index, destination)
     _check_native(destination, state)
@@ -509,7 +509,7 @@ def test_import_rejects_last_shard_truncation_during_copy(
 def test_import_detects_manifest_replacement_after_first_tensor(
     checkpoint, tmp_path, monkeypatch
 ):
-    from tensorizer import safetensors_index as module
+    from torcharchive import safetensors_index as module
 
     index, _ = checkpoint
     destination = tmp_path / "output"
@@ -572,7 +572,7 @@ def test_export_failed_final_rename_preserves_prior_generation(
             export_safetensors_index(changed, final, max_shard_bytes=16)
     assert final.read_bytes() == before
     assert {(p): (tmp_path / p).read_bytes() for p in older} == older
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
     export_safetensors_index(changed, final, max_shard_bytes=16)
     assert set(_manifest(final)["weight_map"]) == {"matrix"}
     assert all((tmp_path / p).read_bytes() == data for p, data in older.items())
@@ -581,7 +581,7 @@ def test_export_failed_final_rename_preserves_prior_generation(
 def test_staged_payload_readback_and_existing_generation_are_verified(
     checkpoint, tmp_path, monkeypatch
 ):
-    from tensorizer import safetensors_index as module
+    from torcharchive import safetensors_index as module
 
     index, _ = checkpoint
     source = import_safetensors_index(index, tmp_path / "source")
@@ -608,13 +608,13 @@ def test_staged_payload_readback_and_existing_generation_are_verified(
     with pytest.raises(IntegrityError, match="generation shard .* has changed"):
         export_safetensors_index(source, output, max_shard_bytes=16)
     assert output.read_bytes() == previous
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_export_group_size_selection_and_staging_bounds(
     checkpoint, tmp_path, monkeypatch
 ):
-    from tensorizer import safetensors_index as module
+    from torcharchive import safetensors_index as module
 
     index, _ = checkpoint
     source = import_safetensors_index(index, tmp_path / "source")
@@ -675,13 +675,13 @@ def test_export_race_reuses_independently_published_group(
     assert len(raced) == 1
     result = import_safetensors_index(final, tmp_path / "result")
     _check_native(result, state)
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_rebound_destination_parent_never_receives_a_dangling_index(
     checkpoint, tmp_path, monkeypatch
 ):
-    from tensorizer import safetensors_index as module
+    from torcharchive import safetensors_index as module
 
     index, _ = checkpoint
     source = import_safetensors_index(index, tmp_path / "native")
@@ -706,7 +706,7 @@ def test_rebound_destination_parent_never_receives_a_dangling_index(
         export_safetensors_index(source, target, max_shard_bytes=16)
     assert (original / target.name).read_bytes() == b"original"
     assert (other / target.name).read_bytes() == b"other"
-    assert not list(original.glob(".tensorizer-*"))
+    assert not list(original.glob(".torcharchive-*"))
     assert not list(other.glob("model-shards-*"))
 
 

@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from measure_lazy_checkpoint import _serve_archive, _traffic
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     IntegrityError,
     TensorRowReader,
@@ -24,7 +24,7 @@ def main():
     name = "embedding.weight"
     requested = torch.tensor([10, 11, 63, 10, 65, 64, 1])
     expected = embedding(requested).detach()
-    with TemporaryDirectory(prefix="tensorizer-embedding-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-embedding-") as directory:
         source = Path(directory) / "weights.tza"
         index = Path(directory) / "row-index.tzr"
         save_state_dict({name: embedding.weight}, source)

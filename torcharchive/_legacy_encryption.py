@@ -171,7 +171,7 @@ class LegacySecretBox:
             if error.name != "nacl":
                 raise
             raise ArchiveError(
-                "Legacy encrypted archives require the tensorizer[legacy-encryption] extra"
+                "Legacy encrypted archives require the torcharchive[legacy-encryption] extra"
             ) from None
         if password is not None:
             if parameters is None:

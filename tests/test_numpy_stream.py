@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -95,7 +95,7 @@ def test_numpy_stream_shares_batched_remote_protocol_and_verifies_before_yield(
 def test_sharded_numpy_stream_checks_selected_shards_without_torch_materialization(
     tmp_path, monkeypatch
 ):
-    from tensorizer import ShardedArchiveReader, split_archive
+    from torcharchive import ShardedArchiveReader, split_archive
 
     path, manifest = tmp_path / "source.tza", tmp_path / "checkpoint.tzm"
     state = {
@@ -129,7 +129,7 @@ def test_sharded_numpy_stream_checks_selected_shards_without_torch_materializati
 def test_sharded_numpy_stream_reads_pinned_remote_ranges(tmp_path):
     import hashlib
 
-    from tensorizer import RemoteShardedArchiveReader
+    from torcharchive import RemoteShardedArchiveReader
     from test_remote_shards import _endpoint, _fixture
 
     manifest, shards, state = _fixture(tmp_path)

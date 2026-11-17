@@ -7,19 +7,19 @@ from contextlib import closing, nullcontext
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
     save_state_dict,
 )
-from tensorizer._ranges import MAX_RANGE_BYTES
-from tensorizer.cli import main
-from tensorizer.format import ENCRYPTED_MAGIC
-from tensorizer.rows import TensorRowReader, build_row_index
+from torcharchive._ranges import MAX_RANGE_BYTES
+from torcharchive.cli import main
+from torcharchive.format import ENCRYPTED_MAGIC
+from torcharchive.rows import TensorRowReader, build_row_index
 from test_remote_shards import _endpoint
 
-_aead = pytest.importorskip("tensorizer._aead")
+_aead = pytest.importorskip("torcharchive._aead")
 _KEY = bytes(range(32))
 _OTHER_KEY = bytes(reversed(_KEY))
 _NAME = "sensitive-block-row-table.weight"
@@ -264,7 +264,7 @@ def test_selected_ciphertext_block_corruption_fails_and_build_preserves_sidecar(
     with pytest.raises(IntegrityError, match="block authentication failed"):
         build_row_index(source, index, encryption_key=_KEY)
     assert index.read_bytes() == before
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_local_ciphertext_mutation_after_binding_and_truncation_are_rejected(
@@ -286,7 +286,7 @@ def test_local_ciphertext_mutation_after_binding_and_truncation_are_rejected(
 
 
 def test_authenticated_sidecar_still_checks_the_page_table(tmp_path):
-    from tensorizer import rows as row_format
+    from torcharchive import rows as row_format
 
     source, index, _, _ = _fixture(tmp_path)
     with (
@@ -511,7 +511,7 @@ def test_sparse_encrypted_http_coalesces_complete_authentication_frames(
 def test_encrypted_remote_stream_batches_frames_and_preserves_requested_order(
     tmp_path, stream_name
 ):
-    from tensorizer.format import HEADER
+    from torcharchive.format import HEADER
 
     source = tmp_path / "batch.tze"
     frame = _aead.BLOCK_BYTES
@@ -543,7 +543,7 @@ def test_encrypted_remote_stream_batches_frames_and_preserves_requested_order(
 
 
 def test_encrypted_stream_releases_merged_window_after_bad_late_frame(tmp_path):
-    from tensorizer.format import HEADER
+    from torcharchive.format import HEADER
 
     source = tmp_path / "checkpoint.tze"
     frame = _aead.BLOCK_BYTES
@@ -579,7 +579,7 @@ def test_encrypted_stream_releases_merged_window_after_bad_late_frame(tmp_path):
 def test_encrypted_remote_model_workflows_coalesce_ciphertext(
     tmp_path, operation
 ):
-    from tensorizer.format import HEADER
+    from torcharchive.format import HEADER
 
     class Checkpoint(torch.nn.Module):
         def __init__(self, *, device="cpu"):

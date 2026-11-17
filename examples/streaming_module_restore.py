@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 import torch
 
-from tensorizer import ArchiveError, ArchiveReader, save_state_dict
+from torcharchive import ArchiveError, ArchiveReader, save_state_dict
 
 SHAPE = (3, 32, 64, 64)
 STORAGE_LIMIT = 1 << 20
@@ -34,7 +34,7 @@ def main():
     payload_bytes = expected.features.nbytes
     assert payload_bytes > STORAGE_LIMIT
 
-    with TemporaryDirectory(prefix="tensorizer-module-stream-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-module-stream-") as directory:
         archive = Path(directory) / "features.tza"
         save_state_dict(expected.state_dict(), archive, compression="zlib")
         with ArchiveReader(archive, max_tensor_bytes=STORAGE_LIMIT) as reader:

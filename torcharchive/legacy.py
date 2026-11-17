@@ -1,4 +1,4 @@
-"""Read and migrate flat CoreWeave Tensorizer 2.x checkpoints."""
+"""Read and migrate flat TorchArchive 2.x checkpoints."""
 
 import hashlib
 import os
@@ -48,7 +48,7 @@ _MAX_HEADER_BYTES = 1 << 17
 _MAX_CACHED_HEADERS = 16
 _VERSIONED_INDEX = 2
 _ENCRYPTED = 1
-_LEGACY_METADATA = "__tensorizer_legacy__"
+_LEGACY_METADATA = "__torcharchive_legacy__"
 _DTYPES_BY_STORAGE = {
     "b1": "bool",
     "u1": "uint8",
@@ -253,23 +253,23 @@ def _read_directory(file, *, decryption_requested, preserve_metadata):
         _FILE_PREFIX.unpack(_read_exact(file, _FILE_PREFIX.size, "file header"))
     )
     if magic != _MAGIC:
-        raise ArchiveError("Expected a CoreWeave Tensorizer 2.x checkpoint")
+        raise ArchiveError("Expected a TorchArchive 2.x checkpoint")
     if version not in (1, 2, 3, 4, 5):
         raise ArchiveError(
-            f"Unsupported legacy Tensorizer format version {version}"
+            f"Unsupported legacy TorchArchive format version {version}"
         )
     flags = int.from_bytes(flags_bytes, "little")
     index_flag = _VERSIONED_INDEX if version == 5 else 0
     encryption_flag = _ENCRYPTED if version >= 4 else 0
     if flags not in (index_flag, index_flag | encryption_flag) or any(reserved):
-        raise ArchiveError("Unsupported legacy Tensorizer header flags")
+        raise ArchiveError("Unsupported legacy TorchArchive header flags")
     encrypted = version == 3 or bool(flags & _ENCRYPTED)
     if encrypted and not decryption_requested:
         raise ArchiveError(
-            "Encrypted legacy Tensorizer checkpoints require a source key or password"
+            "Encrypted legacy TorchArchive checkpoints require a source key or password"
         )
     if decryption_requested and not encrypted:
-        raise ArchiveError("Expected an encrypted legacy Tensorizer checkpoint")
+        raise ArchiveError("Expected an encrypted legacy TorchArchive checkpoint")
     if (
         not 0 <= index_bytes <= _MAX_INDEX_BYTES
         or not _FILE_PREFIX.size + index_bytes + 8 <= size <= MAX_OFFSET

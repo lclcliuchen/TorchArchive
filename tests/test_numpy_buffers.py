@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -13,7 +13,7 @@ from tensorizer import (
     ShardedArchiveReader,
     save_state_dict,
 )
-from tensorizer.archive import CHUNK_BYTES
+from torcharchive.archive import CHUNK_BYTES
 from test_http import endpoint as _http_endpoint
 from test_raw_readinto import _TrackedFile
 from test_remote_shards import _endpoint, _fixture

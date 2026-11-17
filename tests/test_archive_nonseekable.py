@@ -7,10 +7,10 @@ import numpy as np
 import pytest
 import torch
 
-from tensorizer import ArchiveError, ArchiveReader, IntegrityError
-from tensorizer import archive as native
-from tensorizer import save_state_dict
-from tensorizer.archive import CHUNK_BYTES
+from torcharchive import ArchiveError, ArchiveReader, IntegrityError
+from torcharchive import archive as native
+from torcharchive import save_state_dict
+from torcharchive.archive import CHUNK_BYTES
 
 
 class _BlockingInput:

@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from measure_lazy_checkpoint import MAX_RANGE_BYTES, _serve_archive, _traffic
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     ArchiveWriter,
     TensorRowReader,
@@ -132,7 +132,7 @@ def main():
     )
     args = parser.parse_args()
     torch.set_num_threads(1)
-    with TemporaryDirectory(prefix="tensorizer-row-pages-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-row-pages-") as directory:
         print(json.dumps(run(Path(directory), args.page_bytes), indent=2))
 
 

@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from safetensors.torch import save_file
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     build_local_safetensors_row_catalog,
     map_safetensors_numpy_rows,
@@ -35,7 +35,7 @@ def main():
     torch.manual_seed(844)
     table = torch.nn.Embedding(4096, 128).eval()
     budget = mmap.ALLOCATIONGRANULARITY + 2 * BLOCK_BYTES
-    with TemporaryDirectory(prefix="tensorizer-local-row-views-") as scratch:
+    with TemporaryDirectory(prefix="torcharchive-local-row-views-") as scratch:
         root = Path(scratch)
         member = root / "embedding.safetensors"
         index = root / "model.safetensors.index.json"

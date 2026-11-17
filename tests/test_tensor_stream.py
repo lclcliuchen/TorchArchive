@@ -5,7 +5,7 @@ from contextlib import closing
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -208,7 +208,7 @@ def test_single_remote_stream_batches_adjacent_selected_payloads(
 def test_single_remote_stream_bounds_requests_across_large_tensor(
     tmp_path, endpoint
 ):
-    from tensorizer.archive import CHUNK_BYTES
+    from torcharchive.archive import CHUNK_BYTES
 
     state = {
         "first": torch.zeros(32, dtype=torch.uint8),

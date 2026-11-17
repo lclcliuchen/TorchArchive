@@ -13,7 +13,7 @@ from _pipe_input import source_pipe
 from safetensors.torch import load
 from streamed_safetensors_export import export_over_pipes
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     IntegrityError,
     export_archive_index,
@@ -31,7 +31,7 @@ def main():
     source_key, target_key = secrets.token_bytes(32), secrets.token_bytes(32)
     weights = torch.arange(524288, dtype=torch.float32).reshape(4096, 128)
     with (
-        TemporaryDirectory(prefix="tensorizer-encrypted-pipe-") as scratch,
+        TemporaryDirectory(prefix="torcharchive-encrypted-pipe-") as scratch,
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
         root = Path(scratch)

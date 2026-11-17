@@ -22,7 +22,7 @@ def iter_prefetched_shards(groups, open_shard, workers):
     stacks = set()
     cancel = threading.Event()
     pool = ThreadPoolExecutor(
-        max_workers=workers, thread_name_prefix="tensorizer-shard"
+        max_workers=workers, thread_name_prefix="torcharchive-shard"
     )
 
     def admit(stack, filename):

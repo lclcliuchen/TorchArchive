@@ -33,7 +33,7 @@ from .safetensors_publish import (
     S3SafetensorsShard,
 )
 
-_FORMAT = "tensorizer-s3-safetensors-receipt"
+_FORMAT = "torcharchive-s3-safetensors-receipt"
 _VERSION = 1
 _MAX_RECEIPT_BYTES = 64 << 20
 _CORE_FIELDS = {"destination", "index", "shards", "tensor_sha256"}

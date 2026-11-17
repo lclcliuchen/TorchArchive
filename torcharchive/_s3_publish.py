@@ -500,7 +500,7 @@ def publish_s3_archive(
     )
 
     _cancel_if_requested(cancel)
-    with tempfile.TemporaryFile(mode="w+b", prefix="tensorizer-s3-") as staged:
+    with tempfile.TemporaryFile(mode="w+b", prefix="torcharchive-s3-") as staged:
         size, digest = _stage_archive(source, staged, encryption_key, cancel)
         _cancel_if_requested(cancel)
         client, sdk_error, client_error = _open_s3_client(

@@ -9,7 +9,7 @@ from collections import OrderedDict
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     ArchiveWriter,
@@ -18,7 +18,7 @@ from tensorizer import (
     repack_archive,
     save_state_dict,
 )
-from tensorizer.format import FOOTER, HEADER, INDEX_MAGIC
+from torcharchive.format import FOOTER, HEADER, INDEX_MAGIC
 
 
 @pytest.mark.parametrize("compression", ["raw", "zlib"])
@@ -453,7 +453,7 @@ def test_invalid_flags_and_empty_archives(tmp_path):
 def test_streaming_restore_reuses_channels_last_storage_in_bounded_blocks(
     tmp_path, monkeypatch, compression
 ):
-    from tensorizer.archive import CHUNK_BYTES
+    from torcharchive.archive import CHUNK_BYTES
 
     path = tmp_path / "large-cpu.tza"
     shape = (3, 64, 64, 32)

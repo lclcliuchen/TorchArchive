@@ -6,12 +6,12 @@ import numpy as np
 import pytest
 import torch
 
-from tensorizer import ArchiveReader, save_state_dict
+from torcharchive import ArchiveReader, save_state_dict
 
 
 def _run(arguments, payload, *, check=True):
     return subprocess.run(
-        [sys.executable, "-m", "tensorizer", *arguments],
+        [sys.executable, "-m", "torcharchive", *arguments],
         input=payload,
         capture_output=True,
         check=check,
@@ -198,7 +198,7 @@ def test_pack_stdout_rejects_invalid_state_and_input_descriptor(
     original = source.read_bytes()
     with source.open("ab") as output:
         failed = subprocess.run(
-            [sys.executable, "-m", "tensorizer", "pack", str(source), "-"],
+            [sys.executable, "-m", "torcharchive", "pack", str(source), "-"],
             stdout=output,
             stderr=subprocess.PIPE,
             timeout=15,
@@ -324,7 +324,7 @@ def test_repack_stream_stdout_can_feed_an_independent_consumer(
 ):
     import io
 
-    from tensorizer import ArchiveError
+    from torcharchive import ArchiveError
 
     source, values = archive
     index = tmp_path / "published.index"
@@ -418,7 +418,7 @@ def test_cli_export_and_verify_plaintext_stdin_from_a_trusted_native_index(
 
 
 def test_cli_snapshots_and_verifies_an_encrypted_stdin_frame(tmp_path):
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     source, snapshot, key_file = (
         tmp_path / name for name in ("source.tze", "source.index", "key")
     )
@@ -489,9 +489,9 @@ def test_cli_snapshots_and_verifies_an_encrypted_stdin_frame(tmp_path):
 
 def test_encrypted_index_stdin_export_requires_explicit_plaintext(tmp_path):
     safe = pytest.importorskip("safetensors.torch")
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
 
-    from tensorizer import export_archive_index
+    from torcharchive import export_archive_index
 
     path, index, key_file = (
         tmp_path / name for name in ("source.tze", "source.index.tze", "key")
@@ -524,7 +524,7 @@ def test_encrypted_index_stdin_export_requires_explicit_plaintext(tmp_path):
 def test_cli_splits_pinned_stdin_and_preserves_publication_on_failure(
     archive, tmp_path
 ):
-    from tensorizer import ShardedArchiveReader, export_archive_index
+    from torcharchive import ShardedArchiveReader, export_archive_index
 
     source, weights = archive
     index, manifest = tmp_path / "trusted.index", tmp_path / "model.tzm"
@@ -547,7 +547,7 @@ def test_cli_splits_pinned_stdin_and_preserves_publication_on_failure(
     result = _run(arguments, faulty, check=False)
     assert result.returncode == 1 and b"footer differs" in result.stderr
     assert not manifest.exists() and not list(
-        tmp_path.glob(".tensorizer-shards-*")
+        tmp_path.glob(".torcharchive-shards-*")
     )
     result = _run(arguments, complete + b"following record")
     assert not result.stdout

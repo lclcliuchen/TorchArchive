@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -21,7 +21,7 @@ from tensorizer import (
     _module_select,
     import_safetensors_index,
 )
-from tensorizer.cli import main
+from torcharchive.cli import main
 
 
 @dataclass
@@ -625,7 +625,7 @@ def test_http_uses_selected_weight_ranges_and_model_state_dict(
     assert local.read_bytes() == remote.read_bytes()
     with ArchiveReader(remote) as restored:
         assert list(restored) == selection
-        assert restored.state_metadata["__tensorizer_safetensors__"][
+        assert restored.state_metadata["__torcharchive_safetensors__"][
             "strings"
         ] == {
             "format": "pt",
@@ -737,7 +737,7 @@ def test_mutation_after_admission_and_bad_checksum_preserve_existing_target(
         with pytest.raises(IntegrityError, match="weight.*SHA-256"):
             reader.write_archive(destination, names=["weight"])
     assert destination.read_bytes() == b"previous destination"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_late_mutation_aborts_conversion_after_streaming_earlier_shard(
@@ -764,7 +764,7 @@ def test_late_mutation_aborts_conversion_after_streaming_earlier_shard(
         with pytest.raises(IntegrityError, match="two.safetensors.*changed"):
             reader.write_archive(destination, names=["weight", "auxiliary"])
     assert updated and destination.read_bytes() == b"previous archive"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_bad_index_mismatched_shard_inventory_and_external_identity(
@@ -1150,7 +1150,7 @@ def test_remote_index_import_checks_independent_header_pins_without_provider_eta
     storage_server,
     official_checkpoint,
 ):
-    from tensorizer import fingerprint_safetensors_index
+    from torcharchive import fingerprint_safetensors_index
 
     expected, _, _ = official_checkpoint
     names = ("weight", "auxiliary")

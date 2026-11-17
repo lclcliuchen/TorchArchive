@@ -3,7 +3,7 @@ import os
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -213,7 +213,7 @@ def test_hydration_refuses_conflicting_tied_device_choices_before_reading(
     save_state_dict(SmallLanguageModel().state_dict(), path)
     target = _meta_model()
     original = target.state_dict(keep_vars=True)
-    monkeypatch.setattr("tensorizer._module._destination", torch.device)
+    monkeypatch.setattr("torcharchive._module._destination", torch.device)
     with ArchiveReader(path) as archive:
         with pytest.raises(ArchiveError, match="map to different devices"):
             archive.hydrate_module(

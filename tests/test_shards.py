@@ -7,13 +7,13 @@ from collections import OrderedDict
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
     save_state_dict,
 )
-from tensorizer.shards import (
+from torcharchive.shards import (
     ShardedArchiveReader,
     ShardPublicationCancelled,
     split_archive,
@@ -194,7 +194,7 @@ def test_empty_selection_and_manifest_size_bound(
         assert reader.shard_files == ()
         assert list(reader) == []
         assert reader.load_state_dict()._metadata == original._metadata
-    monkeypatch.setattr("tensorizer.shards.MAX_INDEX_BYTES", 16)
+    monkeypatch.setattr("torcharchive.shards.MAX_INDEX_BYTES", 16)
     with pytest.raises(ArchiveError, match="manifest exceeds its size limit"):
         ShardedArchiveReader(manifest)
 
@@ -304,7 +304,7 @@ def test_open_directory_is_pinned_and_new_readers_refuse_symlink_shards(
 def test_split_encrypted_manifest_and_native_shard_support_key_rotation(
     tmp_path, rotate_key
 ):
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     path, manifest = tmp_path / "encrypted.tze", tmp_path / "encrypted.tzm"
     old_key, alternate_key = bytes(range(32)), bytes(reversed(range(32)))
     expected_key = alternate_key if rotate_key else old_key
@@ -335,8 +335,8 @@ def test_split_encrypted_manifest_and_native_shard_support_key_rotation(
 def test_split_checks_logical_payload_after_the_shard_write(
     tmp_path, small_archive, monkeypatch
 ):
-    from tensorizer import ArchiveWriter
-    from tensorizer.format import HEADER
+    from torcharchive import ArchiveWriter
+    from torcharchive.format import HEADER
 
     source, _ = small_archive
     manifest = tmp_path / "prior.tzm"
@@ -361,7 +361,7 @@ def test_split_checks_logical_payload_after_the_shard_write(
 def test_split_rechecks_verified_shards_before_link(
     tmp_path, small_archive, monkeypatch
 ):
-    from tensorizer import shards
+    from torcharchive import shards
 
     source, _ = small_archive
     manifest = tmp_path / "output.tzm"
@@ -385,7 +385,7 @@ def test_split_preserves_an_unrelated_directory_swapped_in_during_staging(
     small_archive,
     monkeypatch,
 ):
-    from tensorizer import shards
+    from torcharchive import shards
 
     source, _ = small_archive
     manifest = tmp_path / "output.tzm"
@@ -410,7 +410,7 @@ def test_split_preserves_an_unrelated_directory_swapped_in_during_staging(
     assert (moved / "shard-00001.tza").is_file()
     assert [
         path.read_bytes()
-        for path in tmp_path.glob(".tensorizer-shards-*/extra")
+        for path in tmp_path.glob(".torcharchive-shards-*/extra")
     ] == [sentinel]
 
 
@@ -454,7 +454,7 @@ def test_split_borrows_native_reader_with_explicit_encryption_policy(
 def test_reshard_opens_only_one_verified_source_for_adjacent_records(
     tmp_path, small_archive, monkeypatch
 ):
-    from tensorizer import shards as implementation
+    from torcharchive import shards as implementation
 
     source, state = small_archive
     original, destination = (
@@ -491,7 +491,7 @@ def test_reshard_opens_only_one_verified_source_for_adjacent_records(
 def test_reshard_rejects_late_source_change_before_manifest_link(
     tmp_path, small_archive, monkeypatch
 ):
-    from tensorizer import shards as implementation
+    from torcharchive import shards as implementation
 
     source, _ = small_archive
     original, destination = (
@@ -523,7 +523,7 @@ def test_reshard_rejects_late_source_change_before_manifest_link(
 def test_split_reads_manifest_back_against_its_expected_bytes(
     tmp_path, small_archive, monkeypatch, encrypted
 ):
-    from tensorizer import shards
+    from torcharchive import shards
 
     source, _ = small_archive
     manifest = tmp_path / "output.tzm"
@@ -555,7 +555,7 @@ def test_split_reads_manifest_back_against_its_expected_bytes(
 def test_opt_in_shard_revision_cache_reuses_verified_file_and_rechecks_changes(
     tmp_path, monkeypatch
 ):
-    from tensorizer import shards
+    from torcharchive import shards
 
     source, manifest = tmp_path / "source.tza", tmp_path / "model.tzm"
     value = torch.arange(17)
@@ -596,7 +596,7 @@ def test_opt_in_shard_revision_cache_reuses_verified_file_and_rechecks_changes(
 
 
 def test_shard_revision_cache_evicts_old_entries():
-    from tensorizer.shards import _VerifiedShardRevisions
+    from torcharchive.shards import _VerifiedShardRevisions
 
     cache = _VerifiedShardRevisions(limit=2)
     cache.remember("first", (1, 2, 3))
@@ -644,9 +644,9 @@ def test_shard_digest_reuses_one_readinto_buffer_and_checks_block_cancellation(
     import os
     from threading import Event
 
-    from tensorizer import ShardPublicationCancelled
-    from tensorizer.archive import CHUNK_BYTES
-    from tensorizer.shards import _file_digest
+    from torcharchive import ShardPublicationCancelled
+    from torcharchive.archive import CHUNK_BYTES
+    from torcharchive.shards import _file_digest
 
     path = tmp_path / "local-shard.tza"
     body = b"abcdef" * (2 * CHUNK_BYTES // 6) + b"final"

@@ -16,16 +16,16 @@ redirects and responses that ignore range requests. HTTPS uses standard
 certificate verification.
 
 ```python
-from tensorizer import ArchiveReader
+from torcharchive import ArchiveReader
 
 with ArchiveReader("https://storage.example/model.tza", http=True, timeout=10) as archive:
     weight = archive["weight"]
 ```
 
 ```sh
-tensorizer list https://storage.example/model.tza --http
-tensorizer verify https://storage.example/model.tza weight --http --timeout 10
-tensorizer repack https://storage.example/model.tza weights.tza weight --http
+torcharchive list https://storage.example/model.tza --http
+torcharchive verify https://storage.example/model.tza weight --http --timeout 10
+torcharchive repack https://storage.example/model.tza weights.tza weight --http
 ```
 
 `list`, `verify`, `unpack`, and `repack` accept `--http`. The timeout
@@ -39,8 +39,8 @@ printed by the command. Use that value when opening the same archive locally
 or over HTTP/S3.
 
 ```sh
-tensorizer build-row-index model.tza model.rows encoder.weight --page-bytes 65536
-tensorizer read-rows https://storage.example/model.tza model.rows encoder.weight \
+torcharchive build-row-index model.tza model.rows encoder.weight --page-bytes 65536
+torcharchive read-rows https://storage.example/model.tza model.rows encoder.weight \
   127 130 selected.tza --http --index-sha256 "$EXPECTED_ROW_INDEX_SHA256"
 ```
 
@@ -54,9 +54,9 @@ how the page size changes sidecar size, sparse and contiguous transfer bytes,
 and request count on loopback.
 
 ```sh
-tensorizer build-row-index model.tze model.rows encoder.weight \
+torcharchive build-row-index model.tze model.rows encoder.weight \
   --page-bytes 65536 --key-file model.key
-tensorizer read-rows https://storage.example/model.tze model.rows encoder.weight \
+torcharchive read-rows https://storage.example/model.tze model.rows encoder.weight \
   127 130 selected.tze --http --key-file model.key \
   --index-sha256 "$EXPECTED_ROW_INDEX_SHA256"
 ```
@@ -83,7 +83,7 @@ to cap the span. The returned view stays valid after the reader closes while
 the backing file stays unchanged.
 
 ```python
-from tensorizer import ArchiveReader, TensorRowReader, build_row_index
+from torcharchive import ArchiveReader, TensorRowReader, build_row_index
 
 index_sha256 = build_row_index("model.tza", "model.tzr", names=["embedding.weight"])
 with ArchiveReader("model.tza") as archive:
@@ -108,7 +108,7 @@ materialization limit applies to the decoded result. The selection also uses
 two compact integer index arrays to preserve output order.
 
 ```python
-from tensorizer import ArchiveReader, TensorRowReader
+from torcharchive import ArchiveReader, TensorRowReader
 
 with ArchiveReader("model.tza") as archive:
     rows = TensorRowReader(archive, "model.tzr", expected_sha256=index_sha256)
@@ -118,7 +118,7 @@ with ArchiveReader("model.tza") as archive:
 Use the same trusted sidecar to write the selection to a standalone archive.
 
 ```sh
-tensorizer gather-rows model.tza model.tzr embedding.weight chosen.tza 2051 9 2051 256 \
+torcharchive gather-rows model.tza model.tzr embedding.weight chosen.tza 2051 9 2051 256 \
   --index-sha256 "$INDEX_SHA256"
 ```
 
@@ -140,7 +140,7 @@ selected page digests are checked.
 
 ```python
 import numpy as np
-from tensorizer import ArchiveReader, TensorRowReader
+from torcharchive import ArchiveReader, TensorRowReader
 
 with ArchiveReader("model.tza") as archive:
     rows = TensorRowReader(archive, "model.tzr", expected_sha256=index_sha256)
@@ -172,7 +172,7 @@ with ArchiveReader("https://storage.example/model.tza", http=True, prefetch_work
 ```
 
 ```sh
-tensorizer verify model.tza --prefetch-workers 3
+torcharchive verify model.tza --prefetch-workers 3
 ```
 
 The reader keeps requested order and at most one 1 MiB range per worker,
@@ -261,7 +261,7 @@ reserve exclusive access to its storage while the read runs.
 
 ```python
 import numpy as np
-from tensorizer import ArchiveReader
+from torcharchive import ArchiveReader
 
 with ArchiveReader("model.tza") as archive:
     info = archive.info("encoder.weight")
@@ -296,14 +296,14 @@ for void items whose original native dtype is known. `expected_sha256`
 checks a trusted digest of the normalized little-endian payload.
 
 ```python
-from tensorizer import import_numpy_array
+from torcharchive import import_numpy_array
 
 import_numpy_array("weight.npy", "restored.tza", "encoder.weight")
 ```
 
 ## Read an archive directly from S3
 
-Install `tensorizer[s3]` and configure credentials and a region for the AWS
+Install `torcharchive[s3]` and configure credentials and a region for the AWS
 SDK. Supply an S3 URI with a bucket and a percent-encoded object key. An
 optional `versionId` selects a specific version. Python callers can use
 `s3_client` to supply their own SDK client. The caller retains ownership of
@@ -315,7 +315,7 @@ configured identity needs permission to read that object version. On services
 that return only an ETag, the reader pins the ETag for subsequent requests.
 
 ```python
-from tensorizer import ArchiveReader
+from torcharchive import ArchiveReader
 
 with ArchiveReader("s3://example-models/checkpoints/model.tza", s3=True) as archive:
     weight = archive["weight"]
@@ -329,8 +329,8 @@ terminal error. The default application retry budget is zero. An S3 client can
 also have its own SDK retry settings.
 
 ```sh
-tensorizer list s3://example-models/checkpoints/model.tza --s3
-tensorizer verify s3://example-models/checkpoints/model.tze --s3 --key-file model.key
+torcharchive list s3://example-models/checkpoints/model.tza --s3
+torcharchive verify s3://example-models/checkpoints/model.tze --s3 --key-file model.key
 ```
 
 The SDK reads the object metadata first. Each payload request includes
@@ -348,12 +348,12 @@ when its key is absent. To replace an object, supply its current quoted ETag.
 [S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
 
 ```sh
-tensorizer publish-s3 model.tza s3://example-models/checkpoints/model.tza
-tensorizer publish-s3 model.tza s3://example-models/checkpoints/model.tza --if-match '"current-etag"'
+torcharchive publish-s3 model.tza s3://example-models/checkpoints/model.tza
+torcharchive publish-s3 model.tza s3://example-models/checkpoints/model.tza --if-match '"current-etag"'
 ```
 
 ```python
-from tensorizer import publish_s3_archive
+from torcharchive import publish_s3_archive
 
 result = publish_s3_archive("model.tza", "s3://example-models/checkpoints/model.tza")
 print(result.sha256, result.version_id)
@@ -382,8 +382,8 @@ aborts the upload by its ID.
 ### Publish a sharded checkpoint to S3
 
 ```sh
-tensorizer publish-s3-shards model.tzm s3://example-models/checkpoints/model.tzm
-tensorizer verify-shards s3://example-models/checkpoints/model.tzm weight --s3
+torcharchive publish-s3-shards model.tzm s3://example-models/checkpoints/model.tzm
+torcharchive verify-shards s3://example-models/checkpoints/model.tzm weight --s3
 ```
 
 The publisher stages one shard at a time. It checks the shard bytes and tensor
@@ -410,19 +410,19 @@ to inspect verified objects reused by the publication.
 
 ## Cache an archive in Redis
 
-Install `tensorizer[redis]` and use a URI of the form
+Install `torcharchive[redis]` and use a URI of the form
 `redis://host:port/database/archive`. Percent-encode non-ASCII characters and
 reserved URI characters in the archive name. Use `rediss` for a TLS connection.
 Python callers can pass their own binary-response Redis client as
 `redis_client` for connection configuration and credentials.
 
 ```sh
-tensorizer publish-redis model.tza redis://localhost:6379/0/model
-tensorizer verify redis://localhost:6379/0/model --redis
+torcharchive publish-redis model.tza redis://localhost:6379/0/model
+torcharchive verify redis://localhost:6379/0/model --redis
 ```
 
 ```python
-from tensorizer import ArchiveReader, publish_redis_archive
+from torcharchive import ArchiveReader, publish_redis_archive
 
 location = "redis://localhost:6379/0/model"
 publish_redis_archive("model.tza", location, overwrite=True)

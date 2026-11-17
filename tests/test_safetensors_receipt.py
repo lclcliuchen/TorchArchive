@@ -6,7 +6,7 @@ from urllib.parse import unquote, urlsplit
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -17,7 +17,7 @@ from tensorizer import (
     safetensors_remote,
     save_state_dict,
 )
-from tensorizer.cli import main
+from torcharchive.cli import main
 from test_s3_publish import _S3Handler
 from test_s3_shards import _loopback
 from test_safetensors_publish import INDEX, INDEX_PATH, OBJECT_ROOT, _fixture
@@ -313,7 +313,7 @@ def test_truncated_or_corrupt_selected_payload_preserves_prior_and_stream_closes
     with pytest.raises(IntegrityError, match="SHA-256"):
         restore_s3_safetensors(receipt, destination, s3_client=client)
     assert destination.read_bytes() == b"prior"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
     with server.lock:
         obj.versions[shard.publication.version_id] = (etag, old_wire[:-1])
     with pytest.raises(IntegrityError, match="expected size"):

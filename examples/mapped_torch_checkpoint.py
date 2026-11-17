@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     ShardedArchiveReader,
     save_state_dict,
@@ -35,7 +35,7 @@ def main():
     model = TiedEmbedding().eval()
     sample = torch.tensor([1, 22, 8, 72])
     expected = model(sample).detach()
-    with TemporaryDirectory(prefix="tensorizer-mapped-torch-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-mapped-torch-") as directory:
         base = Path(directory)
         source, manifest = base / "model.tza", base / "model.tzm"
         save_state_dict(model.state_dict(), source)

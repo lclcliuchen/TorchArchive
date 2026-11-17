@@ -112,11 +112,11 @@ duplicate rows. It reports snapshot size, exact verified response bytes,
 actual requests, and a complete verification for comparison. The timing
 samples describe the loopback run.
 
-## Comparison with the pinned upstream examples
+## Comparison with the reference examples
 
-The [upstream examples at the reference revision](https://github.com/coreweave/tensorizer/tree/27ecd6d44e7cad112070ce8ab2660a48213a63f0/examples) cover cloud-hosted models, encryption, interoperability, and benchmarking. The examples here use generated CPU data for direct execution.
+The reference examples cover cloud-hosted models, encryption, interoperability, and benchmarking. The examples here use generated CPU data for direct execution.
 
-| Upstream entry | Purpose | Local example |
+| Reference entry | Purpose | Local example |
 | --- | --- | --- |
 | `serialize.py` | Send a transformers model to an object store | `model_round_trip.py` creates the native archive and checks it against the original model |
 | `deserialize-simple.py` | Restore a configured model and run inference | `model_round_trip.py` checks forward outputs from initialized and meta targets |

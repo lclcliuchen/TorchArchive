@@ -6,8 +6,8 @@ weights, or publish and restore exact S3 versions through a receipt.
 ## Convert local Safetensors files
 
 ```sh
-tensorizer import-safetensors model.safetensors model.tza --compression zlib
-tensorizer export-safetensors model.tza selected.safetensors layer.weight layer.bias
+torcharchive import-safetensors model.safetensors model.tza --compression zlib
+torcharchive export-safetensors model.tza selected.safetensors layer.weight layer.bias
 ```
 
 Both commands stream payloads and preserve dtype, shape, exact little-endian
@@ -27,8 +27,8 @@ mapping. [Safetensors wire format](https://github.com/huggingface/safetensors#fo
 ### Import and export Safetensors shard indexes
 
 ```sh
-tensorizer import-safetensors-index model.safetensors.index.json model.tza --compression zlib
-tensorizer export-safetensors-index model.tza model.safetensors.index.json \
+torcharchive import-safetensors-index model.safetensors.index.json model.tza --compression zlib
+torcharchive export-safetensors-index model.tza model.safetensors.index.json \
   --max-shard-bytes 67108864
 ```
 
@@ -49,7 +49,7 @@ index. Consecutive tensors from one source shard share the same open reader,
 even when they go to different output files.
 
 ```python
-from tensorizer import ShardedArchiveReader, export_safetensors_index
+from torcharchive import ShardedArchiveReader, export_safetensors_index
 
 with ShardedArchiveReader("model.tzm") as checkpoint:
     export_safetensors_index(
@@ -63,9 +63,9 @@ the trusted native manifest to verify only the selected source tensors, so the
 export can stream from remote storage without a merged staging archive.
 
 ```sh
-tensorizer export-safetensors-index model.tzm encoder.safetensors.index.json \
+torcharchive export-safetensors-index model.tzm encoder.safetensors.index.json \
   encoder.weight encoder.bias --sharded-source --max-shard-bytes 67108864
-tensorizer export-safetensors-index https://storage.example/model.tzm encoder.safetensors.index.json \
+torcharchive export-safetensors-index https://storage.example/model.tzm encoder.safetensors.index.json \
   encoder.weight encoder.bias --sharded-source --http --range-only \
   --manifest-sha256 "$TRUSTED_MANIFEST_SHA256" --max-shard-bytes 67108864
 ```
@@ -79,7 +79,7 @@ payload ranges are fetched. The exporter keeps the existing index in place if
 a selected member fails verification.
 
 ```sh
-tensorizer export-safetensors-index https://storage.example/model.tza encoder.safetensors.index.json \
+torcharchive export-safetensors-index https://storage.example/model.tza encoder.safetensors.index.json \
   encoder.weight encoder.bias --http --expected-index-sha256 "$TRUSTED_INDEX_SHA256" \
   --max-shard-bytes 67108864
 ```
@@ -108,7 +108,7 @@ from the cache. Set `max_shard_mapping_bytes` for each mapped span and
 leading alignment. Receipt-backed mappings use the same limits.
 
 ```python
-from tensorizer import map_safetensors_index_state_dict
+from torcharchive import map_safetensors_index_state_dict
 
 weights = map_safetensors_index_state_dict(
     "model.safetensors.index.json",
@@ -131,9 +131,9 @@ selected payloads. Keep the resulting report with the independently trusted
 checkpoint revision.
 
 ```sh
-tensorizer fingerprint-safetensors model.safetensors.index.json --sharded \
+torcharchive fingerprint-safetensors model.safetensors.index.json --sharded \
   encoder.weight encoder.bias > selected.fingerprint.json
-tensorizer import-safetensors-index model.safetensors.index.json encoder.tza \
+torcharchive import-safetensors-index model.safetensors.index.json encoder.tza \
   encoder.weight encoder.bias --fingerprint-file selected.fingerprint.json
 ```
 
@@ -153,7 +153,7 @@ checkpoint byte count once all shards are opened. Use this option when only
 part of a Hugging Face checkpoint is present in the local cache.
 
 ```sh
-tensorizer import-safetensors-index model.safetensors.index.json encoder.tza \
+torcharchive import-safetensors-index model.safetensors.index.json encoder.tza \
   encoder.weight --selected-shards-only --tensor-sha256 encoder.weight "$WEIGHT_SHA256"
 ```
 
@@ -170,7 +170,7 @@ bounded payload buffer across tensors. The
 checks a file written by the official Safetensors library.
 
 ```sh
-cat model.safetensors | tensorizer import-safetensors - model.tza encoder.weight \
+cat model.safetensors | torcharchive import-safetensors - model.tza encoder.weight \
   --max-stream-bytes 67108864 --header-sha256 "$HEADER_SHA256" \
   --tensor-sha256 encoder.weight "$WEIGHT_SHA256"
 ```
@@ -192,12 +192,12 @@ destination is `-`. Use file export to stage and verify the output in a
 single source pass before replacing the destination.
 
 ```sh
-tensorizer export-safetensors model.tza - encoder.weight \
-  | tensorizer import-safetensors - encoder.tza encoder.weight --max-stream-bytes 67108864
+torcharchive export-safetensors model.tza - encoder.weight \
+  | torcharchive import-safetensors - encoder.tza encoder.weight --max-stream-bytes 67108864
 ```
 
 ```sh
-tensorizer pack model.pt - | tensorizer export-safetensors - encoder.safetensors \
+torcharchive pack model.pt - | torcharchive export-safetensors - encoder.safetensors \
   encoder.weight --max-stream-bytes 67108864
 ```
 
@@ -213,8 +213,8 @@ incomplete Safetensors frame. Use the default preflight to withhold all
 output when the source fails its initial verification.
 
 ```sh
-tensorizer export-safetensors model.tza - encoder.weight --single-pass \
-  | tensorizer import-safetensors - encoder.tza encoder.weight --max-stream-bytes 67108864
+torcharchive export-safetensors model.tza - encoder.weight --single-pass \
+  | torcharchive import-safetensors - encoder.tza encoder.weight --max-stream-bytes 67108864
 ```
 
 Supply `expected_index_sha256` or `--expected-index-sha256` to select a
@@ -229,8 +229,8 @@ SHA-256 separately from the incoming data, then verify one native frame
 directly from the pipe.
 
 ```sh
-INDEX_SHA256="$(tensorizer export-archive-index model.tza model.index)"
-cat model.tza | tensorizer export-safetensors - encoder.safetensors encoder.weight \
+INDEX_SHA256="$(torcharchive export-archive-index model.tza model.index)"
+cat model.tza | torcharchive export-safetensors - encoder.safetensors encoder.weight \
   --index-file model.index --expected-index-sha256 "$INDEX_SHA256"
 ```
 
@@ -248,8 +248,8 @@ For an encrypted source, use an
 and explicitly allow plaintext output.
 
 ```sh
-SNAPSHOT_SHA256="$(tensorizer export-archive-index model.tze model.index.tze --key-file model.key)"
-cat model.tze | tensorizer export-safetensors - encoder.safetensors encoder.weight \
+SNAPSHOT_SHA256="$(torcharchive export-archive-index model.tze model.index.tze --key-file model.key)"
+cat model.tze | torcharchive export-safetensors - encoder.safetensors encoder.weight \
   --index-file model.index.tze --expected-index-sha256 "$SNAPSHOT_SHA256" \
   --key-file model.key --plaintext-output
 ```
@@ -266,7 +266,7 @@ and checks that a bad native footer preserves the published file.
 #### Read selected remote Safetensors shards
 
 ```sh
-tensorizer import-safetensors-index https://host.example/model.safetensors.index.json \
+torcharchive import-safetensors-index https://host.example/model.safetensors.index.json \
   selected.tza encoder.weight encoder.bias --http --index-sha256 "$TRUSTED_INDEX_SHA256"
 ```
 
@@ -284,7 +284,7 @@ request. Each attempt uses the admitted revision. A different revision or a
 failed tensor digest is terminal.
 
 ```python
-from tensorizer import RemoteSafetensorsIndexReader
+from torcharchive import RemoteSafetensorsIndexReader
 
 with RemoteSafetensorsIndexReader(
     "https://host.example/model.safetensors.index.json", http=True,
@@ -315,7 +315,7 @@ header, and tensor digests. The reader accesses local files and can map a
 selection even when other shards have not been downloaded.
 
 ```python
-from tensorizer import load_s3_safetensors_receipt
+from torcharchive import load_s3_safetensors_receipt
 
 receipt = load_s3_safetensors_receipt(
     "checkpoint.receipt.json", expected_sha256=trusted_receipt_digest
@@ -358,7 +358,7 @@ including aliases outside an explicit selection.
 #### Publish Safetensors shards to versioned S3
 
 ```sh
-tensorizer publish-s3-safetensors model.tza \
+torcharchive publish-s3-safetensors model.tza \
   s3://published-models/checkpoints/model.safetensors.index.json \
   --max-shard-bytes 67108864 --receipt model.receipt.json
 ```
@@ -372,7 +372,7 @@ current index ETag to replace it. The bucket must return non-null object
 version IDs. [S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) · [S3 versioned objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html)
 
 ```python
-from tensorizer import load_s3_safetensors_receipt, publish_s3_safetensors
+from torcharchive import load_s3_safetensors_receipt, publish_s3_safetensors
 
 receipt = publish_s3_safetensors(
     "model.tza", "s3://published-models/checkpoints/model.safetensors.index.json",
@@ -390,9 +390,9 @@ with saved.open_reader() as checkpoint:
 ```
 
 ```sh
-tensorizer inspect-s3-safetensors-receipt model.receipt.json \
+torcharchive inspect-s3-safetensors-receipt model.receipt.json \
   --receipt-sha256 "$TRUSTED_RECEIPT_SHA256"
-tensorizer restore-s3-safetensors model.receipt.json encoder.tza \
+torcharchive restore-s3-safetensors model.receipt.json encoder.tza \
   encoder.weight encoder.bias --receipt-sha256 "$TRUSTED_RECEIPT_SHA256" \
   --max-range-retries 1
 ```
@@ -424,9 +424,9 @@ receipt. Keep the printed catalog fingerprint with the publication receipt in
 a trusted channel.
 
 ```sh
-tensorizer build-safetensors-row-catalog model.receipt.json model.rows \
+torcharchive build-safetensors-row-catalog model.receipt.json model.rows \
   embedding.weight --block-bytes 65536 --receipt-sha256 "$TRUSTED_RECEIPT_SHA256"
-tensorizer read-safetensors-rows model.receipt.json model.rows embedding.tza \
+torcharchive read-safetensors-rows model.receipt.json model.rows embedding.tza \
   embedding.weight 128 256 --catalog-sha256 "$TRUSTED_CATALOG_SHA256"
 ```
 
@@ -459,11 +459,11 @@ the resulting index, header, and tensor digests to build a catalog from its
 HTTP mirror. Keep the printed catalog SHA-256.
 
 ```sh
-tensorizer fingerprint-safetensors model.safetensors.index.json embedding.weight \
+torcharchive fingerprint-safetensors model.safetensors.index.json embedding.weight \
   --sharded > model-fingerprints.json
-ROW_SHA256="$(tensorizer build-safetensors-row-catalog "$INDEX_URL" model.rows embedding.weight \
+ROW_SHA256="$(torcharchive build-safetensors-row-catalog "$INDEX_URL" model.rows embedding.weight \
   --http --fingerprint-file model-fingerprints.json --block-bytes 4096)"
-tensorizer read-safetensors-rows "$INDEX_URL" model.rows selected.npy embedding.weight 128 256 \
+torcharchive read-safetensors-rows "$INDEX_URL" model.rows selected.npy embedding.weight 128 256 \
   --http --catalog-sha256 "$ROW_SHA256" --numpy
 ```
 
@@ -472,7 +472,7 @@ its trusted local shards. Include `--fingerprint-file` to check existing
 trusted index, header, and tensor digests while building the catalog.
 
 ```sh
-ROW_SHA256="$(tensorizer build-safetensors-row-catalog model.safetensors.index.json model.rows embedding.weight \
+ROW_SHA256="$(torcharchive build-safetensors-row-catalog model.safetensors.index.json model.rows embedding.weight \
   --local --block-bytes 4096)"
 ```
 
@@ -491,7 +491,7 @@ payload bytes and verify every fetched digest block.
 
 ```python
 import numpy as np
-from tensorizer import RemoteSafetensorsIndexReader, SafetensorsRowReader
+from torcharchive import RemoteSafetensorsIndexReader, SafetensorsRowReader
 
 def read_embeddings(index_url, catalog_sha256):
     name = "embedding.weight"
@@ -518,7 +518,7 @@ indices in the result. It supports a local index, an HTTP index, and a
 version-pinned S3 receipt.
 
 ```sh
-tensorizer gather-safetensors-rows model.safetensors.index.json model.rows selected.npy \
+torcharchive gather-safetensors-rows model.safetensors.index.json model.rows selected.npy \
   embedding.weight 128 5 128 --local --catalog-sha256 "$ROW_SHA256"
 ```
 
@@ -534,7 +534,7 @@ A catalog built from a cached checkpoint or a byte-identical mirror can
 also authenticate a read-only NumPy mapping of consecutive local rows.
 
 ```python
-from tensorizer import map_safetensors_numpy_rows
+from torcharchive import map_safetensors_numpy_rows
 
 def map_embeddings(catalog_sha256):
     return map_safetensors_numpy_rows(

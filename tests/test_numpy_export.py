@@ -4,14 +4,14 @@ import numpy as np
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
     save_state_dict,
 )
-from tensorizer.archive import CHUNK_BYTES
-from tensorizer.cli import main
+from torcharchive.archive import CHUNK_BYTES
+from torcharchive.cli import main
 from test_http import endpoint as _http_endpoint
 
 endpoint = _http_endpoint
@@ -94,7 +94,7 @@ def test_numpy_export_does_not_publish_corrupted_data_or_replace_the_source(
         with pytest.raises(IntegrityError, match="weight.*SHA-256"):
             reader.export_numpy_array("weight", target)
         assert target.read_bytes() == incumbent
-        assert not list(tmp_path.glob(".tensorizer-*"))
+        assert not list(tmp_path.glob(".torcharchive-*"))
         endpoint.archive = original
         reader.export_numpy_array("weight", target)
     np.testing.assert_array_equal(np.load(target, allow_pickle=False), expected)

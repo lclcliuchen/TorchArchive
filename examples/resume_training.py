@@ -7,7 +7,7 @@ from time import perf_counter
 
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     TorchCheckpointReader,
     save_torch_checkpoint,
@@ -69,7 +69,7 @@ def main():
     for batch in batches[:checkpoint_step]:
         _step(model, optimizer, scheduler, batch)
 
-    with TemporaryDirectory(prefix="tensorizer-training-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-training-") as directory:
         checkpoint = Path(directory) / "training.tza"
         model_state = model.state_dict()
         model_bytes = sum(

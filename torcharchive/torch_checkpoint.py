@@ -36,7 +36,7 @@ from .format import (
     tensor_nbytes,
 )
 
-_MARKER = "__tensorizer_torch_checkpoint__"
+_MARKER = "__torcharchive_torch_checkpoint__"
 _VERSION = 1
 _MAX_DEPTH = 64
 _MAX_NODES = 250_000

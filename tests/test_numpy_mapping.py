@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -125,7 +125,7 @@ def test_mapping_rejects_a_protected_archive(tmp_path):
 def test_raw_mapping_honors_regular_file_region_and_preserves_the_caller_cursor(
     tmp_path,
 ):
-    from tensorizer import ArchiveWriter
+    from torcharchive import ArchiveWriter
 
     path = tmp_path / "container.bin"
     values = torch.arange(1 << 17, dtype=torch.int16)
@@ -245,7 +245,7 @@ def test_numpy_batch_closes_failed_mapping_on_last_selected_digest(
 def test_numpy_mapping_rejects_an_inode_revision_change_during_verification(
     tmp_path, monkeypatch
 ):
-    from tensorizer import _mapped_numpy
+    from torcharchive import _mapped_numpy
 
     source = tmp_path / "batch.tza"
     save_state_dict({"data": torch.arange(7)}, source)
@@ -269,7 +269,7 @@ def test_local_shards_open_each_selected_file_once_and_preserve_requested_order(
 ):
     from contextlib import contextmanager
 
-    from tensorizer import ShardedArchiveReader, split_archive
+    from torcharchive import ShardedArchiveReader, split_archive
 
     source, manifest = tmp_path / "state.tza", tmp_path / "state.tzm"
     values = {

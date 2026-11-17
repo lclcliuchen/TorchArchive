@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import torch
 from safetensors.torch import save_file
 
-from tensorizer import (
+from torcharchive import (
     fingerprint_safetensors,
     fingerprint_safetensors_index,
     map_safetensors_index_state_dict,
@@ -27,7 +27,7 @@ def main():
     prediction = model(batch).detach()
 
     with TemporaryDirectory(
-        prefix="tensorizer-mapped-safetensors-"
+        prefix="torcharchive-mapped-safetensors-"
     ) as directory:
         directory = Path(directory)
         single = directory / "model.safetensors"

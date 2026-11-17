@@ -6,7 +6,7 @@ from urllib.parse import quote
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     IntegrityError,
     RemoteShardedArchiveReader,
@@ -16,7 +16,7 @@ from tensorizer import (
     save_state_dict,
     split_archive,
 )
-from tensorizer.cli import main
+from torcharchive.cli import main
 from test_remote_shards import _endpoint
 from test_s3_shards import _loopback
 
@@ -103,7 +103,7 @@ def test_late_failure_keeps_prior_index_and_does_not_publish_generation(
             )
     assert output.read_bytes() == previous
     assert set(tmp_path.glob("model-shards-*")) == previous_dirs
-    assert not list(tmp_path.glob(".tensorizer-safetensors-*"))
+    assert not list(tmp_path.glob(".torcharchive-safetensors-*"))
 
 
 def test_sharded_export_rejects_input_alias_and_needs_encryption_consent(

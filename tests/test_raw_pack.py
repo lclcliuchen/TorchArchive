@@ -6,14 +6,14 @@ import struct
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     ArchiveWriter,
     IntegrityError,
     pack_raw_archive,
 )
-from tensorizer.archive import CHUNK_BYTES
-from tensorizer.cli import main
+from torcharchive.archive import CHUNK_BYTES
+from torcharchive.cli import main
 
 
 @pytest.mark.parametrize("compression", ["raw", "zlib"])
@@ -132,7 +132,7 @@ def test_cli_packs_manifest_order_and_preserves_output_after_bad_last_file(
     with pytest.raises(IntegrityError, match="expected 4"):
         pack_raw_archive(manifest, output)
     assert output.read_bytes() == previous
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_encrypted_raw_pack_uses_same_logical_payload(tmp_path):

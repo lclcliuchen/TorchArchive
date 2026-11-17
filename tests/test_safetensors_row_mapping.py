@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     IntegrityError,
     build_local_safetensors_row_catalog,
@@ -211,7 +211,7 @@ def test_mapped_torch_rows_match_embedding_inference_and_keep_edits_private(
 def test_gather_local_safetensors_rows_reuses_a_page_buffer_and_output(
     cached_rows, monkeypatch
 ):
-    from tensorizer import gather_safetensors_numpy_rows_into
+    from torcharchive import gather_safetensors_numpy_rows_into
 
     index, _, catalog, anchor, values, _ = cached_rows
     indices = (522, 3, 521, 3, 259)
@@ -264,7 +264,7 @@ def test_gather_local_safetensors_rows_reuses_a_page_buffer_and_output(
 def test_gather_local_safetensors_rows_keeps_source_intact_and_rejects_late_digest(
     cached_rows, tmp_path
 ):
-    from tensorizer import gather_safetensors_numpy_rows_into
+    from torcharchive import gather_safetensors_numpy_rows_into
 
     index, member, catalog, anchor, expected, _ = cached_rows
     wire = member.read_bytes()
@@ -320,7 +320,7 @@ def test_gather_local_safetensors_rows_keeps_source_intact_and_rejects_late_dige
 def test_sparse_safetensors_export_publishes_numpy_in_requested_order(
     cached_rows, tmp_path, monkeypatch
 ):
-    from tensorizer import export_safetensors_numpy_rows
+    from torcharchive import export_safetensors_numpy_rows
 
     index, member, catalog, anchor, expected, opaque = cached_rows
     output = tmp_path / "selected.npy"
@@ -384,7 +384,7 @@ def test_sparse_safetensors_export_publishes_numpy_in_requested_order(
             index, catalog, output, "embedding", indices, expected_sha256=anchor
         )
     assert output.read_bytes() == original_output
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
     with pytest.raises(ValueError, match="Input and output"):
         export_safetensors_numpy_rows(

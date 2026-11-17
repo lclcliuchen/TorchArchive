@@ -12,7 +12,7 @@ from threading import Thread
 import torch
 from safetensors.torch import load, save_file
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     export_safetensors_stream,
     import_safetensors_stream,
@@ -23,7 +23,7 @@ def main():
     torch.set_num_threads(1)
     expected = torch.arange(64, dtype=torch.float32).reshape(8, 8)
     name = "encoder.weight"
-    with TemporaryDirectory(prefix="tensorizer-safetensors-pipe-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-safetensors-pipe-") as directory:
         directory = Path(directory)
         source, output = (
             directory / "model.safetensors",

@@ -5,7 +5,7 @@ from threading import Barrier, Event, current_thread
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     ArchiveWriter,
@@ -123,7 +123,7 @@ def test_direct_sharded_writer_checks_cpu_mutation_before_publishing(
 def test_direct_sharded_writer_handles_cancellation_and_encryption(
     tmp_path, monkeypatch
 ):
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     manifest = tmp_path / "model.tzm"
     state = _state()
     cancellation = Event()
@@ -159,7 +159,7 @@ def test_direct_sharded_writer_handles_cancellation_and_encryption(
 def test_direct_sharded_writer_uses_the_requested_bounded_cpu_workers(
     tmp_path, monkeypatch
 ):
-    from tensorizer._archive_encode import _TensorEncoding
+    from torcharchive._archive_encode import _TensorEncoding
 
     state = _state()
     sequential, threaded = tmp_path / "serial.tzm", tmp_path / "parallel.tzm"
@@ -216,7 +216,7 @@ def test_direct_sharded_writer_keeps_mixed_codecs_and_maps_hot_weights(
 
 
 def test_cli_packs_selected_state_shards_with_named_codecs(tmp_path, capsys):
-    from tensorizer.cli import main
+    from torcharchive.cli import main
 
     state = _state()
     source, manifest, archive = (

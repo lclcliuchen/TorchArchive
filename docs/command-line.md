@@ -1,16 +1,16 @@
 # Use the command line
 
 Verify, inspect, and convert archives from a shell. Inspect the options for
-an individual command with `tensorizer COMMAND --help`.
+an individual command with `torcharchive COMMAND --help`.
 
 ## Command line
 
 ```sh
-tensorizer pack model.pt model.tza --compression zlib
-tensorizer list model.tza --json
-tensorizer verify model.tza
-tensorizer repack model.tza weights.tza weight --compression zlib
-tensorizer unpack model.tza weights.pt weight bias
+torcharchive pack model.pt model.tza --compression zlib
+torcharchive list model.tza --json
+torcharchive verify model.tza
+torcharchive repack model.tza weights.tza weight --compression zlib
+torcharchive unpack model.tza weights.pt weight bias
 ```
 
 `pack` reads a tensor state dictionary produced by `torch.save` using
@@ -20,7 +20,7 @@ mappable in an otherwise compressed checkpoint.
 [`pack-shards`](sharded-checkpoints.md#save-a-state-dictionary-directly-as-shards)
 writes selected state directly to independent shard files.
 `unpack` can accept tensor names to export a subset. The same
-commands are available through `python -m tensorizer`. Pass
+commands are available through `python -m torcharchive`. Pass
 `--compression preserve` to `repack`, `repack-stream`, `split-archive`, or
 `merge-shards` to keep each selected tensor's verified raw or zlib bytes.
 Use [`split-stream`](sharded-checkpoints.md#publish-shards-from-a-native-pipe)
@@ -29,8 +29,8 @@ to publish verified shards from one native frame on standard input.
 ### Estimate tensor storage
 
 ```sh
-tensorizer list model.tza --summary
-tensorizer list https://storage.example/model.tza --http --summary
+torcharchive list model.tza --summary
+torcharchive list https://storage.example/model.tza --http --summary
 ```
 
 The JSON report lists the tensor count, decoded bytes (`nbytes`), stored
@@ -48,7 +48,7 @@ tensor sizes. The command checks the index before reading selected payloads or
 replacing the output file.
 
 ```sh
-tensorizer unpack model.tza weights.pt weight bias --max-selection-bytes 25165824
+torcharchive unpack model.tza weights.pt weight bias --max-selection-bytes 25165824
 ```
 
 Use `-` as the source for `list`, `verify`, `unpack`, or `export-numpy` to
@@ -58,7 +58,7 @@ an input ending at EOF or `--stream-bytes` to consume one exact frame. Set
 scratch directory.
 
 ```sh
-cat model.tza | tensorizer verify - weight --max-stream-bytes 10485760
+cat model.tza | torcharchive verify - weight --max-stream-bytes 10485760
 ```
 
 Pass `-` as the destination for `pack` to write only archive bytes to
@@ -68,8 +68,8 @@ incomplete frame. Prefer a file destination when publishing a local archive
 with atomic replacement.
 
 ```sh
-tensorizer pack model.pt - --compression zlib | \
-  tensorizer verify - weight --max-stream-bytes 10485760
+torcharchive pack model.pt - --compression zlib | \
+  torcharchive verify - weight --max-stream-bytes 10485760
 ```
 
 Use `export-numpy` to write a single named tensor to a standard `.npy` file.
@@ -80,7 +80,7 @@ to store NumPy void items for formats such as bfloat16. For an encrypted
 source, provide `--key-file` and explicitly request `--plaintext-output`.
 
 ```sh
-tensorizer export-numpy model.tza weight.npy weight
+torcharchive export-numpy model.tza weight.npy weight
 ```
 
 Set `--max-range-retries` with `list`, `verify`, `unpack`, `export-numpy`,
@@ -89,7 +89,7 @@ archive revision.
 This budget is per request. Digest and version failures remain terminal.
 
 ```sh
-tensorizer verify https://example.com/model.tza weight --http --max-range-retries 1
+torcharchive verify https://example.com/model.tza weight --http --max-range-retries 1
 ```
 
 Use `import-numpy` to bring a C-order `.npy` file back into a native archive.
@@ -104,10 +104,10 @@ Use `--expected-sha256` with a trusted digest of the canonical little-endian
 tensor bytes, or `--key-file` to encrypt the new archive.
 
 ```sh
-tensorizer import-numpy weight.npy restored.tza weight --compression zlib
+torcharchive import-numpy weight.npy restored.tza weight --compression zlib
 ```
 
-When writing PyTorch CPU tensors, Tensorizer reads strided views in logical
+When writing PyTorch CPU tensors, TorchArchive reads strided views in logical
 row-major order and uses contiguous conversion blocks of up to 1 MiB. This
 covers transposed and channels-last tensors, repeated views, and conjugated
 values. The archive stores values in a packed layout. Each active CPU encoder
@@ -122,7 +122,7 @@ bytes. It accepts an iterable of contiguous buffers in row-major order and can
 verify an expected SHA-256 before publishing the archive.
 
 ```python
-from tensorizer import ArchiveWriter
+from torcharchive import ArchiveWriter
 
 with open("weight.f32", "rb") as payload, ArchiveWriter("weights.tza") as writer:
     writer.add_bytes("weight", "float32", (2, 3), iter(lambda: payload.read(65536), b""))
@@ -139,7 +139,7 @@ declared byte length.
 ```
 
 ```sh
-tensorizer pack-raw weights.json weights.tza --compression zlib
+torcharchive pack-raw weights.json weights.tza --compression zlib
 ```
 
 `--key-file` encrypts the output. A size mismatch, digest mismatch, or source

@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     IntegrityError,
     RemoteShardedArchiveReader,
@@ -19,8 +19,8 @@ from tensorizer import (
     publish_s3_shards,
     save_state_dict,
 )
-from tensorizer.cli import main
-from tensorizer.shards import ShardedArchiveReader, split_archive
+from torcharchive.cli import main
+from torcharchive.shards import ShardedArchiveReader, split_archive
 from test_s3_publish import Config, _S3Handler, boto3
 
 _MIB = 1 << 20
@@ -183,7 +183,7 @@ def test_publish_generation_before_manifest_and_reuse_idempotently(
     tmp_path, loopback, encrypt
 ):
     if encrypt:
-        pytest.importorskip("tensorizer._aead")
+        pytest.importorskip("torcharchive._aead")
     key = _KEY if encrypt else None
     server, client = loopback
     manifest, files, values = _checkpoint(tmp_path / "source", key=key)
@@ -427,7 +427,7 @@ def test_unresolved_create_conflict_does_not_retry_a_write(
 def test_manifest_byte_limit_precedes_s3_access(
     tmp_path, loopback, monkeypatch
 ):
-    from tensorizer import s3_shards
+    from torcharchive import s3_shards
 
     server, client = loopback
     manifest, _, _ = _checkpoint(tmp_path / "source")
@@ -514,7 +514,7 @@ def test_multipart_shard_cancellation_aborts_then_safe_retry(
     [
         (_DESTINATION + "?versionId=prior", "cannot specify a version ID"),
         (
-            "s3://synthetic-models/.tensorizer-shards-abcd1234/model.tzm",
+            "s3://synthetic-models/.torcharchive-shards-abcd1234/model.tzm",
             "inside a shard generation",
         ),
         ("s3://synthetic-models/bad/../model.tzm", "unambiguous"),

@@ -7,7 +7,7 @@ from threading import Event, Thread
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     ArchiveWriter,
@@ -18,7 +18,7 @@ from tensorizer import (
     split_archive,
     split_archive_stream,
 )
-from tensorizer.archive import CHUNK_BYTES
+from torcharchive.archive import CHUNK_BYTES
 
 
 @pytest.fixture
@@ -73,7 +73,7 @@ def test_split_native_pipe_matches_seekable_shards_and_retains_next_record(
         with os.fdopen(read_fd, "rb") as stream:
             with monkeypatch.context() as patch:
                 patch.setattr(
-                    "tensorizer.archive.tempfile.TemporaryFile", no_spool
+                    "torcharchive.archive.tempfile.TemporaryFile", no_spool
                 )
                 assert (
                     split_archive_stream(
@@ -152,7 +152,7 @@ def test_forward_split_checks_metadata_before_payload_and_discards_failed_genera
             )
     assert os.link is linked
     assert not manifest.exists() and not list(
-        tmp_path.glob(".tensorizer-shards-*")
+        tmp_path.glob(".torcharchive-shards-*")
     )
 
     with ArchiveReader(source) as reader:
@@ -162,7 +162,7 @@ def test_forward_split_checks_metadata_before_payload_and_discards_failed_genera
     with pytest.raises(ArchiveError, match="Invalid compressed data"):
         split_archive_stream(io.BytesIO(damaged), snapshot, manifest, **options)
     assert not manifest.exists() and not list(
-        tmp_path.glob(".tensorizer-shards-*")
+        tmp_path.glob(".torcharchive-shards-*")
     )
 
 
@@ -194,14 +194,14 @@ def test_forward_split_checks_cancellation_while_skipping_an_input_tensor(
         )
     assert CHUNK_BYTES <= incoming.tell() < len(complete)
     assert not manifest.exists() and not list(
-        tmp_path.glob(".tensorizer-shards-*")
+        tmp_path.glob(".torcharchive-shards-*")
     )
 
 
 def test_forward_split_rekeys_encrypted_shards_after_late_authentication(
     tmp_path,
 ):
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     source_key, target_key = bytes(range(32)), b"\x32" * 32
     source, snapshot, manifest = (
         tmp_path / name
@@ -227,7 +227,7 @@ def test_forward_split_rekeys_encrypted_shards_after_late_authentication(
             io.BytesIO(corrupted), snapshot, manifest, **options
         )
     assert not manifest.exists() and not list(
-        tmp_path.glob(".tensorizer-shards-*")
+        tmp_path.glob(".torcharchive-shards-*")
     )
     split_archive_stream(io.BytesIO(physical), snapshot, manifest, **options)
     with pytest.raises(IntegrityError, match="authentication failed"):

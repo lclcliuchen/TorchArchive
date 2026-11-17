@@ -919,7 +919,7 @@ def export_safetensors_index(
         strings = {"format": "pt", **(strings or {})}
         groups = _shard_groups(reader, selected, budget)
         with tempfile.TemporaryDirectory(
-            dir=output_directory.path, prefix=".tensorizer-safetensors-"
+            dir=output_directory.path, prefix=".torcharchive-safetensors-"
         ) as stage_path:
             stage = Path(stage_path)
             fingerprints, files = {}, {}

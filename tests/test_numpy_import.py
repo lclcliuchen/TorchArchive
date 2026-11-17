@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -12,8 +12,8 @@ from tensorizer import (
     numpy_io,
     save_state_dict,
 )
-from tensorizer.archive import CHUNK_BYTES
-from tensorizer.cli import main
+from torcharchive.archive import CHUNK_BYTES
+from torcharchive.cli import main
 
 
 def test_numpy_import_converts_big_endian_complex_lanes_in_bounded_chunks(
@@ -118,7 +118,7 @@ def test_numpy_import_bounds_header_and_validates_payload_length_and_digest(
     with pytest.raises(IntegrityError, match="SHA-256 verification failed"):
         import_numpy_array(source, target, "values", expected_sha256="0" * 64)
     assert target.read_bytes() == b"existing checkpoint"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_numpy_import_rejects_input_replaced_during_payload_read(
@@ -143,7 +143,7 @@ def test_numpy_import_rejects_input_replaced_during_payload_read(
     with pytest.raises(IntegrityError, match="input changed during conversion"):
         import_numpy_array(source, target, "values")
     assert target.read_bytes() == b"existing checkpoint"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_numpy_import_round_trips_opaque_scalar_and_empty_shapes(tmp_path):

@@ -189,7 +189,7 @@ def _descriptor(dtype, shape, stored_bytes):
     if encoding is None:
         if not stored_bytes:
             raise ArchiveError(
-                f"The upstream v5 reader cannot load an empty opaque dtype {dtype!r}"
+                f"The v5 reader cannot load an empty opaque dtype {dtype!r}"
             )
         encoding = f"<V{DTYPES[dtype][0]}\0torch.{dtype}"
     dtype_bytes = encoding.encode("ascii")
@@ -329,7 +329,7 @@ def _secret_box(key):
         if error.name != "nacl":
             raise
         raise ArchiveError(
-            "Legacy encrypted archives require the tensorizer[legacy-encryption] extra"
+            "Legacy encrypted archives require the torcharchive[legacy-encryption] extra"
         ) from None
     return SecretBox(key)
 
@@ -427,7 +427,7 @@ def export_legacy_archive(
     redis_client=None,
     timeout=DEFAULT_HTTP_TIMEOUT,
 ):
-    """Export selected records to an atomically replaced Tensorizer wire v5 file."""
+    """Export selected records to an atomically replaced TorchArchive wire v5 file."""
     if plaintext_output:
         if encryption_key is not None:
             raise ValueError(

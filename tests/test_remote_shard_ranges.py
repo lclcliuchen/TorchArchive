@@ -4,7 +4,7 @@ from urllib.parse import quote
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     IntegrityError,
     RemoteShardedArchiveReader,
@@ -13,8 +13,8 @@ from tensorizer import (
     save_state_dict,
     split_archive,
 )
-from tensorizer.archive import CHUNK_BYTES
-from tensorizer.cli import main
+from torcharchive.archive import CHUNK_BYTES
+from torcharchive.cli import main
 from test_remote_shards import _endpoint
 from test_s3_shards import _loopback
 
@@ -108,7 +108,7 @@ def test_http_rejects_bad_manifest_and_payload_before_output_publication(
         with pytest.raises(SystemExit, match="1"):
             main(args)
         assert output.read_bytes() == previous
-        assert not list(tmp_path.glob(".tensorizer-merge-*"))
+        assert not list(tmp_path.glob(".torcharchive-merge-*"))
         with pytest.raises(IntegrityError, match="SHA-256"):
             with RemoteShardedArchiveReader(location, http=True) as reader:
                 reader.read("selected")

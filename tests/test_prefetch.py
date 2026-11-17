@@ -4,15 +4,15 @@ import threading
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
     save_state_dict,
 )
-from tensorizer._prefetch import RangePrefetch
-from tensorizer._ranges import MAX_RANGE_BYTES
-from tensorizer.cli import main
+from torcharchive._prefetch import RangePrefetch
+from torcharchive._ranges import MAX_RANGE_BYTES
+from torcharchive.cli import main
 
 require_pread = pytest.mark.skipif(
     not hasattr(os, "pread"), reason="requires POSIX positional reads"
@@ -80,7 +80,7 @@ def test_prefetch_refuses_local_in_place_changes_after_open(tmp_path):
 
 @require_pread
 def test_encrypted_prefetch_authenticates_blocks(tmp_path):
-    framing = pytest.importorskip("tensorizer._aead")
+    framing = pytest.importorskip("torcharchive._aead")
     key = bytes(range(32))
     path = tmp_path / "weights.tze"
     source = torch.arange(3 * MAX_RANGE_BYTES + 9, dtype=torch.uint8)

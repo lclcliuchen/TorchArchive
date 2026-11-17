@@ -1,4 +1,4 @@
-"""Authenticated random-access framing for a Tensorizer v2 byte stream."""
+"""Authenticated random-access framing for a TorchArchive v2 byte stream."""
 
 import hashlib
 import hmac
@@ -29,7 +29,7 @@ HEADER = struct.Struct("<8s32s")
 LENGTH = struct.Struct("<Q")
 FOOTER_BYTES = LENGTH.size + TAG_BYTES
 _FOOTER_NONCE = bytes(12)
-_KDF_CONTEXT = b"tensorizer/tze1/aes256-gcm/"
+_KDF_CONTEXT = b"torcharchive/tze1/aes256-gcm/"
 
 
 def _physical_size(size):
@@ -176,7 +176,7 @@ class EncryptedReader:
         magic, salt = HEADER.unpack(header)
         if magic != ENCRYPTED_MAGIC:
             raise ArchiveError(
-                "Expected an encrypted Tensorizer archive with a supported version"
+                "Expected an encrypted TorchArchive archive with a supported version"
             )
         self._keys = _ArchiveKeys(master_key, header, salt)
         footer = self._read_exact(physical_size - FOOTER_BYTES, FOOTER_BYTES)
@@ -335,7 +335,7 @@ class EncryptedStreamReader:
         magic, salt = HEADER.unpack(header)
         if magic != ENCRYPTED_MAGIC:
             raise ArchiveError(
-                "Expected an encrypted Tensorizer archive with a supported version"
+                "Expected an encrypted TorchArchive archive with a supported version"
             )
         self._keys = _ArchiveKeys(key, header, salt)
         expected_footer = self._keys.footer(size)

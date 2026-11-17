@@ -10,7 +10,7 @@ integrity failure checks, and comparisons between local and remote loading.
 
 ```python
 import torch
-from tensorizer import ArchiveReader, load_state_dict, save_state_dict
+from torcharchive import ArchiveReader, load_state_dict, save_state_dict
 
 model = torch.nn.Linear(4, 2)
 save_state_dict(model.state_dict(), "model.tza")
@@ -67,7 +67,7 @@ canonical little-endian bytes of the named dtype.
 
 ```python
 import numpy as np
-from tensorizer import ArchiveWriter
+from torcharchive import ArchiveWriter
 
 weights = np.load("weights.npy", mmap_mode="r", allow_pickle=False)
 with ArchiveWriter("weights.tza") as archive:
@@ -86,7 +86,7 @@ work with archives opened in a regular file region with
 reader closes.
 
 ```python
-from tensorizer import ArchiveReader
+from torcharchive import ArchiveReader
 
 with ArchiveReader("model.tza") as checkpoint:
     parameters = checkpoint.map_numpy_many(
@@ -137,7 +137,7 @@ in bounded blocks. The journal budget uses the destination tensor's size.
 
 ```python
 import torch
-from tensorizer import ArchiveReader
+from torcharchive import ArchiveReader
 
 with ArchiveReader("model.tza") as archive:
     info = archive.info("weight")
@@ -342,7 +342,7 @@ the reader closes.
 
 ```python
 import torch
-from tensorizer import ArchiveReader
+from torcharchive import ArchiveReader
 
 mapped_model = torch.nn.Linear(4, 2, device="meta")
 with ArchiveReader("model.tza") as checkpoint:

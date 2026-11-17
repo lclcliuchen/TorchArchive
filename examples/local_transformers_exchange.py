@@ -1,4 +1,4 @@
-"""Round-trip a sharded Llama and a local vocabulary through Tensorizer."""
+"""Round-trip a sharded Llama and a local vocabulary through TorchArchive."""
 
 import hashlib
 import json
@@ -16,7 +16,7 @@ from transformers import (
     PreTrainedTokenizerFast,
 )
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     export_safetensors_index,
     fingerprint_safetensors_index,
@@ -230,7 +230,7 @@ def main():
     torch.manual_seed(527)
     tokenizer = vocabulary()
     model = train(tokenizer)
-    with TemporaryDirectory(prefix="tensorizer-text-") as root:
+    with TemporaryDirectory(prefix="torcharchive-text-") as root:
         folder = Path(root)
         package, archive = folder / "package", folder / "language.tza"
         with TemporaryDirectory(dir=root) as source:

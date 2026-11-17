@@ -5,7 +5,7 @@ from collections import OrderedDict
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -15,8 +15,8 @@ from tensorizer import (
     save_state_dict,
     save_torch_checkpoint,
 )
-from tensorizer.cli import main
-from tensorizer.torch_checkpoint import _MARKER
+from torcharchive.cli import main
+from torcharchive.torch_checkpoint import _MARKER
 
 
 class _UserClass:
@@ -325,7 +325,7 @@ def test_corrupt_storage_keeps_existing_pytorch_export(tmp_path):
 def test_cli_structured_checkpoint_and_explicit_encrypted_export(
     tmp_path, capsys
 ):
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     source, archive, output, key = (
         tmp_path / name for name in ("source.pt", "model.tze", "out.pt", "key")
     )

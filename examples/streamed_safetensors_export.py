@@ -12,7 +12,7 @@ from _pipe_input import source_pipe
 from safetensors import SafetensorError
 from safetensors.torch import load
 
-from tensorizer import (
+from torcharchive import (
     IntegrityError,
     export_archive_index,
     export_safetensors,
@@ -51,7 +51,7 @@ def main():
     torch.set_num_threads(1)
     weights = torch.arange(524288, dtype=torch.float32).reshape(4096, 128)
     with (
-        TemporaryDirectory(prefix="tensorizer-safetensors-pipe-") as scratch,
+        TemporaryDirectory(prefix="torcharchive-safetensors-pipe-") as scratch,
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
         root = Path(scratch)

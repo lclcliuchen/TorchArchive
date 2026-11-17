@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -97,7 +97,7 @@ def test_numpy_shards_reject_bad_size_type_budget_or_checksum(tmp_path):
             opaque_dtypes={"opaque": "float32"},
         )
     assert not destination.exists()
-    assert not list(tmp_path.glob(".tensorizer-shards-*"))
+    assert not list(tmp_path.glob(".torcharchive-shards-*"))
 
 
 def test_numpy_shards_recheck_source_inode_and_cancel_before_publication(
@@ -122,7 +122,7 @@ def test_numpy_shards_recheck_source_inode_and_cancel_before_publication(
         with pytest.raises(IntegrityError, match="NumPy input .* changed"):
             import_numpy_shards(sources, destination, **settings)
     assert not destination.exists() and not list(
-        tmp_path.glob(".tensorizer-shards-*")
+        tmp_path.glob(".torcharchive-shards-*")
     )
 
     event = Event()
@@ -136,14 +136,14 @@ def test_numpy_shards_recheck_source_inode_and_cancel_before_publication(
         with pytest.raises(ShardPublicationCancelled):
             import_numpy_shards(sources, destination, cancel=event, **settings)
     assert not destination.exists() and not list(
-        tmp_path.glob(".tensorizer-shards-*")
+        tmp_path.glob(".torcharchive-shards-*")
     )
 
 
 def test_fortran_numpy_members_stream_in_c_order_and_keep_canonical_digests(
     tmp_path,
 ):
-    from tensorizer import import_numpy_array
+    from torcharchive import import_numpy_array
 
     source = tmp_path / "matrix.npy"
     matrix = np.asfortranarray(
@@ -177,7 +177,7 @@ def test_cli_imports_numpy_shards_from_a_portable_json_manifest(
 ):
     import json
 
-    from tensorizer.cli import main
+    from torcharchive.cli import main
 
     input_root = tmp_path / "inputs"
     data = input_root / "values"

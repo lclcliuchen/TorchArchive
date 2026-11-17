@@ -7,14 +7,14 @@ import threading
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
     import_safetensors,
     import_safetensors_stream,
 )
-from tensorizer.safetensors_io import _read_header
+from torcharchive.safetensors_io import _read_header
 from test_archive_nonseekable import _BlockingInput
 
 
@@ -91,7 +91,7 @@ def test_official_safetensors_stream_converts_a_selection_over_a_real_pipe(
         for name in selected:
             assert restored[name].equal(values[name])
             assert restored.info(name).sha256 == digests[name]
-        assert restored.state_metadata["__tensorizer_safetensors__"][
+        assert restored.state_metadata["__torcharchive_safetensors__"][
             "strings"
         ] == {"producer": "tensor fixtures"}
 
@@ -125,7 +125,7 @@ def test_safetensors_stream_rejects_truncation_and_wrong_digest_without_publicat
             tensor_sha256={name: "0" * 64},
         )
     assert destination.read_bytes() == b"previous model"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_safetensors_stream_checks_header_limits_pins_and_output_alias_before_transfer(
@@ -206,7 +206,7 @@ def test_cli_import_safetensors_uses_bounded_stdin_and_trusted_header(
     command = [
         sys.executable,
         "-m",
-        "tensorizer",
+        "torcharchive",
         "import-safetensors",
         "-",
         str(output),
@@ -296,7 +296,7 @@ def test_local_import_checks_trusted_header_and_only_selected_payloads(
 def test_local_cli_accepts_payload_pins_and_rejects_duplicates(
     tmp_path, safetensors_frame
 ):
-    from tensorizer.cli import main
+    from torcharchive.cli import main
 
     source, wire, values, records, base, header, _ = safetensors_frame
     record = records["middle"]

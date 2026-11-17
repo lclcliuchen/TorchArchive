@@ -1,4 +1,4 @@
-"""Content-addressed updates between local native Tensorizer checkpoints."""
+"""Content-addressed updates between local native TorchArchive checkpoints."""
 
 import hashlib
 import json
@@ -27,9 +27,9 @@ from .format import (
     tensor_nbytes,
 )
 
-_MARKER = "__tensorizer_delta__"
+_MARKER = "__torcharchive_delta__"
 _VERSION = 1
-_IDENTITY = b"Tensorizer checkpoint identity v1\n"
+_IDENTITY = b"TorchArchive checkpoint identity v1\n"
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 

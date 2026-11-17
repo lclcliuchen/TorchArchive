@@ -5,13 +5,13 @@ from contextlib import closing
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
     save_state_dict,
 )
-from tensorizer.archive import CHUNK_BYTES
+from torcharchive.archive import CHUNK_BYTES
 
 
 class _TrackedFile(io.BufferedReader):
@@ -82,7 +82,7 @@ def test_local_raw_direct_read_checks_digest_and_honors_unverified_option(
 def test_raw_read_during_prefetch_consumes_the_active_range_plan(
     tmp_path, monkeypatch
 ):
-    from tensorizer import archive
+    from torcharchive import archive
 
     path = tmp_path / "source.tza"
     state = {"first": torch.arange(31), "last": torch.ones(32)}

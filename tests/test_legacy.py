@@ -6,8 +6,8 @@ from dataclasses import dataclass
 import pytest
 import torch
 
-from tensorizer import ArchiveError, ArchiveReader, IntegrityError
-from tensorizer.legacy import LegacyArchiveReader, migrate_legacy_archive
+from torcharchive import ArchiveError, ArchiveReader, IntegrityError
+from torcharchive.legacy import LegacyArchiveReader, migrate_legacy_archive
 
 
 @dataclass(frozen=True)

@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -24,7 +24,7 @@ def main():
     materialization_limit = 1 << 20
     assert expected.nbytes > materialization_limit
 
-    with TemporaryDirectory(prefix="tensorizer-numpy-array-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-numpy-array-") as directory:
         directory = Path(directory)
         source = directory / "model.tza"
         damaged = directory / "damaged.tza"

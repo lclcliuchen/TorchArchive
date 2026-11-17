@@ -4,7 +4,7 @@ from collections import OrderedDict
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -18,9 +18,9 @@ from tensorizer import (
     save_state_dict,
     save_torch_checkpoint,
 )
-from tensorizer.cli import main
-from tensorizer.format import FOOTER
-from tensorizer.torch_checkpoint import _MARKER
+from torcharchive.cli import main
+from torcharchive.format import FOOTER
+from torcharchive.torch_checkpoint import _MARKER
 from test_http import endpoint as _http_endpoint
 
 endpoint = _http_endpoint
@@ -174,7 +174,7 @@ def test_preexisting_destination_survives_invalid_path_bad_storage_and_source_al
     with pytest.raises(IntegrityError, match="storage/0.*SHA-256"):
         export_torch_checkpoint(archive, output, paths=[("model",)])
     assert output.read_bytes() == b"keep previous export"
-    assert not list(tmp_path.glob(".tensorizer-*"))
+    assert not list(tmp_path.glob(".torcharchive-*"))
 
 
 def test_native_index_budget_rejects_before_loading_metadata(tmp_path):
@@ -254,7 +254,7 @@ def test_cli_exports_a_subtree_or_joint_tuple(tmp_path):
 def test_encrypted_native_checkpoint_selection_preserves_export_plaintext_intent(
     tmp_path,
 ):
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     archive, output = tmp_path / "training.tze", tmp_path / "model.pt"
     key = bytes(range(32))
     save_torch_checkpoint(_state(), archive, encryption_key=key)

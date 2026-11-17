@@ -7,13 +7,13 @@ import numpy as np
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
     save_state_dict,
 )
-from tensorizer.archive import CHUNK_BYTES
+from torcharchive.archive import CHUNK_BYTES
 
 
 class _ShortInput(io.BytesIO):
@@ -121,7 +121,7 @@ def test_archive_stream_rejects_bad_regions_and_text_before_payload_reads(
     with pytest.raises(ArchiveError, match="exceeds the input file"):
         ArchiveReader.from_file(source, offset=6, length=len(payload) + 100)
     assert source.tell() == 3
-    with pytest.raises(ArchiveError, match="Invalid Tensorizer v2 footer"):
+    with pytest.raises(ArchiveError, match="Invalid TorchArchive v2 footer"):
         ArchiveReader.from_file(source, offset=6, length=len(payload) - 3)
     assert source.tell() == 3
     with pytest.raises(TypeError, match="binary stream"):

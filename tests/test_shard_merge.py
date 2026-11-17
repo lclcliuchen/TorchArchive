@@ -8,14 +8,14 @@ from collections import OrderedDict
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     ArchiveWriter,
     IntegrityError,
 )
-from tensorizer.archive import save_state_dict
-from tensorizer.shards import (
+from torcharchive.archive import save_state_dict
+from torcharchive.shards import (
     ShardedArchiveReader,
     ShardPublicationCancelled,
     merge_sharded_archive,
@@ -183,7 +183,7 @@ def test_split_reshard_and_merge_preserve_exact_mixed_checkpoint_bytes(
 def test_merge_preserves_and_rotates_encryption_by_explicit_choice(
     shards, tmp_path
 ):
-    pytest.importorskip("tensorizer._aead")
+    pytest.importorskip("torcharchive._aead")
     plaintext, state = shards
     source = tmp_path / "source.tze"
     encrypted = tmp_path / "encrypted.tzm"
@@ -248,7 +248,7 @@ def test_merge_argument_errors_preserve_destination(
     with pytest.raises(error, match=message):
         merge_sharded_archive(manifest, output, **kwargs)
     assert output.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-merge-*"))
+    assert not list(tmp_path.glob(".torcharchive-merge-*"))
 
 
 def test_merge_does_not_write_source_generation_or_aliases(shards, tmp_path):
@@ -286,7 +286,7 @@ def test_corrupt_later_shard_preserves_destination_and_can_retry(
     with pytest.raises(IntegrityError, match="failed size or SHA-256"):
         merge_sharded_archive(manifest, destination)
     assert destination.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-merge-*"))
+    assert not list(tmp_path.glob(".torcharchive-merge-*"))
     last.write_bytes(original)
     merge_sharded_archive(manifest, destination)
     _assert_merge(destination, state)
@@ -298,7 +298,7 @@ def test_corrupt_later_shard_preserves_destination_and_can_retry(
 def test_mutation_after_source_verification_aborts_merge(
     shards, tmp_path, monkeypatch
 ):
-    from tensorizer import shards as module
+    from torcharchive import shards as module
 
     manifest, _ = shards
     destination = tmp_path / "merged.tza"
@@ -321,13 +321,13 @@ def test_mutation_after_source_verification_aborts_merge(
     with pytest.raises(IntegrityError, match="changed during read"):
         merge_sharded_archive(manifest, destination, names="left")
     assert destination.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-merge-*"))
+    assert not list(tmp_path.glob(".torcharchive-merge-*"))
 
 
 def test_manifest_replacement_during_merge_preserves_pinned_generation(
     shards, tmp_path, monkeypatch
 ):
-    from tensorizer import shards as module
+    from torcharchive import shards as module
 
     manifest, state = shards
     destination = tmp_path / "merged.tza"
@@ -361,7 +361,7 @@ def test_readback_error_prevents_publish(shards, tmp_path, monkeypatch):
     def corrupt_after_commit(writer):
         commit(writer)
         path = writer._output.path
-        assert path.name.startswith(".tensorizer-merge-")
+        assert path.name.startswith(".torcharchive-merge-")
         with ArchiveReader(path) as archive:
             offset = archive.info("wide").offset
         with path.open("r+b") as file:
@@ -373,7 +373,7 @@ def test_readback_error_prevents_publish(shards, tmp_path, monkeypatch):
         with pytest.raises(IntegrityError, match="'wide' SHA-256"):
             merge_sharded_archive(manifest, destination)
     assert destination.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-merge-*"))
+    assert not list(tmp_path.glob(".torcharchive-merge-*"))
     merge_sharded_archive(manifest, destination)
     _assert_merge(destination, state)
 
@@ -382,7 +382,7 @@ def test_readback_error_prevents_publish(shards, tmp_path, monkeypatch):
 def test_valid_but_wrong_staging_index_cannot_replace_destination(
     shards, tmp_path, monkeypatch, change
 ):
-    from tensorizer import shards as module
+    from torcharchive import shards as module
 
     manifest, state = shards
     destination = tmp_path / "merged.tza"
@@ -403,13 +403,13 @@ def test_valid_but_wrong_staging_index_cannot_replace_destination(
     with pytest.raises(IntegrityError, match="Merged .*disagrees"):
         merge_sharded_archive(manifest, destination)
     assert destination.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-merge-*"))
+    assert not list(tmp_path.glob(".torcharchive-merge-*"))
 
 
 def test_staging_replacement_after_readback_is_rejected(
     shards, tmp_path, monkeypatch
 ):
-    from tensorizer import shards as module
+    from torcharchive import shards as module
 
     manifest, _ = shards
     destination = tmp_path / "merged.tza"
@@ -425,7 +425,7 @@ def test_staging_replacement_after_readback_is_rejected(
     with pytest.raises(IntegrityError, match="changed before publication"):
         merge_sharded_archive(manifest, destination)
     assert destination.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-merge-*"))
+    assert not list(tmp_path.glob(".torcharchive-merge-*"))
 
 
 @pytest.mark.parametrize("change", ["metadata", "tensor"])
@@ -455,7 +455,7 @@ def test_merge_checks_manifest_against_native_index(shards, tmp_path, change):
     ):
         merge_sharded_archive(manifest, destination)
     assert destination.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-merge-*"))
+    assert not list(tmp_path.glob(".torcharchive-merge-*"))
 
 
 @pytest.mark.parametrize(
@@ -464,7 +464,7 @@ def test_merge_checks_manifest_against_native_index(shards, tmp_path, change):
 def test_cancelled_merge_keeps_previous_output(
     shards, tmp_path, monkeypatch, phase
 ):
-    from tensorizer import shards as module
+    from torcharchive import shards as module
 
     manifest, state = shards
     destination = tmp_path / "merged.tza"
@@ -495,7 +495,7 @@ def test_cancelled_merge_keeps_previous_output(
     with pytest.raises(ShardPublicationCancelled, match="cancelled"):
         merge_sharded_archive(manifest, destination, cancel=cancel)
     assert destination.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-merge-*"))
+    assert not list(tmp_path.glob(".torcharchive-merge-*"))
     monkeypatch.undo()
     merge_sharded_archive(manifest, destination)
     _assert_merge(destination, state)
@@ -520,4 +520,4 @@ def test_failed_final_rename_keeps_previous_output(
     with pytest.raises(PermissionError, match="replace merged checkpoint"):
         merge_sharded_archive(manifest, destination)
     assert destination.read_bytes() == b"previous"
-    assert not list(tmp_path.glob(".tensorizer-merge-*"))
+    assert not list(tmp_path.glob(".torcharchive-merge-*"))

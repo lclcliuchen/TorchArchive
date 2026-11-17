@@ -8,7 +8,7 @@ from time import perf_counter
 
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     IntegrityError,
     repack_archive,
@@ -25,7 +25,7 @@ def main():
     old_key = os.urandom(32)
     new_key = os.urandom(32)
 
-    with TemporaryDirectory(prefix="tensorizer-encrypted-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-encrypted-") as directory:
         plain, protected, rotated = (
             Path(directory) / name
             for name in ("plain.tza", "protected.tze", "rotated.tze")

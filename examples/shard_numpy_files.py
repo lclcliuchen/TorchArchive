@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     IntegrityError,
     ShardedArchiveReader,
@@ -22,7 +22,7 @@ def main():
     accumulator = np.zeros((1024, 128), dtype=np.int32)
     accumulator[-16:] = np.arange(128, dtype=np.int32)
     assert matrix.flags.f_contiguous and not matrix.flags.c_contiguous
-    with TemporaryDirectory(prefix="tensorizer-array-shards-") as scratch:
+    with TemporaryDirectory(prefix="torcharchive-array-shards-") as scratch:
         root = Path(scratch)
         weight_file = root / "encoder.npy"
         history_file = root / "history.npy"
@@ -75,7 +75,7 @@ def main():
         else:
             raise AssertionError("Expected mismatched source digest to fail")
         assert not failing.exists()
-        assert len(list(root.glob(".tensorizer-shards-*"))) == 1
+        assert len(list(root.glob(".torcharchive-shards-*"))) == 1
         print(
             json.dumps(
                 {

@@ -74,7 +74,7 @@ def _open_s3_client(timeout, client, *, attempts=3, write=False):
         from botocore.exceptions import BotoCoreError, ClientError
     except ImportError:
         raise ArchiveError(
-            "S3 transport requires the tensorizer[s3] extra"
+            "S3 transport requires the torcharchive[s3] extra"
         ) from None
 
     if client is None:

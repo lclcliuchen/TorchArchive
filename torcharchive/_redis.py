@@ -106,7 +106,7 @@ def _location(uri):
 
     # Keep temporary and public keys in the same Redis hash slot.
     slot = hashlib.sha256(name.encode("utf-8")).hexdigest()
-    return f"tensorizer:{{{slot}}}:archive", {
+    return f"torcharchive:{{{slot}}}:archive", {
         "host": parsed.hostname,
         "port": port,
         "db": index,
@@ -135,7 +135,7 @@ class _Store:
             if error.name != "redis":
                 raise
             raise ArchiveError(
-                "Redis transport requires the tensorizer[redis] extra"
+                "Redis transport requires the torcharchive[redis] extra"
             ) from None
         self.error = RedisError
         self._owned = client is None

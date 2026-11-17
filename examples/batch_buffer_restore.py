@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     IntegrityError,
     ShardedArchiveReader,
@@ -31,7 +31,7 @@ def main():
     reference = {name: value.half() for name, value in archive_values.items()}
     destination_bytes = sum(value.nbytes for value in outputs.values())
 
-    with TemporaryDirectory(prefix="tensorizer-batch-restore-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-batch-restore-") as directory:
         workspace = Path(directory)
         path = workspace / "weights.tza"
         manifest = workspace / "weights.tzm"

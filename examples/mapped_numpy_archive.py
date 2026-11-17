@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveReader,
     IntegrityError,
     ShardedArchiveReader,
@@ -18,7 +18,7 @@ from tensorizer import (
 
 def main():
     torch.set_num_threads(1)
-    with TemporaryDirectory(prefix="tensorizer-mapped-numpy-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-mapped-numpy-") as directory:
         directory = Path(directory)
         native = directory / "model.tza"
         manifest = directory / "model.tzm"

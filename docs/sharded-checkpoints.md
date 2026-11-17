@@ -11,7 +11,7 @@ The manifest preserves state order and module metadata, and is published
 after the member indexes and tensor payloads pass verification.
 
 ```python
-from tensorizer import save_sharded_state_dict
+from torcharchive import save_sharded_state_dict
 
 save_sharded_state_dict(
     model.state_dict(),
@@ -26,10 +26,10 @@ save_sharded_state_dict(
 For a `torch.save` state dictionary, use the weights-only CLI loader.
 
 ```sh
-tensorizer pack-shards model.pt model.tzm \
+torcharchive pack-shards model.pt model.tzm \
   --max-shard-bytes 67108864 --compression zlib \
   --tensor-compression encoder.weight raw --encode-workers 2
-tensorizer verify-shards model.tzm
+torcharchive verify-shards model.tzm
 ```
 
 Keep input tensors stable until the save finishes. The writer checks ordinary
@@ -58,9 +58,9 @@ canonical little-endian C-order values in buffered blocks.
 ```
 
 ```sh
-tensorizer import-numpy-shards sources.json model.tzm \
+torcharchive import-numpy-shards sources.json model.tzm \
   --max-shard-bytes 67108864 --compression zlib
-tensorizer verify-shards model.tzm
+torcharchive verify-shards model.tzm
 ```
 
 An optional `sha256` in a tensor record checks its logical little-endian
@@ -86,7 +86,7 @@ determines placement. A tensor must fit in one shard. The total file size also
 includes the archive index, framing, and any compression overhead.
 
 ```python
-from tensorizer.shards import ShardedArchiveReader, split_archive
+from torcharchive.shards import ShardedArchiveReader, split_archive
 
 split_archive("model.tza", "model.tzm", max_shard_bytes=64 << 20, compression="zlib")
 with ShardedArchiveReader("model.tzm") as checkpoint:
@@ -95,8 +95,8 @@ with ShardedArchiveReader("model.tzm") as checkpoint:
 ```
 
 ```sh
-tensorizer split-archive model.tza model.tzm --max-shard-bytes 67108864 --compression zlib
-tensorizer verify-shards model.tzm weight bias
+torcharchive split-archive model.tza model.tzm --max-shard-bytes 67108864 --compression zlib
+torcharchive verify-shards model.tzm weight bias
 ```
 
 Both commands accept selected tensor names as positional arguments. Use
@@ -118,7 +118,7 @@ mode checks the selected tensor digests and transfers their encoded ranges
 and the shard indexes. It skips untouched shards.
 
 ```sh
-tensorizer split-archive s3://bucket/model.tzm encoder.tzm encoder.weight \
+torcharchive split-archive s3://bucket/model.tzm encoder.tzm encoder.weight \
   --s3 --source-shards --range-only --manifest-sha256 "$MANIFEST_SHA256" \
   --max-shard-bytes 67108864
 ```
@@ -157,8 +157,8 @@ first. The byte budget is uncompressed payload bytes. Names in a
 `split-stream` selection are written in their original source order.
 
 ```sh
-INDEX_SHA256="$(tensorizer export-archive-index model.tza model.index)"
-cat model.tza | tensorizer split-stream model.index model.tzm weight bias \
+INDEX_SHA256="$(torcharchive export-archive-index model.tza model.index)"
+cat model.tza | torcharchive split-stream model.index model.tzm weight bias \
   --expected-index-sha256 "$INDEX_SHA256" --max-shard-bytes 67108864 \
   --compression preserve
 ```
@@ -208,7 +208,7 @@ shard files stay unopened. The returned arrays retain their read-only
 mappings after the reader closes.
 
 ```python
-from tensorizer import ShardedArchiveReader
+from torcharchive import ShardedArchiveReader
 
 with ShardedArchiveReader("model.tzm") as checkpoint:
     parameters = checkpoint.map_numpy_many(
@@ -232,7 +232,7 @@ and `max_total_mapping_bytes` for the sum of all spans for one model. Set
 
 ```python
 import torch
-from tensorizer import ShardedArchiveReader
+from torcharchive import ShardedArchiveReader
 
 sharded_model = torch.nn.Linear(4, 2, device="meta")
 with ShardedArchiveReader("model.tzm") as checkpoint:
@@ -245,7 +245,7 @@ CPU tensors. Keep shard files stable through the lifetime of your mappings.
 ### Open a sharded checkpoint over HTTP or S3
 
 ```python
-from tensorizer import RemoteShardedArchiveReader
+from torcharchive import RemoteShardedArchiveReader
 
 with RemoteShardedArchiveReader("https://storage.example/model.tzm", http=True) as checkpoint:
     checkpoint.load_into_module(model, prefixes="encoder", device="cpu")
@@ -260,7 +260,7 @@ Set `max_shard_bytes` to cap a single download and `spool_memory_bytes` to choos
 when spooling moves from memory to a temporary file.
 
 ```sh
-tensorizer verify-shards https://storage.example/model.tzm encoder.weight --http
+torcharchive verify-shards https://storage.example/model.tzm encoder.weight --http
 ```
 
 For selective access within large shards, provide a trusted SHA-256 of the
@@ -274,9 +274,9 @@ When using `iter_bytes` directly, exhaust the iterator to complete the logical
 tensor digest check before publishing its output.
 
 ```sh
-tensorizer verify-shards https://storage.example/model.tzm encoder.weight \
+torcharchive verify-shards https://storage.example/model.tzm encoder.weight \
   --http --range-only --manifest-sha256 "$MANIFEST_SHA256"
-tensorizer merge-shards https://storage.example/model.tzm encoder.tza encoder.weight \
+torcharchive merge-shards https://storage.example/model.tzm encoder.tza encoder.weight \
   --http --range-only --manifest-sha256 "$MANIFEST_SHA256"
 ```
 
@@ -294,8 +294,8 @@ and publishes the local archive only after its selected tensors verify.
 ### Assemble shards into one archive
 
 ```sh
-tensorizer merge-shards model.tzm selected.tza weight bias --compression zlib
-tensorizer verify selected.tza
+torcharchive merge-shards model.tzm selected.tza weight bias --compression zlib
+torcharchive verify selected.tza
 ```
 
 `merge_sharded_archive` and `merge-shards` stream selected tensors in the

@@ -5,7 +5,7 @@ from collections import OrderedDict
 import pytest
 import torch
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     IntegrityError,
@@ -116,7 +116,7 @@ def test_mapped_sharded_state_dict_keeps_model_metadata_and_private_tensor_updat
 ):
     from contextlib import contextmanager
 
-    from tensorizer import ShardedArchiveReader, split_archive
+    from torcharchive import ShardedArchiveReader, split_archive
 
     torch.manual_seed(7)
     source, manifest = tmp_path / "model.tza", tmp_path / "model.tzm"
@@ -254,7 +254,7 @@ def test_mapped_meta_model_stays_untouched_if_a_tied_payload_fails_its_digest(
 def test_mapped_hydration_preserves_ties_across_separately_verified_local_shards(
     tmp_path,
 ):
-    from tensorizer import ShardedArchiveReader, split_archive
+    from torcharchive import ShardedArchiveReader, split_archive
 
     torch.manual_seed(37)
     normal = _TiedEmbedding("cpu")
@@ -303,7 +303,7 @@ def test_mapped_hydration_preserves_ties_across_separately_verified_local_shards
 def test_local_shard_mappings_honor_one_total_budget_before_mapping_the_next_shard(
     tmp_path, monkeypatch, api
 ):
-    from tensorizer import ShardedArchiveReader, split_archive
+    from torcharchive import ShardedArchiveReader, split_archive
 
     source, manifest = tmp_path / "native.tza", tmp_path / "archive.tzm"
     state = {

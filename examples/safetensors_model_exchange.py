@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import torch
 from safetensors import safe_open
 
-from tensorizer import (
+from torcharchive import (
     ArchiveError,
     ArchiveReader,
     ShardedArchiveReader,
@@ -24,7 +24,7 @@ def main():
     torch.manual_seed(173)
     config = {"in_features": 16, "out_features": 8}
     source_model = torch.nn.Linear(**config).eval()
-    with TemporaryDirectory(prefix="tensorizer-exchange-") as directory:
+    with TemporaryDirectory(prefix="torcharchive-exchange-") as directory:
         package = Path(directory)
         (package / "config.json").write_text(
             json.dumps(config), encoding="utf-8"
