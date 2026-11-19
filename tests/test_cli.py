@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from torcharchive import (
+    __version__,
     ArchiveReader,
     LegacyArchiveReader,
     ShardedArchiveReader,
@@ -126,7 +127,7 @@ def test_module_command_entrypoint():
         capture_output=True,
         text=True,
     )
-    assert result.stdout.strip() == "torcharchive 3.0.0a1"
+    assert result.stdout.strip() == f"torcharchive {__version__}"
 
 
 def test_cli_exports_legacy_and_verifies_sharded_archive(tmp_path, capsys):
