@@ -35,6 +35,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools]
 packages = ["torcharchive"]
 
+[tool.setuptools.package-data]
+torcharchive = ["py.typed"]
+
 [tool.setuptools.dynamic.version]
 attr = "torcharchive._version.__version__"
 
