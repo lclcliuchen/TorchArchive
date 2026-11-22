@@ -33,6 +33,7 @@ from .archive import (
     save_state_dict,
     save_state_dict_to_stream,
 )
+from .compare import compare_archives
 from .format import CODECS, KEY_BYTES, MAX_INDEX_BYTES, _no_duplicate_fields
 from .rows import TensorRowReader, build_row_index
 
@@ -257,6 +258,15 @@ def _list(args):
             print(
                 f"{name!r}\t{info.dtype}\t{info.shape}\t{info.nbytes}\t{info.codec}"
             )
+
+
+def _diff(args):
+    report = compare_archives(
+        args.baseline,
+        args.candidate,
+        encryption_key=_key_file(args.key_file),
+    )
+    print(json.dumps(report))
 
 
 def _forward_input_options(args, *, output=None):
@@ -2139,6 +2149,18 @@ def main(argv=None):
     publish_s3_shards.add_argument("manifest", type=Path)
     _s3_publication_options(publish_s3_shards)
     publish_s3_shards.set_defaults(run=_publish_s3_shards)
+
+    comparison = commands.add_parser(
+        "diff", help="compare two archive indexes without reading tensors"
+    )
+    comparison.add_argument("baseline", type=Path)
+    comparison.add_argument("candidate", type=Path)
+    comparison.add_argument(
+        "--key-file",
+        type=Path,
+        help="raw 32-byte key shared by encrypted archives",
+    )
+    comparison.set_defaults(run=_diff)
 
     listing = commands.add_parser(
         "list", help="inspect the index without reading tensors"

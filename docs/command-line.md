@@ -43,6 +43,21 @@ runtime buffers. The summary uses only the open index. Opening a native
 HTTP archive reads its framing and index through range requests. Standard
 input still spools the archive. Use `verify` to check payload integrity.
 
+### Compare two archives
+
+```sh
+torcharchive diff baseline.tza candidate.tza
+```
+
+The `diff` command compares two native archive indexes without reading tensor
+payloads. Its JSON report gives index totals for both archives, added and
+removed tensor records, and changed tensors grouped by name. A tensor changes
+when its dtype, shape, decoded size, stored size, codec or logical SHA-256
+differs. State metadata changes are reported as a boolean. Pass `--key-file`
+when both archives share an encryption key. In Python call
+`torcharchive.compare_archives(baseline, candidate)`; it accepts archive paths
+or open `ArchiveReader` objects.
+
 Use `--max-selection-bytes` with `unpack` to bound the combined decoded
 tensor sizes. The command checks the index before reading selected payloads or
 replacing the output file.

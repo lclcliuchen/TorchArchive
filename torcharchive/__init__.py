@@ -21,6 +21,7 @@ from .archive_index import (
     repack_archive_stream,
     verify_archive_stream,
 )
+from .compare import compare_archives
 from .compose import TensorSelection, compose_archive
 from .delta import apply_delta, create_delta
 from .delta_overlay import DeltaArchiveReader, extract_delta
@@ -147,6 +148,7 @@ __all__ = [
     "build_row_index",
     "build_local_safetensors_row_catalog",
     "build_safetensors_row_catalog",
+    "compare_archives",
     "compose_archive",
     "create_delta",
     "export_legacy_archive",
