@@ -4,7 +4,7 @@ import hashlib
 import json
 import math
 import struct
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 
 MAGIC = b"TZAR2\r\n\x1a"
 ENCRYPTED_MAGIC = b"TZE1\r\n\x1a\n"
@@ -15,6 +15,16 @@ FOOTER = struct.Struct("<8sQQ32s")
 MAX_INDEX_BYTES = 32 << 20
 MAX_OFFSET = (1 << 63) - 1
 CODECS = ("raw", "zlib")
+_TENSOR_FIELDS = (
+    "name",
+    "dtype",
+    "shape",
+    "offset",
+    "stored_nbytes",
+    "nbytes",
+    "codec",
+    "sha256",
+)
 
 # (bytes per element, bytes per independently byte-ordered lane)
 DTYPES = {
@@ -136,7 +146,10 @@ def encode_index(entries, metadata):
         # JSON's encoder escapes non-ASCII names, including lone surrogates.
         index = json.dumps(
             {
-                "entries": [asdict(entry) for entry in entries],
+                "entries": [
+                    {field: getattr(entry, field) for field in _TENSOR_FIELDS}
+                    for entry in entries
+                ],
                 "state_metadata": state_metadata(metadata),
             },
             ensure_ascii=True,
