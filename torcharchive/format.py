@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import re
 import struct
 from dataclasses import dataclass
 
@@ -15,6 +16,7 @@ FOOTER = struct.Struct("<8sQQ32s")
 MAX_INDEX_BYTES = 32 << 20
 MAX_OFFSET = (1 << 63) - 1
 CODECS = ("raw", "zlib")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 _TENSOR_FIELDS = (
     "name",
     "dtype",
@@ -227,11 +229,7 @@ def decode_index(index, offset):
                 f"Tensor payload is outside its expected byte range for {name!r}"
             )
         digest = record["sha256"]
-        if (
-            not isinstance(digest, str)
-            or len(digest) != 64
-            or any(digit not in "0123456789abcdef" for digit in digest)
-        ):
+        if not isinstance(digest, str) or _SHA256.fullmatch(digest) is None:
             raise ArchiveError(f"Invalid tensor digest for {name!r}")
         entries[name] = TensorInfo(
             name, dtype, tuple(shape), start, stored, length, codec, digest
