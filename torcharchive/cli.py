@@ -1438,6 +1438,21 @@ def _shard_reader(location, args, key):
     )
 
 
+def _list_shards(args):
+    with _shard_reader(args.manifest, args, _key_file(args.key_file)) as reader:
+        if args.summary:
+            print(json.dumps(reader.index_summary()))
+            return
+        if args.json:
+            print(json.dumps([asdict(reader.info(name)) for name in reader]))
+            return
+        for name in reader:
+            info = reader.info(name)
+            print(
+                f"{name!r}\t{info.dtype}\t{info.shape}\t{info.nbytes}\t{info.shard}"
+            )
+
+
 def _verify_shards(args):
     with _shard_reader(args.manifest, args, _key_file(args.key_file)) as reader:
         reader.verify(args.names or None)
@@ -2088,6 +2103,22 @@ def main(argv=None):
         help="write an unencrypted manifest and shards",
     )
     split.set_defaults(run=_split)
+
+    list_shards = commands.add_parser(
+        "list-shards", help="inspect a shard manifest without reading payloads"
+    )
+    list_shards.add_argument("manifest")
+    shard_format = list_shards.add_mutually_exclusive_group()
+    shard_format.add_argument(
+        "--summary",
+        action="store_true",
+        help="show decoded and shard file byte totals with the largest tensors",
+    )
+    shard_format.add_argument(
+        "--json", action="store_true", help="emit the manifest tensor entries as JSON"
+    )
+    _shard_source_options(list_shards)
+    list_shards.set_defaults(run=_list_shards)
 
     verify_shards = commands.add_parser(
         "verify-shards", help="verify a manifest and tensor payloads"

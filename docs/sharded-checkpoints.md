@@ -41,6 +41,24 @@ manifest and all shard files. The
 digests with a write-then-split workflow and checks that cross-shard tied
 weights restore correctly.
 
+## Inspect a shard manifest
+
+Use `list-shards` to read the manifest without opening shard payloads. It
+prints one entry per tensor with its declared dtype, shape, byte count, and
+shard file. `--json` emits the full entries, while `--summary` reports decoded
+tensor bytes by dtype, total shard file bytes, and the largest tensors.
+
+```sh
+torcharchive list-shards model.tzm --summary
+torcharchive list-shards model.tzm --json
+```
+
+The summary's `shard_file_bytes` is the exact manifest size of each shard
+archive. Codec-specific stored bytes and compression ratios require opening
+the member shard indexes (for example with `ArchiveReader`). The same command
+accepts `--http`, `--s3`, `--manifest-sha256`, and `--key-file` for remote or
+encrypted manifests.
+
 ## Import NumPy files directly into shards
 
 Use a JSON source manifest to name local NumPy files. Paths are relative to

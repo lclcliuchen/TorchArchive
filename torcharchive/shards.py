@@ -3,6 +3,7 @@
 import copy
 import errno
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -10,7 +11,7 @@ import shutil
 import stat
 import tempfile
 import threading
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Mapping
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
@@ -574,6 +575,41 @@ class ShardedArchiveReader(Mapping):
     def info(self, name):
         """Return the tensor's expected metadata and shard name."""
         return self._entries[name]
+
+    def index_summary(self, *, largest=5):
+        """Count decoded tensor bytes and shard file sizes from the manifest."""
+        if type(largest) is not int or largest < 0:
+            raise ValueError("largest must be a nonnegative integer")
+
+        def counts():
+            return {"tensors": 0, "nbytes": 0}
+
+        totals = counts()
+        by_dtype = defaultdict(counts)
+        for info in self._entries.values():
+            for group in (totals, by_dtype[info.dtype]):
+                group["tensors"] += 1
+                group["nbytes"] += info.nbytes
+        top = heapq.nsmallest(
+            largest,
+            self._entries.values(),
+            key=lambda item: (-item.nbytes, item.name),
+        )
+        return {
+            **totals,
+            "shards": len(self._shards),
+            "shard_file_bytes": sum(shard.size for shard in self._shards.values()),
+            "by_dtype": dict(by_dtype),
+            "largest": [
+                {
+                    "name": info.name,
+                    "dtype": info.dtype,
+                    "nbytes": info.nbytes,
+                    "shard": info.shard,
+                }
+                for info in top
+            ],
+        }
 
     @property
     def state_metadata(self):

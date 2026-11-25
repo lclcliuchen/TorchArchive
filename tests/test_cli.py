@@ -78,6 +78,59 @@ def test_list_summary_counts_stored_and_decoded_bytes(tmp_path, capsys):
     ]
 
 
+def test_list_shards_summarizes_and_lists_manifest_entries(tmp_path, capsys):
+    source = tmp_path / "source.pt"
+    manifest = tmp_path / "model.tzm"
+    torch.save(
+        {
+            "large": torch.zeros(8, dtype=torch.float32),
+            "small": torch.ones(2, dtype=torch.int16),
+        },
+        source,
+    )
+    main(
+        [
+            "pack-shards",
+            str(source),
+            str(manifest),
+            "--max-shard-bytes",
+            "32",
+        ]
+    )
+
+    main(["list-shards", str(manifest), "--summary"])
+    report = json.loads(capsys.readouterr().out)
+    assert report["tensors"] == 2
+    assert report["nbytes"] == 36
+    assert report["shards"] == 2
+    assert report["shard_file_bytes"] > 0
+    assert report["by_dtype"]["float32"] == {"tensors": 1, "nbytes": 32}
+    assert report["by_dtype"]["int16"] == {"tensors": 1, "nbytes": 4}
+    assert [entry["name"] for entry in report["largest"]] == [
+        "large",
+        "small",
+    ]
+    assert all(entry["shard"] for entry in report["largest"])
+    with ShardedArchiveReader(manifest) as reader:
+        assert reader.index_summary() == report
+        assert reader.index_summary(largest=0)["largest"] == []
+        for invalid in (-1, True, 0.5):
+            with pytest.raises(ValueError, match="largest"):
+                reader.index_summary(largest=invalid)
+
+    main(["list-shards", str(manifest), "--json"])
+    entries = {entry["name"]: entry for entry in json.loads(capsys.readouterr().out)}
+    assert set(entries) == {"large", "small"}
+    assert entries["large"]["nbytes"] == 32
+    assert entries["small"]["shape"] == [2]
+
+    main(["list-shards", str(manifest)])
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 2
+    assert any("'large'" in line and "float32" in line for line in lines)
+    assert any("'small'" in line and "int16" in line for line in lines)
+
+
 def test_cli_does_not_replace_input_or_leave_partial_output(tmp_path, capsys):
     source = tmp_path / "source.pt"
     destination = tmp_path / "output.tza"
