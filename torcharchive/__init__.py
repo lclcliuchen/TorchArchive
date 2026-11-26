@@ -96,6 +96,7 @@ from .shards import (
     save_sharded_state_dict,
     split_archive,
 )
+from .sharded_compare import compare_sharded_archives
 from .stream_shards import split_archive_stream
 from .torch_checkpoint import (
     TorchCheckpointNode,
@@ -149,6 +150,7 @@ __all__ = [
     "build_local_safetensors_row_catalog",
     "build_safetensors_row_catalog",
     "compare_archives",
+    "compare_sharded_archives",
     "compose_archive",
     "create_delta",
     "export_legacy_archive",

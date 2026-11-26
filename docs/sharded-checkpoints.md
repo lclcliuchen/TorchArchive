@@ -59,6 +59,17 @@ the member shard indexes (for example with `ArchiveReader`). The same command
 accepts `--http`, `--s3`, `--manifest-sha256`, and `--key-file` for remote or
 encrypted manifests.
 
+Use `diff-shards` to compare two manifests without reading tensor payloads.
+The report lists added, removed, and changed tensor records, separates
+content-identical tensors moved to another shard in `moved`, and includes the
+manifest summaries, `metadata_changed`, and an `identical` flag. The CLI
+accepts `--key-file` for encrypted manifests; the Python API is
+`compare_sharded_archives`.
+
+```sh
+torcharchive diff-shards baseline.tzm candidate.tzm
+```
+
 ## Import NumPy files directly into shards
 
 Use a JSON source manifest to name local NumPy files. Paths are relative to

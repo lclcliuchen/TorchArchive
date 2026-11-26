@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+from collections import OrderedDict
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,8 @@ from torcharchive import (
     ArchiveReader,
     LegacyArchiveReader,
     ShardedArchiveReader,
+    compare_sharded_archives,
+    save_sharded_state_dict,
     save_state_dict,
 )
 from torcharchive.cli import main
@@ -129,6 +132,63 @@ def test_list_shards_summarizes_and_lists_manifest_entries(tmp_path, capsys):
     assert len(lines) == 2
     assert any("'large'" in line and "float32" in line for line in lines)
     assert any("'small'" in line and "int16" in line for line in lines)
+
+
+def test_diff_shards_reports_tensor_and_shard_changes(tmp_path, capsys):
+    baseline = tmp_path / "baseline.tzm"
+    candidate = tmp_path / "candidate.tzm"
+    before = OrderedDict(
+        kept=torch.arange(4, dtype=torch.float32),
+        removed=torch.ones(4, dtype=torch.float32),
+        moved=torch.zeros(8, dtype=torch.float32),
+        changed=torch.ones(2, dtype=torch.int16),
+    )
+    before._metadata = {"": {"version": 1}}
+    after = OrderedDict(
+        kept=torch.arange(4, dtype=torch.float32),
+        moved=torch.zeros(8, dtype=torch.float32),
+        changed=torch.full((2,), 2, dtype=torch.int16),
+        added=torch.ones(1, dtype=torch.uint8),
+    )
+    after._metadata = {"": {"version": 2}}
+    save_sharded_state_dict(
+        before, baseline, max_shard_bytes=52, compression="raw"
+    )
+    save_sharded_state_dict(
+        after, candidate, max_shard_bytes=52, compression="raw"
+    )
+
+    main(["diff-shards", str(baseline), str(candidate)])
+    report = json.loads(capsys.readouterr().out)
+    assert report["baseline"]["tensors"] == 4
+    assert report["baseline"]["nbytes"] == 68
+    assert report["baseline"]["shards"] == 2
+    assert report["baseline"]["shard_file_bytes"] > 0
+    assert report["candidate"]["tensors"] == 4
+    assert report["candidate"]["nbytes"] == 53
+    assert report["candidate"]["shards"] == 2
+    assert report["metadata_changed"] is True
+    assert report["identical"] is False
+    assert [entry["name"] for entry in report["added"]] == ["added"]
+    assert [entry["name"] for entry in report["removed"]] == ["removed"]
+    assert [entry["name"] for entry in report["moved"]] == ["moved"]
+    assert report["moved"][0]["baseline_shard"] != report["moved"][0]["candidate_shard"]
+    assert [entry["name"] for entry in report["changed"]] == ["changed"]
+    assert set(report["changed"][0]["changes"]) == {"sha256", "shard"}
+    assert report["unchanged"] == 1
+
+    with (
+        ShardedArchiveReader(baseline) as before_reader,
+        ShardedArchiveReader(candidate) as after_reader,
+    ):
+        assert compare_sharded_archives(before_reader, after_reader) == report
+
+    main(["diff-shards", str(baseline), str(baseline)])
+    same = json.loads(capsys.readouterr().out)
+    assert same["identical"] is True
+    assert same["metadata_changed"] is False
+    assert same["added"] == same["removed"] == same["changed"] == same["moved"] == []
+    assert same["unchanged"] == 4
 
 
 def test_cli_does_not_replace_input_or_leave_partial_output(tmp_path, capsys):

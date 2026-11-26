@@ -35,6 +35,7 @@ from .archive import (
 )
 from .compare import compare_archives
 from .format import CODECS, KEY_BYTES, MAX_INDEX_BYTES, _no_duplicate_fields
+from .sharded_compare import compare_sharded_archives
 from .rows import TensorRowReader, build_row_index
 
 
@@ -262,6 +263,15 @@ def _list(args):
 
 def _diff(args):
     report = compare_archives(
+        args.baseline,
+        args.candidate,
+        encryption_key=_key_file(args.key_file),
+    )
+    print(json.dumps(report))
+
+
+def _diff_shards(args):
+    report = compare_sharded_archives(
         args.baseline,
         args.candidate,
         encryption_key=_key_file(args.key_file),
@@ -2192,6 +2202,18 @@ def main(argv=None):
         help="raw 32-byte key shared by encrypted archives",
     )
     comparison.set_defaults(run=_diff)
+
+    shard_comparison = commands.add_parser(
+        "diff-shards", help="compare two shard manifests without reading payloads"
+    )
+    shard_comparison.add_argument("baseline", type=Path)
+    shard_comparison.add_argument("candidate", type=Path)
+    shard_comparison.add_argument(
+        "--key-file",
+        type=Path,
+        help="raw 32-byte key shared by encrypted shard manifests",
+    )
+    shard_comparison.set_defaults(run=_diff_shards)
 
     listing = commands.add_parser(
         "list", help="inspect the index without reading tensors"
