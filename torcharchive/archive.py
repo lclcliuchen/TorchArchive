@@ -12,7 +12,7 @@ import sys
 import tempfile
 import threading
 import zlib
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict
 from collections.abc import Mapping
 from functools import partial
 from itertools import groupby, pairwise
@@ -1268,27 +1268,59 @@ class ArchiveReader(Mapping):
         if type(largest) is not int or largest < 0:
             raise ValueError("largest must be a nonnegative integer")
 
-        def counts():
-            return {"tensors": 0, "nbytes": 0, "stored_nbytes": 0}
-
-        totals = counts()
-        by_dtype = defaultdict(counts)
-        by_codec = defaultdict(counts)
+        tensors = 0
+        nbytes_total = 0
+        stored_total = 0
+        by_dtype = {}
+        by_codec = {}
         for info in self._entries.values():
-            for group in (totals, by_dtype[info.dtype], by_codec[info.codec]):
-                group["tensors"] += 1
-                group["nbytes"] += info.nbytes
-                group["stored_nbytes"] += info.stored_nbytes
-        top = heapq.nsmallest(
-            largest,
-            self._entries.values(),
-            key=lambda item: (-item.nbytes, item.name),
+            nbytes = info.nbytes
+            stored_nbytes = info.stored_nbytes
+            tensors += 1
+            nbytes_total += nbytes
+            stored_total += stored_nbytes
+            dtype = by_dtype.get(info.dtype)
+            if dtype is None:
+                dtype = by_dtype[info.dtype] = [0, 0, 0]
+            dtype[0] += 1
+            dtype[1] += nbytes
+            dtype[2] += stored_nbytes
+            codec = by_codec.get(info.codec)
+            if codec is None:
+                codec = by_codec[info.codec] = [0, 0, 0]
+            codec[0] += 1
+            codec[1] += nbytes
+            codec[2] += stored_nbytes
+        top = (
+            heapq.nsmallest(
+                largest,
+                self._entries.values(),
+                key=lambda item: (-item.nbytes, item.name),
+            )
+            if largest
+            else ()
         )
         return {
             "index_sha256": self.index_sha256,
-            **totals,
-            "by_dtype": dict(by_dtype),
-            "by_codec": dict(by_codec),
+            "tensors": tensors,
+            "nbytes": nbytes_total,
+            "stored_nbytes": stored_total,
+            "by_dtype": {
+                name: {
+                    "tensors": values[0],
+                    "nbytes": values[1],
+                    "stored_nbytes": values[2],
+                }
+                for name, values in by_dtype.items()
+            },
+            "by_codec": {
+                name: {
+                    "tensors": values[0],
+                    "nbytes": values[1],
+                    "stored_nbytes": values[2],
+                }
+                for name, values in by_codec.items()
+            },
             "largest": [
                 {
                     "name": info.name,

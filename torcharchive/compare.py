@@ -4,9 +4,6 @@ from contextlib import ExitStack
 
 from .archive import ArchiveReader
 
-_INDEX_FIELDS = ("dtype", "shape", "nbytes", "stored_nbytes", "codec", "sha256")
-
-
 def _record(info):
     return {
         "dtype": info.dtype,
@@ -19,12 +16,18 @@ def _record(info):
 
 
 def _summary(reader):
-    summary = reader.index_summary(largest=0)
+    tensors = 0
+    nbytes = 0
+    stored_nbytes = 0
+    for info in reader._entries.values():
+        tensors += 1
+        nbytes += info.nbytes
+        stored_nbytes += info.stored_nbytes
     return {
-        "index_sha256": summary["index_sha256"],
-        "tensors": summary["tensors"],
-        "nbytes": summary["nbytes"],
-        "stored_nbytes": summary["stored_nbytes"],
+        "index_sha256": reader.index_sha256,
+        "tensors": tensors,
+        "nbytes": nbytes,
+        "stored_nbytes": stored_nbytes,
     }
 
 
@@ -58,11 +61,11 @@ def compare_archives(baseline, candidate, *, encryption_key=None):
         )
         baseline_summary = _summary(before)
         candidate_summary = _summary(after)
-        before_names = list(before)
-        after_names = list(after)
-        before_entries = {name: before.info(name) for name in before_names}
-        after_entries = {name: after.info(name) for name in after_names}
-        metadata_changed = before.state_metadata != after.state_metadata
+        before_entries = before._entries
+        after_entries = after._entries
+        before_names = list(before_entries)
+        after_names = list(after_entries)
+        metadata_changed = before._metadata != after._metadata
     added = [
         {"name": name, **_record(after_entries[name])}
         for name in after_names
@@ -76,14 +79,23 @@ def compare_archives(baseline, candidate, *, encryption_key=None):
     changed = []
     unchanged = 0
     for name in before_names:
-        if name not in after_entries:
+        right = after_entries.get(name)
+        if right is None:
             continue
-        left, right = before_entries[name], after_entries[name]
-        changes = [
-            field
-            for field in _INDEX_FIELDS
-            if getattr(left, field) != getattr(right, field)
-        ]
+        left = before_entries[name]
+        changes = []
+        if left.dtype != right.dtype:
+            changes.append("dtype")
+        if left.shape != right.shape:
+            changes.append("shape")
+        if left.nbytes != right.nbytes:
+            changes.append("nbytes")
+        if left.stored_nbytes != right.stored_nbytes:
+            changes.append("stored_nbytes")
+        if left.codec != right.codec:
+            changes.append("codec")
+        if left.sha256 != right.sha256:
+            changes.append("sha256")
         if not changes:
             unchanged += 1
             continue

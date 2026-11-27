@@ -11,7 +11,7 @@ import shutil
 import stat
 import tempfile
 import threading
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
@@ -581,25 +581,36 @@ class ShardedArchiveReader(Mapping):
         if type(largest) is not int or largest < 0:
             raise ValueError("largest must be a nonnegative integer")
 
-        def counts():
-            return {"tensors": 0, "nbytes": 0}
-
-        totals = counts()
-        by_dtype = defaultdict(counts)
+        tensors = 0
+        nbytes_total = 0
+        by_dtype = {}
         for info in self._entries.values():
-            for group in (totals, by_dtype[info.dtype]):
-                group["tensors"] += 1
-                group["nbytes"] += info.nbytes
-        top = heapq.nsmallest(
-            largest,
-            self._entries.values(),
-            key=lambda item: (-item.nbytes, item.name),
+            nbytes = info.nbytes
+            tensors += 1
+            nbytes_total += nbytes
+            dtype = by_dtype.get(info.dtype)
+            if dtype is None:
+                dtype = by_dtype[info.dtype] = [0, 0]
+            dtype[0] += 1
+            dtype[1] += nbytes
+        top = (
+            heapq.nsmallest(
+                largest,
+                self._entries.values(),
+                key=lambda item: (-item.nbytes, item.name),
+            )
+            if largest
+            else ()
         )
         return {
-            **totals,
+            "tensors": tensors,
+            "nbytes": nbytes_total,
             "shards": len(self._shards),
             "shard_file_bytes": sum(shard.size for shard in self._shards.values()),
-            "by_dtype": dict(by_dtype),
+            "by_dtype": {
+                name: {"tensors": values[0], "nbytes": values[1]}
+                for name, values in by_dtype.items()
+            },
             "largest": [
                 {
                     "name": info.name,
