@@ -14,22 +14,6 @@ def _record(info):
     }
 
 
-def _summary(reader):
-    tensors = 0
-    nbytes = 0
-    for info in reader._entries.values():
-        tensors += 1
-        nbytes += info.nbytes
-    return {
-        "tensors": tensors,
-        "nbytes": nbytes,
-        "shards": len(reader._shards),
-        "shard_file_bytes": sum(
-            shard.size for shard in reader._shards.values()
-        ),
-    }
-
-
 def compare_sharded_archives(baseline, candidate, *, encryption_key=None):
     """Compare two shard manifests by tensor records and shard placement.
 
@@ -53,32 +37,31 @@ def compare_sharded_archives(baseline, candidate, *, encryption_key=None):
                 ShardedArchiveReader(candidate, encryption_key=encryption_key)
             )
         )
-        baseline_summary = _summary(before)
-        candidate_summary = _summary(after)
         before_entries = before._entries
         after_entries = after._entries
-        before_names = list(before_entries)
-        after_names = list(after_entries)
+        before_shards = len(before._shards)
+        after_shards = len(after._shards)
+        before_shard_bytes = sum(
+            shard.size for shard in before._shards.values()
+        )
+        after_shard_bytes = sum(
+            shard.size for shard in after._shards.values()
+        )
         metadata_changed = before._metadata != after._metadata
 
-    added = [
-        {"name": name, **_record(after_entries[name])}
-        for name in after_names
-        if name not in before_entries
-    ]
-    removed = [
-        {"name": name, **_record(before_entries[name])}
-        for name in before_names
-        if name not in after_entries
-    ]
+    before_tensors = 0
+    before_nbytes = 0
+    removed = []
     changed = []
     moved = []
     unchanged = 0
-    for name in before_names:
+    for name, left in before_entries.items():
+        before_tensors += 1
+        before_nbytes += left.nbytes
         right = after_entries.get(name)
         if right is None:
+            removed.append({"name": name, **_record(left)})
             continue
-        left = before_entries[name]
         changes = []
         if left.dtype != right.dtype:
             changes.append("dtype")
@@ -111,9 +94,27 @@ def compare_sharded_archives(baseline, candidate, *, encryption_key=None):
                 "candidate": _record(right),
             }
         )
+    after_tensors = 0
+    after_nbytes = 0
+    added = []
+    for name, right in after_entries.items():
+        after_tensors += 1
+        after_nbytes += right.nbytes
+        if name not in before_entries:
+            added.append({"name": name, **_record(right)})
     return {
-        "baseline": baseline_summary,
-        "candidate": candidate_summary,
+        "baseline": {
+            "tensors": before_tensors,
+            "nbytes": before_nbytes,
+            "shards": before_shards,
+            "shard_file_bytes": before_shard_bytes,
+        },
+        "candidate": {
+            "tensors": after_tensors,
+            "nbytes": after_nbytes,
+            "shards": after_shards,
+            "shard_file_bytes": after_shard_bytes,
+        },
         "metadata_changed": metadata_changed,
         "identical": not (
             added or removed or changed or moved or metadata_changed

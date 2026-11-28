@@ -15,22 +15,6 @@ def _record(info):
     }
 
 
-def _summary(reader):
-    tensors = 0
-    nbytes = 0
-    stored_nbytes = 0
-    for info in reader._entries.values():
-        tensors += 1
-        nbytes += info.nbytes
-        stored_nbytes += info.stored_nbytes
-    return {
-        "index_sha256": reader.index_sha256,
-        "tensors": tensors,
-        "nbytes": nbytes,
-        "stored_nbytes": stored_nbytes,
-    }
-
-
 def compare_archives(baseline, candidate, *, encryption_key=None):
     """Compare two native archive indexes without reading payload bytes.
 
@@ -59,30 +43,25 @@ def compare_archives(baseline, candidate, *, encryption_key=None):
                 ArchiveReader(candidate, encryption_key=encryption_key)
             )
         )
-        baseline_summary = _summary(before)
-        candidate_summary = _summary(after)
         before_entries = before._entries
         after_entries = after._entries
-        before_names = list(before_entries)
-        after_names = list(after_entries)
+        baseline_index = before.index_sha256
+        candidate_index = after.index_sha256
         metadata_changed = before._metadata != after._metadata
-    added = [
-        {"name": name, **_record(after_entries[name])}
-        for name in after_names
-        if name not in before_entries
-    ]
-    removed = [
-        {"name": name, **_record(before_entries[name])}
-        for name in before_names
-        if name not in after_entries
-    ]
+    before_tensors = 0
+    before_nbytes = 0
+    before_stored = 0
+    removed = []
     changed = []
     unchanged = 0
-    for name in before_names:
+    for name, left in before_entries.items():
+        before_tensors += 1
+        before_nbytes += left.nbytes
+        before_stored += left.stored_nbytes
         right = after_entries.get(name)
         if right is None:
+            removed.append({"name": name, **_record(left)})
             continue
-        left = before_entries[name]
         changes = []
         if left.dtype != right.dtype:
             changes.append("dtype")
@@ -107,9 +86,29 @@ def compare_archives(baseline, candidate, *, encryption_key=None):
                 "candidate": _record(right),
             }
         )
+    after_tensors = 0
+    after_nbytes = 0
+    after_stored = 0
+    added = []
+    for name, right in after_entries.items():
+        after_tensors += 1
+        after_nbytes += right.nbytes
+        after_stored += right.stored_nbytes
+        if name not in before_entries:
+            added.append({"name": name, **_record(right)})
     return {
-        "baseline": baseline_summary,
-        "candidate": candidate_summary,
+        "baseline": {
+            "index_sha256": baseline_index,
+            "tensors": before_tensors,
+            "nbytes": before_nbytes,
+            "stored_nbytes": before_stored,
+        },
+        "candidate": {
+            "index_sha256": candidate_index,
+            "tensors": after_tensors,
+            "nbytes": after_nbytes,
+            "stored_nbytes": after_stored,
+        },
         "metadata_changed": metadata_changed,
         "added": added,
         "removed": removed,
