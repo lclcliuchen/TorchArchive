@@ -85,8 +85,16 @@ def tensor_nbytes(dtype, shape):
     if not isinstance(shape, (list, tuple)) or len(shape) > 64:
         raise ArchiveError("Tensor shape must contain at most 64 dimensions")
     for dimension in shape:
-        _integer(dimension, "Tensor dimension")
-    return _integer(math.prod(shape) * DTYPES[dtype][0], "Tensor byte length")
+        if type(dimension) is not int or not 0 <= dimension <= MAX_OFFSET:
+            raise ArchiveError(
+                "Tensor dimension must be a nonnegative 64-bit file integer"
+            )
+    nbytes = math.prod(shape) * DTYPES[dtype][0]
+    if not 0 <= nbytes <= MAX_OFFSET:
+        raise ArchiveError(
+            "Tensor byte length must be a nonnegative 64-bit file integer"
+        )
+    return nbytes
 
 
 def check_name(name):
@@ -98,11 +106,13 @@ def check_name(name):
 
 
 def _no_duplicate_fields(pairs):
-    obj = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ArchiveError(f"Duplicate index field {key!r}")
-        obj[key] = value
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        seen = set()
+        for key, _ in pairs:
+            if key in seen:
+                raise ArchiveError(f"Duplicate index field {key!r}")
+            seen.add(key)
     return obj
 
 
