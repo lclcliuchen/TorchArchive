@@ -70,6 +70,21 @@ _VERSION = 1
 _PREFIX = ".torcharchive-shards-"
 _DIRECTORY = re.compile(r"\.torcharchive-shards-[a-z0-9_]{8}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_MANIFEST_FIELDS = frozenset(
+    {
+        "format",
+        "version",
+        "directory",
+        "encrypted",
+        "max_shard_bytes",
+        "state_metadata",
+        "shards",
+    }
+)
+_SHARD_FIELDS = frozenset({"file", "size", "sha256", "tensors"})
+_SHARD_TENSOR_FIELDS = frozenset(
+    {"name", "dtype", "shape", "nbytes", "sha256"}
+)
 
 
 class ShardPublicationCancelled(ArchiveError):
@@ -234,15 +249,7 @@ def _decode_manifest(data, encrypted):
         )
     except (UnicodeError, ValueError, RecursionError) as error:
         raise ArchiveError(f"Invalid shard manifest: {error}") from error
-    if not isinstance(raw, dict) or raw.keys() != {
-        "format",
-        "version",
-        "directory",
-        "encrypted",
-        "max_shard_bytes",
-        "state_metadata",
-        "shards",
-    }:
+    if not isinstance(raw, dict) or raw.keys() != _MANIFEST_FIELDS:
         raise ArchiveError("Invalid shard manifest fields")
     if (
         raw["format"] != _FORMAT
@@ -266,14 +273,10 @@ def _decode_manifest(data, encrypted):
         raise ArchiveError("Shard manifest entries must be a list")
 
     shards, seen = {}, set()
+    sha256_pattern = _SHA256.fullmatch
     previous_bytes = None
     for number, item in enumerate(raw["shards"], start=1):
-        if not isinstance(item, dict) or item.keys() != {
-            "file",
-            "size",
-            "sha256",
-            "tensors",
-        }:
+        if not isinstance(item, dict) or item.keys() != _SHARD_FIELDS:
             raise ArchiveError("Invalid shard entry fields")
         filename = item["file"]
         if filename != _filename(number, encrypted):
@@ -288,15 +291,16 @@ def _decode_manifest(data, encrypted):
 
         tensors = []
         for item_tensor in item["tensors"]:
-            if not isinstance(item_tensor, dict) or item_tensor.keys() != {
-                "name",
-                "dtype",
-                "shape",
-                "nbytes",
-                "sha256",
-            }:
+            if (
+                not isinstance(item_tensor, dict)
+                or item_tensor.keys() != _SHARD_TENSOR_FIELDS
+            ):
                 raise ArchiveError("Invalid shard tensor entry fields")
-            name = check_name(item_tensor["name"])
+            name = item_tensor["name"]
+            if not isinstance(name, str) or not name or "\0" in name:
+                raise ArchiveError(
+                    "Tensor names must be nonempty strings without NUL characters"
+                )
             if name in seen:
                 raise ArchiveError(
                     f"Duplicate tensor name {name!r} in shard manifest"
@@ -311,13 +315,16 @@ def _decode_manifest(data, encrypted):
                 raise ArchiveError(
                     f"Shard tensor length disagrees with shape for {name!r}"
                 )
+            sha = item_tensor["sha256"]
+            if not isinstance(sha, str) or sha256_pattern(sha) is None:
+                raise ArchiveError("Invalid SHA-256 in shard manifest")
             tensors.append(
                 ShardTensorInfo(
                     name,
                     dtype,
                     tuple(shape),
                     nbytes,
-                    _sha256(item_tensor["sha256"]),
+                    sha,
                     filename,
                 )
             )
@@ -330,9 +337,10 @@ def _decode_manifest(data, encrypted):
                 "Shard tensor placement disagrees with the byte budget"
             )
         previous_bytes = total
-        shards[filename] = _Shard(
-            filename, size, _sha256(item["sha256"]), tuple(tensors)
-        )
+        sha = item["sha256"]
+        if not isinstance(sha, str) or sha256_pattern(sha) is None:
+            raise ArchiveError("Invalid SHA-256 in shard manifest")
+        shards[filename] = _Shard(filename, size, sha, tuple(tensors))
     return directory, state_metadata(raw["state_metadata"]), shards
 
 
