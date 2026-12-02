@@ -75,7 +75,7 @@ def _stage_manifest(path, staged, key, cancel):
     staged.seek(0)
     with os.fdopen(os.dup(staged.fileno()), "rb") as view:
         with _read_manifest(view, key) as parsed:
-            directory, _, shards = parsed
+            directory, _, shards, _ = parsed
     return size, digest, directory, shards
 
 

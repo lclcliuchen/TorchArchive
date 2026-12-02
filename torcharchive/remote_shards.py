@@ -154,7 +154,12 @@ class RemoteShardedArchiveReader(ShardedArchiveReader):
                     encryption_key,
                     expected_sha256=expected_manifest_sha256,
                 ) as parsed:
-                    directory, self._metadata, self._shards = parsed
+                    (
+                        directory,
+                        self._metadata,
+                        self._shards,
+                        self._entries,
+                    ) = parsed
             self._paths = {
                 name: urlunsplit(
                     (
@@ -166,11 +171,6 @@ class RemoteShardedArchiveReader(ShardedArchiveReader):
                     )
                 )
                 for name in self._shards
-            }
-            self._entries = {
-                tensor.name: tensor
-                for shard in self._shards.values()
-                for tensor in shard.tensors
             }
             self._key = encryption_key
             self._lock = threading.RLock()

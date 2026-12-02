@@ -272,7 +272,7 @@ def _decode_manifest(data, encrypted):
     if not isinstance(raw["shards"], list):
         raise ArchiveError("Shard manifest entries must be a list")
 
-    shards, seen = {}, set()
+    shards, entries = {}, {}
     sha256_pattern = _SHA256.fullmatch
     previous_bytes = None
     for number, item in enumerate(raw["shards"], start=1):
@@ -290,6 +290,7 @@ def _decode_manifest(data, encrypted):
             raise ArchiveError("Each shard must declare a nonempty tensor list")
 
         tensors = []
+        total_nbytes = 0
         for item_tensor in item["tensors"]:
             if (
                 not isinstance(item_tensor, dict)
@@ -301,11 +302,10 @@ def _decode_manifest(data, encrypted):
                 raise ArchiveError(
                     "Tensor names must be nonempty strings without NUL characters"
                 )
-            if name in seen:
+            if name in entries:
                 raise ArchiveError(
                     f"Duplicate tensor name {name!r} in shard manifest"
                 )
-            seen.add(name)
             dtype, shape = item_tensor["dtype"], item_tensor["shape"]
             nbytes = tensor_nbytes(dtype, shape)
             if (
@@ -318,30 +318,30 @@ def _decode_manifest(data, encrypted):
             sha = item_tensor["sha256"]
             if not isinstance(sha, str) or sha256_pattern(sha) is None:
                 raise ArchiveError("Invalid SHA-256 in shard manifest")
-            tensors.append(
-                ShardTensorInfo(
-                    name,
-                    dtype,
-                    tuple(shape),
-                    nbytes,
-                    sha,
-                    filename,
-                )
+            info = ShardTensorInfo(
+                name,
+                dtype,
+                tuple(shape),
+                nbytes,
+                sha,
+                filename,
             )
-        total = sum(tensor.nbytes for tensor in tensors)
-        if total > limit or (
+            tensors.append(info)
+            entries[name] = info
+            total_nbytes += nbytes
+        if total_nbytes > limit or (
             previous_bytes is not None
             and previous_bytes + tensors[0].nbytes <= limit
         ):
             raise ArchiveError(
                 "Shard tensor placement disagrees with the byte budget"
             )
-        previous_bytes = total
+        previous_bytes = total_nbytes
         sha = item["sha256"]
         if not isinstance(sha, str) or sha256_pattern(sha) is None:
             raise ArchiveError("Invalid SHA-256 in shard manifest")
         shards[filename] = _Shard(filename, size, sha, tuple(tensors))
-    return directory, state_metadata(raw["state_metadata"]), shards
+    return directory, state_metadata(raw["state_metadata"]), shards, entries
 
 
 @contextmanager
@@ -553,14 +553,9 @@ class ShardedArchiveReader(Mapping):
         self._manifest_path = path
         if expected_manifest_sha256 is not None:
             _sha256(expected_manifest_sha256)
-        directory, self._metadata, self._shards = _manifest(
+        directory, self._metadata, self._shards, self._entries = _manifest(
             path, encryption_key, expected_sha256=expected_manifest_sha256
         )
-        self._entries = {
-            tensor.name: tensor
-            for shard in self._shards.values()
-            for tensor in shard.tensors
-        }
         self._key = encryption_key
         self._directory = _ShardDirectory(path.parent / directory)
         self._lock = threading.RLock()
