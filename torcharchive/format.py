@@ -27,6 +27,8 @@ _TENSOR_FIELDS = (
     "codec",
     "sha256",
 )
+_ARCHIVE_INDEX_FIELDS = frozenset({"entries", "state_metadata"})
+_INDEX_RECORD_FIELDS = frozenset(_TENSOR_FIELDS)
 
 # (bytes per element, bytes per independently byte-ordered lane)
 DTYPES = {
@@ -188,10 +190,7 @@ def decode_index(index, offset):
         )
     except (UnicodeError, ValueError, RecursionError) as error:
         raise ArchiveError(f"Invalid archive index: {error}") from error
-    if not isinstance(data, dict) or data.keys() != {
-        "entries",
-        "state_metadata",
-    }:
+    if not isinstance(data, dict) or data.keys() != _ARCHIVE_INDEX_FIELDS:
         raise ArchiveError(
             "Archive index must contain entries and state metadata"
         )
@@ -199,28 +198,36 @@ def decode_index(index, offset):
         raise ArchiveError("Archive entries must be a list")
     entries = {}
     previous_end = HEADER.size
+    sha256_pattern = _SHA256.fullmatch
     for record in data["entries"]:
-        if not isinstance(record, dict) or record.keys() != {
-            "name",
-            "dtype",
-            "shape",
-            "offset",
-            "stored_nbytes",
-            "nbytes",
-            "codec",
-            "sha256",
-        }:
+        if not isinstance(record, dict) or record.keys() != _INDEX_RECORD_FIELDS:
             raise ArchiveError("Invalid tensor index record")
-        name = check_name(record["name"])
+        name = record["name"]
+        if not isinstance(name, str) or not name or "\0" in name:
+            raise ArchiveError(
+                "Tensor names must be nonempty strings without NUL characters"
+            )
         if name in entries:
             raise ArchiveError(f"Duplicate tensor name {name!r}")
         dtype, shape = record["dtype"], record["shape"]
         if not isinstance(shape, list):
             raise ArchiveError(f"Invalid tensor shape for {name!r}")
         length = tensor_nbytes(dtype, shape)
-        start = _integer(record["offset"], "Tensor offset")
-        stored = _integer(record["stored_nbytes"], "Stored tensor length")
-        nbytes = _integer(record["nbytes"], "Tensor length")
+        start = record["offset"]
+        stored = record["stored_nbytes"]
+        nbytes = record["nbytes"]
+        if type(start) is not int or not 0 <= start <= MAX_OFFSET:
+            raise ArchiveError(
+                "Tensor offset must be a nonnegative 64-bit file integer"
+            )
+        if type(stored) is not int or not 0 <= stored <= MAX_OFFSET:
+            raise ArchiveError(
+                "Stored tensor length must be a nonnegative 64-bit file integer"
+            )
+        if type(nbytes) is not int or not 0 <= nbytes <= MAX_OFFSET:
+            raise ArchiveError(
+                "Tensor length must be a nonnegative 64-bit file integer"
+            )
         if nbytes != length:
             raise ArchiveError(
                 f"Tensor byte length disagrees with shape for {name!r}"
@@ -239,7 +246,7 @@ def decode_index(index, offset):
                 f"Tensor payload is outside its expected byte range for {name!r}"
             )
         digest = record["sha256"]
-        if not isinstance(digest, str) or _SHA256.fullmatch(digest) is None:
+        if not isinstance(digest, str) or sha256_pattern(digest) is None:
             raise ArchiveError(f"Invalid tensor digest for {name!r}")
         entries[name] = TensorInfo(
             name, dtype, tuple(shape), start, stored, length, codec, digest
