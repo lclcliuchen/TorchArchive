@@ -199,6 +199,8 @@ def decode_index(index, offset):
     entries = {}
     previous_end = HEADER.size
     sha256_pattern = _SHA256.fullmatch
+    dtypes = DTYPES
+    max_offset = MAX_OFFSET
     for record in data["entries"]:
         if not isinstance(record, dict) or record.keys() != _INDEX_RECORD_FIELDS:
             raise ArchiveError("Invalid tensor index record")
@@ -210,21 +212,34 @@ def decode_index(index, offset):
         if name in entries:
             raise ArchiveError(f"Duplicate tensor name {name!r}")
         dtype, shape = record["dtype"], record["shape"]
+        if not isinstance(dtype, str) or dtype not in dtypes:
+            raise ArchiveError(f"Unsupported tensor dtype {dtype!r}")
         if not isinstance(shape, list):
             raise ArchiveError(f"Invalid tensor shape for {name!r}")
-        length = tensor_nbytes(dtype, shape)
+        if len(shape) > 64:
+            raise ArchiveError("Tensor shape must contain at most 64 dimensions")
+        for dimension in shape:
+            if type(dimension) is not int or not 0 <= dimension <= max_offset:
+                raise ArchiveError(
+                    "Tensor dimension must be a nonnegative 64-bit file integer"
+                )
+        length = math.prod(shape) * dtypes[dtype][0]
+        if not 0 <= length <= max_offset:
+            raise ArchiveError(
+                "Tensor byte length must be a nonnegative 64-bit file integer"
+            )
         start = record["offset"]
         stored = record["stored_nbytes"]
         nbytes = record["nbytes"]
-        if type(start) is not int or not 0 <= start <= MAX_OFFSET:
+        if type(start) is not int or not 0 <= start <= max_offset:
             raise ArchiveError(
                 "Tensor offset must be a nonnegative 64-bit file integer"
             )
-        if type(stored) is not int or not 0 <= stored <= MAX_OFFSET:
+        if type(stored) is not int or not 0 <= stored <= max_offset:
             raise ArchiveError(
                 "Stored tensor length must be a nonnegative 64-bit file integer"
             )
-        if type(nbytes) is not int or not 0 <= nbytes <= MAX_OFFSET:
+        if type(nbytes) is not int or not 0 <= nbytes <= max_offset:
             raise ArchiveError(
                 "Tensor length must be a nonnegative 64-bit file integer"
             )
