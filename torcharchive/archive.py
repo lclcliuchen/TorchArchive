@@ -426,20 +426,40 @@ def _read_raw_output(file, info, target, *, verify, native_order=False):
     digest = hashlib.sha256() if verify else None
     file.seek(info.offset)
     with memoryview(target) as view:
-        for offset in range(0, len(view), CHUNK_BYTES):
-            stop = min(offset + CHUNK_BYTES, len(view))
-            with view[offset:stop] as block:
-                received = 0
-                while received < len(block):
-                    with block[received:] as destination:
-                        size = file.readinto(destination)
-                    if size is None or not 0 < size <= len(block) - received:
-                        raise ArchiveError(
-                            "Unexpected end of archive tensor payload"
-                        )
-                    received += size
-                if digest is not None:
-                    digest.update(block)
+        length = len(view)
+        if not length:
+            pass
+        elif length <= CHUNK_BYTES:
+            received = file.readinto(view)
+            if received is None or not 0 <= received <= length:
+                raise ArchiveError(
+                    "Unexpected end of archive tensor payload"
+                )
+            while received < length:
+                with view[received:] as destination:
+                    size = file.readinto(destination)
+                if size is None or not 0 < size <= length - received:
+                    raise ArchiveError(
+                        "Unexpected end of archive tensor payload"
+                    )
+                received += size
+            if digest is not None:
+                digest.update(view)
+        else:
+            for offset in range(0, length, CHUNK_BYTES):
+                stop = min(offset + CHUNK_BYTES, length)
+                with view[offset:stop] as block:
+                    received = 0
+                    while received < len(block):
+                        with block[received:] as destination:
+                            size = file.readinto(destination)
+                        if size is None or not 0 < size <= len(block) - received:
+                            raise ArchiveError(
+                                "Unexpected end of archive tensor payload"
+                            )
+                        received += size
+                    if digest is not None:
+                        digest.update(block)
     if digest is not None and digest.hexdigest() != info.sha256:
         raise IntegrityError(
             f"Tensor {info.name!r} SHA-256 verification failed"
@@ -741,10 +761,26 @@ class ArchiveWriter:
         snapshot = _signature(tensor) if _trackable_cpu_tensor(tensor) else None
         if tensor.device.type != "cpu":
             tensor = tensor.detach().to("cpu")
-        with contextlib.closing(
-            _logical_cpu_chunks(tensor, encoding.dtype)
-        ) as chunks:
-            entry = self._write_encoding(encoding, encoding.encode(chunks))
+        if (
+            encoding.codec == "raw"
+            and encoding.nbytes <= CHUNK_BYTES
+            and tensor.is_contiguous()
+            and not tensor.is_conj()
+            and not tensor.is_neg()
+            and (sys.byteorder == "little" or DTYPES[encoding.dtype][1] == 1)
+        ):
+            raw = tensor.detach().reshape(-1).view(torch.uint8).numpy()
+            with memoryview(raw) as data:
+                encoding.sha256 = hashlib.sha256(data).hexdigest()
+                with self._record_encoding(encoding):
+                    if len(data):
+                        _write(self._file, data)
+            entry = self._entries[encoding.name]
+        else:
+            with contextlib.closing(
+                _logical_cpu_chunks(tensor, encoding.dtype)
+            ) as chunks:
+                entry = self._write_encoding(encoding, encoding.encode(chunks))
         if snapshot is not None and _signature(tensor) != snapshot:
             self.abort()
             raise IntegrityError(
