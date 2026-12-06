@@ -757,30 +757,64 @@ class ArchiveWriter:
     def add(self, name, tensor, *, compression=None):
         """Append a tensor with an optional override of the default codec."""
         self._check_entry(name)
-        encoding = self._tensor_encoding(name, tensor, compression)
+        encoding = None
+        if (
+            type(tensor) in (torch.Tensor, torch.nn.Parameter)
+            and tensor.device.type == "cpu"
+        ):
+            dtype, shape, nbytes = _tensor_layout(name, tensor)
+            codec = self._entry_codec(nbytes, compression)
+            if (
+                codec == "raw"
+                and nbytes <= CHUNK_BYTES
+                and tensor.is_contiguous()
+                and not tensor.is_conj()
+                and not tensor.is_neg()
+                and (sys.byteorder == "little" or DTYPES[dtype][1] == 1)
+            ):
+                snapshot = _signature(tensor)
+                raw = tensor.detach().reshape(-1).view(torch.uint8).numpy()
+                file = self._file
+                offset = file.tell()
+                try:
+                    with memoryview(raw) as data:
+                        digest = hashlib.sha256(data).hexdigest()
+                        if len(data):
+                            _write(file, data)
+                    if file.tell() > MAX_OFFSET:
+                        raise ArchiveError(
+                            "Archive payload exceeds the signed file offset limit"
+                        )
+                    entry = TensorInfo(
+                        name,
+                        dtype,
+                        shape,
+                        offset,
+                        file.tell() - offset,
+                        nbytes,
+                        "raw",
+                        digest,
+                    )
+                    self._entries[name] = entry
+                except BaseException:
+                    self.abort()
+                    raise
+                if snapshot is not None and _signature(tensor) != snapshot:
+                    self.abort()
+                    raise IntegrityError(
+                        f"Tensor {name!r} changed while saving the archive"
+                    )
+                return entry
+            encoding = _TensorEncoding(name, dtype, shape, nbytes, codec)
+        if encoding is None:
+            encoding = self._tensor_encoding(name, tensor, compression)
         snapshot = _signature(tensor) if _trackable_cpu_tensor(tensor) else None
         if tensor.device.type != "cpu":
             tensor = tensor.detach().to("cpu")
-        if (
-            encoding.codec == "raw"
-            and encoding.nbytes <= CHUNK_BYTES
-            and tensor.is_contiguous()
-            and not tensor.is_conj()
-            and not tensor.is_neg()
-            and (sys.byteorder == "little" or DTYPES[encoding.dtype][1] == 1)
-        ):
-            raw = tensor.detach().reshape(-1).view(torch.uint8).numpy()
-            with memoryview(raw) as data:
-                encoding.sha256 = hashlib.sha256(data).hexdigest()
-                with self._record_encoding(encoding):
-                    if len(data):
-                        _write(self._file, data)
-            entry = self._entries[encoding.name]
-        else:
-            with contextlib.closing(
-                _logical_cpu_chunks(tensor, encoding.dtype)
-            ) as chunks:
-                entry = self._write_encoding(encoding, encoding.encode(chunks))
+        with contextlib.closing(
+            _logical_cpu_chunks(tensor, encoding.dtype)
+        ) as chunks:
+            entry = self._write_encoding(encoding, encoding.encode(chunks))
         if snapshot is not None and _signature(tensor) != snapshot:
             self.abort()
             raise IntegrityError(
