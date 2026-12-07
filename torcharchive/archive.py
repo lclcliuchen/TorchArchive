@@ -1932,15 +1932,61 @@ class ArchiveReader(Mapping):
                 names, chunks, partial(visit, self), decode_workers
             )
 
+    def _load_local_state_dict(self, selected):
+        result = OrderedDict()
+        with self._lock:
+            if self._file.closed:
+                raise ValueError("Archive reader is closed")
+            file = self._file
+            for name in selected:
+                info = self._entries[name]
+                self._check_materialization_limit(info)
+                dtype = getattr(torch, info.dtype, None)
+                if not isinstance(dtype, torch.dtype):
+                    raise ArchiveError(
+                        f"This PyTorch build does not support dtype {info.dtype!r}"
+                    )
+                try:
+                    tensor = torch.empty(
+                        info.shape, dtype=dtype, device="cpu"
+                    )
+                except (RuntimeError, OverflowError) as error:
+                    raise ArchiveError(
+                        f"Cannot allocate tensor {name!r} with shape "
+                        f"{info.shape}: {error}"
+                    ) from error
+                raw = tensor.reshape(-1).view(torch.uint8).numpy()
+                lane = DTYPES[info.dtype][1]
+                if info.codec == "raw":
+                    _read_raw_output(file, info, raw, verify=True)
+                    _native_byte_order(raw, lane)
+                else:
+                    with contextlib.closing(self.iter_bytes(name)) as chunks:
+                        _fill_cpu_bytes(raw, chunks, lane)
+                result[name] = tensor
+        return result
+
     def load_state_dict(self, names=None, *, max_selection_bytes=None):
         """Read selected tensors within an optional total CPU tensor byte limit."""
         selected = _state_dict_selection(self, names, max_selection_bytes)
-        result = OrderedDict()
+        if (
+            type(self) is ArchiveReader
+            and getattr(getattr(self, "read"), "__func__", None) is _ARCHIVE_READ
+            and self._prefetch_fork is None
+            and self._active_payload_read is None
+            and isinstance(
+                self._file,
+                (io.FileIO, io.BufferedReader, io.BufferedRandom),
+            )
+        ):
+            result = self._load_local_state_dict(selected)
+        else:
+            result = OrderedDict()
 
-        def read_tensor(name):
-            result[name] = self[name]
+            def read_tensor(name):
+                result[name] = self[name]
 
-        self._visit_payloads(selected, read_tensor)
+            self._visit_payloads(selected, read_tensor)
         if self._metadata is not None:
             result._metadata = self.state_metadata
         return result
@@ -2157,6 +2203,8 @@ class ArchiveReader(Mapping):
     def __exit__(self, exc_type, exc, traceback):
         self.close()
 
+
+_ARCHIVE_READ = ArchiveReader.read
 
 def save_state_dict(
     state_dict,
