@@ -142,13 +142,17 @@ def _snapshot_fork(file):
 class _AtomicFile:
     def __init__(self, path):
         self.path = Path(path)
-        self.file = tempfile.NamedTemporaryFile(
+        handle, name = tempfile.mkstemp(
             prefix=".torcharchive-",
             dir=self.path.parent,
-            mode="w+b",
-            delete=False,
         )
-        self.stage = Path(self.file.name)
+        self.stage = Path(name)
+        try:
+            self.file = os.fdopen(handle, "w+b")
+        except BaseException:
+            os.close(handle)
+            self.stage.unlink(missing_ok=True)
+            raise
         self.committed = False
 
     def commit(self):
@@ -781,7 +785,8 @@ class ArchiveWriter:
                         digest = hashlib.sha256(data).hexdigest()
                         if len(data):
                             _write(file, data)
-                    if file.tell() > MAX_OFFSET:
+                    end = file.tell()
+                    if end > MAX_OFFSET:
                         raise ArchiveError(
                             "Archive payload exceeds the signed file offset limit"
                         )
@@ -790,7 +795,7 @@ class ArchiveWriter:
                         dtype,
                         shape,
                         offset,
-                        file.tell() - offset,
+                        end - offset,
                         nbytes,
                         "raw",
                         digest,
