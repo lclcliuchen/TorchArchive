@@ -161,7 +161,16 @@ def encode_index(entries, metadata):
         index = json.dumps(
             {
                 "entries": [
-                    {field: getattr(entry, field) for field in _TENSOR_FIELDS}
+                    {
+                        "name": entry.name,
+                        "dtype": entry.dtype,
+                        "shape": entry.shape,
+                        "offset": entry.offset,
+                        "stored_nbytes": entry.stored_nbytes,
+                        "nbytes": entry.nbytes,
+                        "codec": entry.codec,
+                        "sha256": entry.sha256,
+                    }
                     for entry in entries
                 ],
                 "state_metadata": state_metadata(metadata),
