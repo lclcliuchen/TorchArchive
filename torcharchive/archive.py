@@ -505,8 +505,16 @@ def _tensor_layout(name, tensor):
             f"{name!r} must be a materialized dense strided tensor"
         )
     dtype = str(tensor.dtype).removeprefix("torch.")
+    width = DTYPES.get(dtype)
+    if width is None:
+        raise ArchiveError(f"Unsupported tensor dtype {dtype!r}")
     shape = tuple(tensor.shape)
-    return dtype, shape, tensor_nbytes(dtype, shape)
+    nbytes = tensor.numel() * width[0]
+    if not 0 <= nbytes <= MAX_OFFSET:
+        raise ArchiveError(
+            "Tensor byte length must be a nonnegative 64-bit file integer"
+        )
+    return dtype, shape, nbytes
 
 
 def _check_restore_storage(targets, reader):
