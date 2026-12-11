@@ -231,6 +231,14 @@ def _checked_tensor_chunks(info, chunks, *, verify=True):
         )
 
 
+def _raw_bytes_view(tensor):
+    try:
+        array = tensor.numpy()
+    except (RuntimeError, TypeError):
+        return tensor.reshape(-1).view(torch.uint8).numpy()
+    return array.reshape(-1).view("B")
+
+
 def _write(file, data):
     if file.write(data) != len(data):
         raise OSError("Short write while saving TorchArchive archive")
@@ -287,7 +295,7 @@ def _check_output_file(source, destination):
 
 
 def _little_endian_chunks(tensor, lane_bytes):
-    raw = tensor.reshape(-1).view(torch.uint8).numpy()
+    raw = _raw_bytes_view(tensor)
     with memoryview(raw) as data:
         for offset in range(0, len(data), CHUNK_BYTES):
             with data[offset : offset + CHUNK_BYTES] as chunk:
@@ -785,7 +793,7 @@ class ArchiveWriter:
                 and (sys.byteorder == "little" or DTYPES[dtype][1] == 1)
             ):
                 snapshot = _signature(tensor)
-                raw = tensor.detach().reshape(-1).view(torch.uint8).numpy()
+                raw = _raw_bytes_view(tensor.detach())
                 file = self._file
                 offset = file.tell()
                 try:
@@ -1751,7 +1759,7 @@ class ArchiveReader(Mapping):
             raise ArchiveError(
                 f"Cannot allocate tensor {name!r} with shape {info.shape}: {error}"
             ) from error
-        raw = tensor.reshape(-1).view(torch.uint8).numpy()
+        raw = _raw_bytes_view(tensor)
         lane = DTYPES[info.dtype][1]
         if read_raw is None:
             _fill_cpu_bytes(raw, chunks, lane)
@@ -1968,7 +1976,7 @@ class ArchiveReader(Mapping):
                         f"Cannot allocate tensor {name!r} with shape "
                         f"{info.shape}: {error}"
                     ) from error
-                raw = tensor.reshape(-1).view(torch.uint8).numpy()
+                raw = _raw_bytes_view(tensor)
                 lane = DTYPES[info.dtype][1]
                 if info.codec == "raw":
                     _read_raw_output(file, info, raw, verify=True)
