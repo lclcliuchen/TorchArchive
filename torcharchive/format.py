@@ -199,11 +199,11 @@ def decode_index(index, offset):
         )
     except (UnicodeError, ValueError, RecursionError) as error:
         raise ArchiveError(f"Invalid archive index: {error}") from error
-    if not isinstance(data, dict) or data.keys() != _ARCHIVE_INDEX_FIELDS:
+    if type(data) is not dict or data.keys() != _ARCHIVE_INDEX_FIELDS:
         raise ArchiveError(
             "Archive index must contain entries and state metadata"
         )
-    if not isinstance(data["entries"], list):
+    if type(data["entries"]) is not list:
         raise ArchiveError("Archive entries must be a list")
     entries = {}
     previous_end = HEADER.size
@@ -211,19 +211,20 @@ def decode_index(index, offset):
     dtypes = DTYPES
     max_offset = MAX_OFFSET
     for record in data["entries"]:
-        if not isinstance(record, dict) or record.keys() != _INDEX_RECORD_FIELDS:
+        if type(record) is not dict or record.keys() != _INDEX_RECORD_FIELDS:
             raise ArchiveError("Invalid tensor index record")
         name = record["name"]
-        if not isinstance(name, str) or not name or "\0" in name:
+        if type(name) is not str or not name or "\0" in name:
             raise ArchiveError(
                 "Tensor names must be nonempty strings without NUL characters"
             )
         if name in entries:
             raise ArchiveError(f"Duplicate tensor name {name!r}")
         dtype, shape = record["dtype"], record["shape"]
-        if not isinstance(dtype, str) or dtype not in dtypes:
+        if type(dtype) is not str or dtype not in dtypes:
             raise ArchiveError(f"Unsupported tensor dtype {dtype!r}")
-        if not isinstance(shape, list):
+        width = dtypes[dtype][0]
+        if type(shape) is not list:
             raise ArchiveError(f"Invalid tensor shape for {name!r}")
         if len(shape) > 64:
             raise ArchiveError("Tensor shape must contain at most 64 dimensions")
@@ -232,7 +233,7 @@ def decode_index(index, offset):
                 raise ArchiveError(
                     "Tensor dimension must be a nonnegative 64-bit file integer"
                 )
-        length = math.prod(shape) * dtypes[dtype][0]
+        length = math.prod(shape) * width
         if not 0 <= length <= max_offset:
             raise ArchiveError(
                 "Tensor byte length must be a nonnegative 64-bit file integer"
@@ -270,7 +271,7 @@ def decode_index(index, offset):
                 f"Tensor payload is outside its expected byte range for {name!r}"
             )
         digest = record["sha256"]
-        if not isinstance(digest, str) or sha256_pattern(digest) is None:
+        if type(digest) is not str or sha256_pattern(digest) is None:
             raise ArchiveError(f"Invalid tensor digest for {name!r}")
         entries[name] = TensorInfo(
             name, dtype, tuple(shape), start, stored, length, codec, digest
