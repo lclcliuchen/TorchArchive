@@ -157,28 +157,37 @@ def _metadata_keys(value):
 def encode_index(entries, metadata):
     try:
         _metadata_keys(metadata)
-        # JSON's encoder escapes non-ASCII names, including lone surrogates.
-        index = json.dumps(
-            {
-                "entries": [
-                    {
-                        "name": entry.name,
-                        "dtype": entry.dtype,
-                        "shape": entry.shape,
-                        "offset": entry.offset,
-                        "stored_nbytes": entry.stored_nbytes,
-                        "nbytes": entry.nbytes,
-                        "codec": entry.codec,
-                        "sha256": entry.sha256,
-                    }
-                    for entry in entries
-                ],
-                "state_metadata": state_metadata(metadata),
-            },
+        entries_payload = json.dumps(
+            [
+                {
+                    "codec": entry.codec,
+                    "dtype": entry.dtype,
+                    "name": entry.name,
+                    "nbytes": entry.nbytes,
+                    "offset": entry.offset,
+                    "sha256": entry.sha256,
+                    "shape": entry.shape,
+                    "stored_nbytes": entry.stored_nbytes,
+                }
+                for entry in entries
+            ],
+            ensure_ascii=True,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+        metadata_payload = json.dumps(
+            state_metadata(metadata),
             ensure_ascii=True,
             allow_nan=False,
             separators=(",", ":"),
             sort_keys=True,
+        )
+        index = (
+            '{"entries":'
+            + entries_payload
+            + ',"state_metadata":'
+            + metadata_payload
+            + "}"
         ).encode("ascii")
     except (TypeError, ValueError, RecursionError) as error:
         raise ArchiveError(
