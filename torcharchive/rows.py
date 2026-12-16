@@ -128,9 +128,14 @@ def _row_source(path, encryption_key):
 
 
 def _archive_identity(archive):
+    cached = archive.__dict__.get("_canonical_index_sha256")
+    if cached is not None:
+        return cached
     # Native index records cover every byte offset and the whole-tensor digests.
     index = encode_index(archive._entries.values(), archive._metadata)
-    return hashlib.sha256(index).hexdigest()
+    identity = hashlib.sha256(index).hexdigest()
+    archive.__dict__["_canonical_index_sha256"] = identity
+    return identity
 
 
 def _page_bytes(value):

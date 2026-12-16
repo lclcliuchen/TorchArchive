@@ -5,6 +5,7 @@ from collections import OrderedDict
 
 import pytest
 import torch
+import torcharchive.rows as rows_module
 
 from torcharchive import (
     ArchiveError,
@@ -150,6 +151,28 @@ def test_sidecar_anchor_and_archive_identity_bind_module_metadata_and_offsets(
         rows = TensorRowReader(archive, index, expected_sha256=altered_anchor)
         with pytest.raises(IntegrityError, match="page 0 SHA-256"):
             rows.read_rows("weights", 0, 1)
+
+
+def test_reuses_canonical_archive_identity_across_row_bindings(
+    tmp_path, monkeypatch
+):
+    source, index = tmp_path / "model.tza", tmp_path / "model.tzr"
+    save_state_dict({"weight": torch.arange(16).view(4, 4)}, source)
+    anchor = build_row_index(source, index)
+    import torcharchive.rows as rows_module
+
+    original = rows_module.encode_index
+    encoded = []
+
+    def count_encode(entries, metadata):
+        encoded.append(1)
+        return original(entries, metadata)
+
+    monkeypatch.setattr(rows_module, "encode_index", count_encode)
+    with ArchiveReader(source) as archive:
+        TensorRowReader(archive, index, expected_sha256=anchor)
+        TensorRowReader(archive, index, expected_sha256=anchor)
+    assert len(encoded) == 1
 
 
 def test_verifies_entire_covering_page_but_does_not_read_an_unselected_page(
