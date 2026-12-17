@@ -263,12 +263,14 @@ def _required_shard_header(path, header_digests):
 
 
 def _check_index_fingerprint(data, expected_sha256):
-    if expected_sha256 is not None and hashlib.sha256(
-        data
-    ).hexdigest() != _fingerprint(expected_sha256):
+    if expected_sha256 is None:
+        return None
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != _fingerprint(expected_sha256):
         raise IntegrityError(
             "Safetensors index SHA-256 does not match the expected fingerprint"
         )
+    return digest
 
 
 def _read_index(file, initial, expected_sha256=None, *, include_sha256=False):
@@ -277,11 +279,13 @@ def _read_index(file, initial, expected_sha256=None, *, include_sha256=False):
             "Safetensors index exceeds its supported size bounds"
         )
     data = _read_exact(file, initial.st_size, "index")
-    _check_index_fingerprint(data, expected_sha256)
+    digest = _check_index_fingerprint(data, expected_sha256)
     result = _decode_index(data)
     _check_fstat(file, initial)
     if include_sha256:
-        return (*result, hashlib.sha256(data).hexdigest())
+        if digest is None:
+            digest = hashlib.sha256(data).hexdigest()
+        return (*result, digest)
     return result
 
 
@@ -316,9 +320,15 @@ def _decode_index(data):
             raise ArchiveError("Invalid total_parameters in Safetensors index")
     strings = _string_metadata(fields)
     weights, sources = {}, defaultdict(set)
+    paths = {}
     for name, shard in value["weight_map"].items():
         _name(name)
-        path = _shard_path(shard)
+        if isinstance(shard, str):
+            path = paths.get(shard)
+            if path is None:
+                path = paths[shard] = _shard_path(shard)
+        else:
+            path = _shard_path(shard)
         weights[name] = path
         sources[path].add(name)
     if len(sources) > _MAX_SHARDS:
