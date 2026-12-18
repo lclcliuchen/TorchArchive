@@ -42,6 +42,7 @@ from .legacy import _LEGACY_METADATA
 _HEADER_BYTES = struct.Struct("<Q")
 _MAX_HEADER_BYTES = 100_000_000
 _MAX_UNSIGNED = (1 << 64) - 1
+_HEADER_INTEGER_LIMIT = 10**20
 _METADATA = "__metadata__"
 _NATIVE_METADATA = "__torcharchive_safetensors__"
 _METADATA_FORMAT = "safetensors-string-map-v1"
@@ -254,7 +255,6 @@ def _read_header(
             )
         items, stop = json.JSONDecoder(
             object_pairs_hook=_no_duplicate_fields,
-            parse_int=_header_integer,
             parse_float=_noninteger_number,
             parse_constant=_noninteger_number,
         ).raw_decode(header)
@@ -262,9 +262,15 @@ def _read_header(
             raise ArchiveError(
                 "Safetensors header has invalid trailing padding"
             )
+    except ArchiveError:
+        raise
     except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
         raise ArchiveError(
             f"Invalid Safetensors JSON header: {error}"
+        ) from None
+    except ValueError:
+        raise ArchiveError(
+            "Safetensors header integers must be nonnegative and bounded"
         ) from None
 
     metadata = (
@@ -284,6 +290,18 @@ def _read_header(
             value["shape"],
             value["data_offsets"],
         )
+        if isinstance(shape, list):
+            for dimension in shape:
+                if type(dimension) is int and not 0 <= dimension < _HEADER_INTEGER_LIMIT:
+                    raise ArchiveError(
+                        "Safetensors header integers must be nonnegative and bounded"
+                    )
+        if isinstance(offsets, list):
+            for offset in offsets:
+                if type(offset) is int and not 0 <= offset < _HEADER_INTEGER_LIMIT:
+                    raise ArchiveError(
+                        "Safetensors header integers must be nonnegative and bounded"
+                    )
         dtype = _DTYPE_FROM_WIRE.get(wire) if isinstance(wire, str) else None
         if dtype is None:
             raise ArchiveError(f"Unsupported Safetensors dtype for {name!r}")
