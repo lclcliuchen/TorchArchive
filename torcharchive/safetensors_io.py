@@ -151,6 +151,8 @@ def _read_exact(file, size, part):
 
 
 def _check_utf8(value, label):
+    if value.isascii():
+        return
     try:
         value.encode("utf-8")
     except UnicodeError:
@@ -158,6 +160,14 @@ def _check_utf8(value, label):
 
 
 def _name(name):
+    if (
+        isinstance(name, str)
+        and name
+        and "\0" not in name
+        and name != _METADATA
+        and name.isascii()
+    ):
+        return name
     check_name(name)
     if name == _METADATA:
         raise ArchiveError(

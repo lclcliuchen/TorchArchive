@@ -43,6 +43,7 @@ from .safetensors_io import (
     _export_selection,
     _fingerprint_payloads,
     _header_integer,
+    _METADATA,
     _name,
     _native_metadata,
     _noninteger_number,
@@ -322,7 +323,14 @@ def _decode_index(data):
     weights, sources = {}, defaultdict(set)
     paths = {}
     for name, shard in value["weight_map"].items():
-        _name(name)
+        if not (
+            isinstance(name, str)
+            and name
+            and "\0" not in name
+            and name != _METADATA
+            and name.isascii()
+        ):
+            _name(name)
         if isinstance(shard, str):
             path = paths.get(shard)
             if path is None:
