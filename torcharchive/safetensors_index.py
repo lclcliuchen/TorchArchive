@@ -320,12 +320,11 @@ def _decode_index(data):
         if type(parameters) is not int or not 0 <= parameters <= MAX_OFFSET:
             raise ArchiveError("Invalid total_parameters in Safetensors index")
     strings = _string_metadata(fields)
-    weights, sources = {}, defaultdict(set)
+    weights, sources = {}, defaultdict(list)
     paths = {}
     for name, shard in value["weight_map"].items():
         if not (
-            isinstance(name, str)
-            and name
+            name
             and "\0" not in name
             and name != _METADATA
             and name.isascii()
@@ -338,7 +337,7 @@ def _decode_index(data):
         else:
             path = _shard_path(shard)
         weights[name] = path
-        sources[path].add(name)
+        sources[path].append(name)
     if len(sources) > _MAX_SHARDS:
         raise ArchiveError("Safetensors index references too many shards")
     return weights, sources, strings, total_size
@@ -389,7 +388,7 @@ def _plan_import(
                 ),
             )
             records, strings, start = header[:3]
-            if records.keys() != expected:
+            if records.keys() != set(expected):
                 raise ArchiveError(
                     f"Safetensors weight_map disagrees with {'/'.join(path)!r}"
                 )
