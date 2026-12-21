@@ -28,6 +28,7 @@ from .archive import (
 )
 from .archive_index import _check_forward_output_stream, _open_archive_frame
 from .format import (
+    DTYPES,
     MAX_INDEX_BYTES,
     MAX_OFFSET,
     ArchiveError,
@@ -35,7 +36,6 @@ from .format import (
     TensorInfo,
     _no_duplicate_fields,
     check_name,
-    tensor_nbytes,
 )
 from .legacy import _LEGACY_METADATA
 
@@ -195,14 +195,27 @@ def _string_metadata(value):
 
 
 def _safetensors_nbytes(dtype, shape):
-    nbytes = tensor_nbytes(dtype, shape)
+    if not isinstance(dtype, str) or dtype not in DTYPES:
+        raise ArchiveError(f"Unsupported tensor dtype {dtype!r}")
+    if not isinstance(shape, (list, tuple)) or len(shape) > 64:
+        raise ArchiveError("Tensor shape must contain at most 64 dimensions")
     elements = 1
+    overflow = False
     for dimension in shape:
+        if type(dimension) is not int or not 0 <= dimension <= MAX_OFFSET:
+            raise ArchiveError(
+                "Tensor dimension must be a nonnegative 64-bit file integer"
+            )
         elements *= dimension
         if elements > _MAX_UNSIGNED:
-            raise ArchiveError(
-                "Safetensors shape exceeds its element count limit"
-            )
+            overflow = True
+    nbytes = elements * DTYPES[dtype][0]
+    if not 0 <= nbytes <= MAX_OFFSET:
+        raise ArchiveError(
+            "Tensor byte length must be a nonnegative 64-bit file integer"
+        )
+    if overflow:
+        raise ArchiveError("Safetensors shape exceeds its element count limit")
     if nbytes > _MAX_UNSIGNED // 8:
         raise ArchiveError("Safetensors tensor exceeds its bit count limit")
     return nbytes
