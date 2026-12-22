@@ -583,6 +583,12 @@ def test_native_index_fingerprint_binds_the_exact_archive_revision(
         current, encryption_key=key, expected_index_sha256=index_sha256.upper()
     )
     assert result["weights"].equal(values["weights"])
+    with pytest.raises(ValueError, match="64-digit hexadecimal"):
+        ArchiveReader(
+            current,
+            encryption_key=key,
+            expected_index_sha256=index_sha256[:62] + "  ",
+        )
     with pytest.raises(IntegrityError, match="trusted SHA-256"):
         ArchiveReader(
             older, encryption_key=key, expected_index_sha256=index_sha256

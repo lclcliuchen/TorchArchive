@@ -76,6 +76,7 @@ from .format import (
 CHUNK_BYTES = 1 << 20
 DEFAULT_MAX_TENSOR_BYTES = 8 << 30
 _REMOTE_RANGE_FILES = (HTTPRangeFile, S3RangeFile, _RedisRangeFile)
+_HEX_DIGEST = re.compile(r"[0-9a-fA-F]{64}")
 
 
 def _encrypted_archive():
@@ -102,11 +103,7 @@ def _positive_integer(value, label):
 def _hex_digest(value, label):
     if value is None:
         return None
-    if (
-        not isinstance(value, str)
-        or len(value) != 64
-        or any(digit not in "0123456789abcdefABCDEF" for digit in value)
-    ):
+    if not isinstance(value, str) or _HEX_DIGEST.fullmatch(value) is None:
         raise ValueError(
             f"Expected {label} SHA-256 must be a 64-digit hexadecimal string"
         )
