@@ -11,6 +11,7 @@ import re
 import sys
 import tempfile
 import threading
+import warnings
 import zlib
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -77,6 +78,25 @@ CHUNK_BYTES = 1 << 20
 DEFAULT_MAX_TENSOR_BYTES = 8 << 30
 _REMOTE_RANGE_FILES = (HTTPRangeFile, S3RangeFile, _RedisRangeFile)
 _HEX_DIGEST = re.compile(r"[0-9a-fA-F]{64}")
+
+
+def _numpy_view_dtypes():
+    supported = set()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for name in DTYPES:
+            dtype = getattr(torch, name, None)
+            if not isinstance(dtype, torch.dtype):
+                continue
+            try:
+                torch.empty(0, dtype=dtype).numpy()
+            except (RuntimeError, TypeError):
+                continue
+            supported.add(dtype)
+    return frozenset(supported)
+
+
+_NUMPY_VIEW_DTYPES = _numpy_view_dtypes()
 
 
 def _encrypted_archive():
@@ -229,11 +249,14 @@ def _checked_tensor_chunks(info, chunks, *, verify=True):
 
 
 def _raw_bytes_view(tensor):
-    try:
-        array = tensor.numpy()
-    except (RuntimeError, TypeError):
-        return tensor.reshape(-1).view(torch.uint8).numpy()
-    return array.reshape(-1).view("B")
+    if tensor.dtype in _NUMPY_VIEW_DTYPES:
+        try:
+            array = tensor.numpy()
+        except (RuntimeError, TypeError):
+            pass
+        else:
+            return array.reshape(-1).view("B")
+    return tensor.reshape(-1).view(torch.uint8).numpy()
 
 
 def _write(file, data):
