@@ -817,11 +817,11 @@ class ArchiveWriter:
                 file = self._file
                 offset = file.tell()
                 try:
-                    with memoryview(raw) as data:
-                        digest = hashlib.sha256(data).hexdigest()
-                        if len(data):
-                            _write(file, data)
-                    end = file.tell()
+                    digest = hashlib.sha256(raw).hexdigest()
+                    written = len(raw)
+                    if written:
+                        _write(file, raw)
+                    end = offset + written
                     if end > MAX_OFFSET:
                         raise ArchiveError(
                             "Archive payload exceeds the signed file offset limit"
@@ -831,7 +831,7 @@ class ArchiveWriter:
                         dtype,
                         shape,
                         offset,
-                        end - offset,
+                        written,
                         nbytes,
                         "raw",
                         digest,
