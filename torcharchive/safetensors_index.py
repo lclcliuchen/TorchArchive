@@ -70,6 +70,12 @@ from .shards import (
 _MAX_SHARDS = 10_000
 _MAX_TOTAL_HEADERS = 100_000_000
 _SHA256 = re.compile(r"[0-9a-fA-F]{64}")
+_INDEX_DECODER = json.JSONDecoder(
+    object_pairs_hook=_no_duplicate_fields,
+    parse_int=_header_integer,
+    parse_float=_noninteger_number,
+    parse_constant=_noninteger_number,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,13 +298,7 @@ def _read_index(file, initial, expected_sha256=None, *, include_sha256=False):
 
 def _decode_index(data):
     try:
-        value = json.loads(
-            data.decode("utf-8"),
-            object_pairs_hook=_no_duplicate_fields,
-            parse_int=_header_integer,
-            parse_float=_noninteger_number,
-            parse_constant=_noninteger_number,
-        )
+        value = _INDEX_DECODER.decode(data.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
         raise ArchiveError(f"Invalid Safetensors index JSON: {error}") from None
     if (

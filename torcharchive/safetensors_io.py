@@ -129,24 +129,26 @@ def _chunk_size(value):
 
 
 def _read_exact(file, size, part):
-    def read(count):
-        data = file.read(count)
-        if not isinstance(data, bytes):
-            raise TypeError("Safetensors stream reads must return bytes")
-        if len(data) > count:
-            raise ArchiveError(
-                f"Safetensors {part} read returned too many bytes"
-            )
-        if count and not data:
-            raise ArchiveError(f"Truncated Safetensors {part}")
-        return data
-
-    data = read(size)
+    data = file.read(size)
+    if not isinstance(data, bytes):
+        raise TypeError("Safetensors stream reads must return bytes")
     if len(data) == size:
         return data
+    if len(data) > size:
+        raise ArchiveError(f"Safetensors {part} read returned too many bytes")
+    if not data:
+        raise ArchiveError(f"Truncated Safetensors {part}")
     complete = bytearray(data)
     while len(complete) < size:
-        complete.extend(read(size - len(complete)))
+        count = size - len(complete)
+        chunk = file.read(count)
+        if not isinstance(chunk, bytes):
+            raise TypeError("Safetensors stream reads must return bytes")
+        if len(chunk) > count:
+            raise ArchiveError(f"Safetensors {part} read returned too many bytes")
+        if not chunk:
+            raise ArchiveError(f"Truncated Safetensors {part}")
+        complete.extend(chunk)
     return bytes(complete)
 
 
@@ -233,6 +235,13 @@ def _noninteger_number(_):
     raise ArchiveError("Safetensors header numbers must be integers")
 
 
+_HEADER_DECODER = json.JSONDecoder(
+    object_pairs_hook=_no_duplicate_fields,
+    parse_float=_noninteger_number,
+    parse_constant=_noninteger_number,
+)
+
+
 def _read_header(
     file,
     file_size,
@@ -276,11 +285,7 @@ def _read_header(
             raise ArchiveError(
                 "Safetensors header must start with a JSON object"
             )
-        items, stop = json.JSONDecoder(
-            object_pairs_hook=_no_duplicate_fields,
-            parse_float=_noninteger_number,
-            parse_constant=_noninteger_number,
-        ).raw_decode(header)
+        items, stop = _HEADER_DECODER.raw_decode(header)
         if header[stop:].strip(" "):
             raise ArchiveError(
                 "Safetensors header has invalid trailing padding"
