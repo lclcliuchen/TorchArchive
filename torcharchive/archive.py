@@ -97,6 +97,11 @@ def _numpy_view_dtypes():
 
 
 _NUMPY_VIEW_DTYPES = _numpy_view_dtypes()
+_TORCH_DTYPES = {
+    name: dtype
+    for name in DTYPES
+    if isinstance((dtype := getattr(torch, name, None)), torch.dtype)
+}
 
 
 def _encrypted_archive():
@@ -457,27 +462,22 @@ def _numpy_destinations(reader, destinations, *, allow_opaque):
 def _read_raw_output(file, info, target, *, verify, native_order=False):
     digest = hashlib.sha256() if verify else None
     file.seek(info.offset)
-    with memoryview(target) as view:
-        length = len(view)
-        if not length:
-            pass
-        elif length <= CHUNK_BYTES:
-            received = file.readinto(view)
-            if received is None or not 0 <= received <= length:
-                raise ArchiveError(
-                    "Unexpected end of archive tensor payload"
-                )
-            while received < length:
-                with view[received:] as destination:
-                    size = file.readinto(destination)
-                if size is None or not 0 < size <= length - received:
-                    raise ArchiveError(
-                        "Unexpected end of archive tensor payload"
-                    )
-                received += size
-            if digest is not None:
-                digest.update(view)
-        else:
+    length = len(target)
+    if not length:
+        pass
+    elif length <= CHUNK_BYTES:
+        received = file.readinto(target)
+        if received is None or not 0 <= received <= length:
+            raise ArchiveError("Unexpected end of archive tensor payload")
+        while received < length:
+            size = file.readinto(target[received:])
+            if size is None or not 0 < size <= length - received:
+                raise ArchiveError("Unexpected end of archive tensor payload")
+            received += size
+        if digest is not None:
+            digest.update(target)
+    else:
+        with memoryview(target) as view:
             for offset in range(0, length, CHUNK_BYTES):
                 stop = min(offset + CHUNK_BYTES, length)
                 with view[offset:stop] as block:
@@ -1767,9 +1767,13 @@ class ArchiveReader(Mapping):
 
     def _read_tensor(self, name, chunks, *, read_raw=None):
         info = self.info(name)
-        self._check_materialization_limit(info)
-        dtype = getattr(torch, info.dtype, None)
-        if not isinstance(dtype, torch.dtype):
+        limit = self._max_tensor_bytes
+        if info.nbytes > limit:
+            raise ArchiveError(
+                f"Tensor {info.name!r} exceeds the materialization limit of {limit} bytes"
+            )
+        dtype = _TORCH_DTYPES.get(info.dtype)
+        if dtype is None:
             raise ArchiveError(
                 f"This PyTorch build does not support dtype {info.dtype!r}"
             )
@@ -1979,11 +1983,17 @@ class ArchiveReader(Mapping):
             if self._file.closed:
                 raise ValueError("Archive reader is closed")
             file = self._file
+            entries = self._entries
+            dtypes = _TORCH_DTYPES
+            limit = self._max_tensor_bytes
             for name in selected:
-                info = self._entries[name]
-                self._check_materialization_limit(info)
-                dtype = getattr(torch, info.dtype, None)
-                if not isinstance(dtype, torch.dtype):
+                info = entries[name]
+                if info.nbytes > limit:
+                    raise ArchiveError(
+                        f"Tensor {info.name!r} exceeds the materialization limit of {limit} bytes"
+                    )
+                dtype = dtypes.get(info.dtype)
+                if dtype is None:
                     raise ArchiveError(
                         f"This PyTorch build does not support dtype {info.dtype!r}"
                     )
