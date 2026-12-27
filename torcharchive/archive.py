@@ -1344,6 +1344,7 @@ class ArchiveReader(Mapping):
                 self._file,
                 max_index_bytes=max_index_bytes,
                 expected_digest=expected_digest,
+                cache=True,
             )
         except BaseException:
             self._file.close()

@@ -5,6 +5,7 @@ import json
 import math
 import re
 import struct
+import threading
 from dataclasses import dataclass
 
 MAGIC = b"TZAR2\r\n\x1a"
@@ -29,6 +30,9 @@ _TENSOR_FIELDS = (
 )
 _ARCHIVE_INDEX_FIELDS = frozenset({"entries", "state_metadata"})
 _INDEX_RECORD_FIELDS = frozenset(_TENSOR_FIELDS)
+_DECODED_INDEX_CACHE = {}
+_DECODED_INDEX_CACHE_LIMIT = 4
+_DECODED_INDEX_CACHE_LOCK = threading.Lock()
 
 # (bytes per element, bytes per independently byte-ordered lane)
 DTYPES = {
@@ -298,6 +302,19 @@ def read_index(file, *, max_index_bytes=MAX_INDEX_BYTES):
     return entries, metadata
 
 
+def _decoded_index(index, offset, digest):
+    with _DECODED_INDEX_CACHE_LOCK:
+        cached = _DECODED_INDEX_CACHE.get(digest)
+        if cached is not None and cached[0] == offset:
+            return cached[1], cached[2]
+    entries, metadata = decode_index(index, offset)
+    with _DECODED_INDEX_CACHE_LOCK:
+        if len(_DECODED_INDEX_CACHE) >= _DECODED_INDEX_CACHE_LIMIT:
+            del _DECODED_INDEX_CACHE[next(iter(_DECODED_INDEX_CACHE))]
+        _DECODED_INDEX_CACHE[digest] = (offset, entries, metadata)
+    return entries, metadata
+
+
 def _decode_index_footer(footer):
     if len(footer) != FOOTER.size:
         raise ArchiveError("Truncated TorchArchive v2 footer")
@@ -312,11 +329,14 @@ def _decode_index_footer(footer):
     return offset, length, digest
 
 
-def _read_index(file, *, max_index_bytes, expected_digest=None):
+def _read_index(file, *, max_index_bytes, expected_digest=None, cache=False):
     index, _, offset, digest = _read_index_trailer(
         file, max_index_bytes=max_index_bytes, expected_digest=expected_digest
     )
-    entries, metadata = decode_index(index, offset)
+    if cache:
+        entries, metadata = _decoded_index(index, offset, digest)
+    else:
+        entries, metadata = decode_index(index, offset)
     return entries, metadata, digest.hex()
 
 
