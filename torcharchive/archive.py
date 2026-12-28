@@ -102,6 +102,10 @@ _TORCH_DTYPES = {
     for name in DTYPES
     if isinstance((dtype := getattr(torch, name, None)), torch.dtype)
 }
+_TORCH_LAYOUT_DTYPES = {
+    dtype: (name, DTYPES[name][0])
+    for name, dtype in _TORCH_DTYPES.items()
+}
 
 
 def _encrypted_archive():
@@ -532,12 +536,17 @@ def _tensor_layout(name, tensor):
         raise ArchiveError(
             f"{name!r} must be a materialized dense strided tensor"
         )
-    dtype = str(tensor.dtype).removeprefix("torch.")
-    width = DTYPES.get(dtype)
-    if width is None:
-        raise ArchiveError(f"Unsupported tensor dtype {dtype!r}")
+    layout = _TORCH_LAYOUT_DTYPES.get(tensor.dtype)
+    if layout is None:
+        dtype = str(tensor.dtype).removeprefix("torch.")
+        width = DTYPES.get(dtype)
+        if width is None:
+            raise ArchiveError(f"Unsupported tensor dtype {dtype!r}")
+        width = width[0]
+    else:
+        dtype, width = layout
     shape = tuple(tensor.shape)
-    nbytes = tensor.numel() * width[0]
+    nbytes = tensor.numel() * width
     if not 0 <= nbytes <= MAX_OFFSET:
         raise ArchiveError(
             "Tensor byte length must be a nonnegative 64-bit file integer"
@@ -796,14 +805,24 @@ class ArchiveWriter:
 
     def add(self, name, tensor, *, compression=None):
         """Append a tensor with an optional override of the default codec."""
-        self._check_entry(name)
+        file = self._file
+        if file.closed:
+            raise ValueError("Archive writer is closed")
+        if not isinstance(name, str) or not name or "\0" in name:
+            check_name(name)
+        if name in self._entries:
+            raise ArchiveError(f"Duplicate tensor name {name!r}")
         encoding = None
         if (
             type(tensor) in (torch.Tensor, torch.nn.Parameter)
             and tensor.device.type == "cpu"
         ):
             dtype, shape, nbytes = _tensor_layout(name, tensor)
-            codec = self._entry_codec(nbytes, compression)
+            if compression is None:
+                compression = self._compression
+            if compression not in CODECS:
+                raise ValueError(f"Compression must be one of {CODECS}")
+            codec = compression if nbytes else "raw"
             if (
                 codec == "raw"
                 and nbytes <= CHUNK_BYTES
@@ -813,14 +832,17 @@ class ArchiveWriter:
                 and (sys.byteorder == "little" or DTYPES[dtype][1] == 1)
             ):
                 snapshot = _signature(tensor)
-                raw = _raw_bytes_view(tensor.detach())
-                file = self._file
+                raw = _raw_bytes_view(
+                    tensor if not tensor.requires_grad else tensor.detach()
+                )
                 offset = file.tell()
                 try:
                     digest = hashlib.sha256(raw).hexdigest()
                     written = len(raw)
-                    if written:
-                        _write(file, raw)
+                    if written and file.write(raw) != written:
+                        raise OSError(
+                            "Short write while saving TorchArchive archive"
+                        )
                     end = offset + written
                     if end > MAX_OFFSET:
                         raise ArchiveError(
