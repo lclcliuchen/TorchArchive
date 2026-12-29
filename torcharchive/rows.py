@@ -496,10 +496,44 @@ class TensorRowReader:
                     raise ArchiveError(
                         "Tensor row access supports regular local files, HTTP(S), and S3"
                     ) from error
-            data, start, manifest, size = _decode_index(
-                index_path, expected_sha256, encryption_key
-            )
-            self._locations = _bind_index(archive, data, start, manifest, size)
+            cache_key = None
+            cached = None
+            if (
+                encryption_key is None
+                and isinstance(expected_sha256, str)
+                and _SHA256.fullmatch(expected_sha256) is not None
+            ):
+                path = Path(index_path)
+                try:
+                    index_revision = _revision(path.stat())
+                except OSError:
+                    index_revision = None
+                if index_revision is not None:
+                    cache_key = (
+                        str(path),
+                        index_revision,
+                        expected_sha256.lower(),
+                    )
+                    cache = archive.__dict__.setdefault("_row_index_cache", {})
+                    cached = cache.get(cache_key)
+            if cached is None:
+                data, start, manifest, size = _decode_index(
+                    index_path, expected_sha256, encryption_key
+                )
+                locations = _bind_index(archive, data, start, manifest, size)
+                if cache_key is not None:
+                    try:
+                        current = _revision(Path(index_path).stat())
+                    except OSError:
+                        current = None
+                    if current == index_revision:
+                        cache = archive.__dict__.setdefault("_row_index_cache", {})
+                        if len(cache) >= 4:
+                            del cache[next(iter(cache))]
+                        cache[cache_key] = (data, start, manifest, size, locations)
+            else:
+                data, start, manifest, size, locations = cached
+            self._locations = locations
             if self._revision is not None:
                 _check_revision(file, self._revision)
         self._archive = archive

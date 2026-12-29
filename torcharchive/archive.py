@@ -463,9 +463,10 @@ def _numpy_destinations(reader, destinations, *, allow_opaque):
     return targets
 
 
-def _read_raw_output(file, info, target, *, verify, native_order=False):
+def _read_raw_output(file, info, target, *, verify, native_order=False, seek=True):
     digest = hashlib.sha256() if verify else None
-    file.seek(info.offset)
+    if seek:
+        file.seek(info.offset)
     length = len(target)
     if not length:
         pass
@@ -2008,7 +2009,10 @@ class ArchiveReader(Mapping):
             file = self._file
             entries = self._entries
             dtypes = _TORCH_DTYPES
+            numpy_view_dtypes = _NUMPY_VIEW_DTYPES
             limit = self._max_tensor_bytes
+            native_order = sys.byteorder != "little"
+            position = None
             for name in selected:
                 info = entries[name]
                 if info.nbytes > limit:
@@ -2029,14 +2033,26 @@ class ArchiveReader(Mapping):
                         f"Cannot allocate tensor {name!r} with shape "
                         f"{info.shape}: {error}"
                     ) from error
-                raw = _raw_bytes_view(tensor)
-                lane = DTYPES[info.dtype][1]
-                if info.codec == "raw":
-                    _read_raw_output(file, info, raw, verify=True)
-                    _native_byte_order(raw, lane)
+                if tensor.dtype in numpy_view_dtypes:
+                    raw = tensor.numpy().reshape(-1).view("B")
                 else:
+                    raw = tensor.reshape(-1).view(torch.uint8).numpy()
+                if info.codec == "raw":
+                    _read_raw_output(
+                        file,
+                        info,
+                        raw,
+                        verify=True,
+                        seek=position != info.offset,
+                    )
+                    position = info.offset + len(raw)
+                    if native_order:
+                        _native_byte_order(raw, DTYPES[info.dtype][1])
+                else:
+                    lane = DTYPES[info.dtype][1]
                     with contextlib.closing(self.iter_bytes(name)) as chunks:
                         _fill_cpu_bytes(raw, chunks, lane)
+                    position = None
                 result[name] = tensor
         return result
 
