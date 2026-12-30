@@ -964,6 +964,55 @@ class ArchiveWriter:
             encoding, encoding.encode(chunks, expected_sha256=expected_sha256)
         )
 
+    def _append_raw_bytes(
+        self,
+        name,
+        dtype,
+        shape,
+        nbytes,
+        data,
+        *,
+        expected_sha256=None,
+    ):
+        file = self._file
+        offset = file.tell()
+        try:
+            if len(data) > nbytes:
+                raise ArchiveError(
+                    f"Tensor {name!r} exceeds its declared size"
+                )
+            if len(data) != nbytes:
+                raise ArchiveError(
+                    f"Tensor {name!r} does not match its declared size"
+                )
+            digest = hashlib.sha256(data).hexdigest()
+            if expected_sha256 is not None and digest != expected_sha256:
+                raise IntegrityError(
+                    f"Tensor {name!r} SHA-256 verification failed"
+                )
+            if data and file.write(data) != len(data):
+                raise OSError("Short write while saving TorchArchive archive")
+            end = offset + len(data)
+            if end > MAX_OFFSET:
+                raise ArchiveError(
+                    "Archive payload exceeds the signed file offset limit"
+                )
+            entry = TensorInfo(
+                name,
+                dtype,
+                shape,
+                offset,
+                len(data),
+                nbytes,
+                "raw",
+                digest,
+            )
+            self._entries[name] = entry
+        except BaseException:
+            self.abort()
+            raise
+        return entry
+
     def _write_encoding(self, encoding, chunks):
         with self._record_encoding(encoding):
             for chunk in chunks:

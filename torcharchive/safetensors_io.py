@@ -447,6 +447,17 @@ def _append_range(
 ):
     length = record.end - record.start
     writer._check_entry(name)
+    if length <= chunk_bytes and writer._entry_codec(length, None) == "raw":
+        file.seek(base + record.start)
+        data = _read_exact(file, length, "payload")
+        return writer._append_raw_bytes(
+            name,
+            record.dtype,
+            record.shape,
+            length,
+            data,
+            expected_sha256=expected_sha256,
+        )
     writer._append(
         name,
         record.dtype,
