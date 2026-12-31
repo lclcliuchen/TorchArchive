@@ -106,6 +106,9 @@ _TORCH_LAYOUT_DTYPES = {
     dtype: (name, DTYPES[name][0])
     for name, dtype in _TORCH_DTYPES.items()
 }
+_LOCAL_INDEX_CACHE = {}
+_LOCAL_INDEX_CACHE_LIMIT = 8
+_LOCAL_INDEX_CACHE_LOCK = threading.Lock()
 
 
 def _encrypted_archive():
@@ -1236,12 +1239,26 @@ class ArchiveReader(Mapping):
             )
         else:
             file = Path(path).open("rb")
+        index_cache_key = None
+        if encryption_key is None:
+            metadata = _binary_file_stat(file)
+            if metadata is not None:
+                index_cache_key = (
+                    metadata.st_dev,
+                    metadata.st_ino,
+                    metadata.st_size,
+                    metadata.st_mtime_ns,
+                    metadata.st_ctime_ns,
+                    max_index_bytes,
+                    expected_digest,
+                )
         self._initialize(
             file,
             encryption_key,
             prefetch_workers,
             max_index_bytes,
             expected_digest,
+            cache_key=index_cache_key,
         )
 
     @classmethod
@@ -1392,6 +1409,8 @@ class ArchiveReader(Mapping):
         prefetch_workers,
         max_index_bytes,
         expected_digest,
+        *,
+        cache_key=None,
     ):
         self._raw_file = file
         self._file = file
@@ -1412,12 +1431,34 @@ class ArchiveReader(Mapping):
                     self._prefetch_fork = partial(
                         self._file.fork, self._prefetch_fork
                     )
-            self._entries, self._metadata, self._index_sha256 = _read_index(
+            if cache_key is not None:
+                with _LOCAL_INDEX_CACHE_LOCK:
+                    cached = _LOCAL_INDEX_CACHE.get(cache_key)
+                if cached is not None:
+                    self._entries, self._metadata, self._index_sha256 = cached
+                    return
+            entries, metadata, index_sha256 = _read_index(
                 self._file,
                 max_index_bytes=max_index_bytes,
                 expected_digest=expected_digest,
                 cache=True,
             )
+            self._entries, self._metadata, self._index_sha256 = (
+                entries,
+                metadata,
+                index_sha256,
+            )
+            if cache_key is not None:
+                with _LOCAL_INDEX_CACHE_LOCK:
+                    if len(_LOCAL_INDEX_CACHE) >= _LOCAL_INDEX_CACHE_LIMIT:
+                        _LOCAL_INDEX_CACHE.pop(
+                            next(iter(_LOCAL_INDEX_CACHE)), None
+                        )
+                    _LOCAL_INDEX_CACHE[cache_key] = (
+                        entries,
+                        metadata,
+                        index_sha256,
+                    )
         except BaseException:
             self._file.close()
             raise
