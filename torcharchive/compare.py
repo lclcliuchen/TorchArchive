@@ -62,6 +62,16 @@ def compare_archives(baseline, candidate, *, encryption_key=None):
         if right is None:
             removed.append({"name": name, **_record(left)})
             continue
+        if (
+            left.dtype == right.dtype
+            and left.shape == right.shape
+            and left.nbytes == right.nbytes
+            and left.stored_nbytes == right.stored_nbytes
+            and left.codec == right.codec
+            and left.sha256 == right.sha256
+        ):
+            unchanged += 1
+            continue
         changes = []
         if left.dtype != right.dtype:
             changes.append("dtype")
