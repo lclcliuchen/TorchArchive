@@ -467,24 +467,25 @@ def _numpy_destinations(reader, destinations, *, allow_opaque):
 
 
 def _read_raw_output(file, info, target, *, verify, native_order=False, seek=True):
-    digest = hashlib.sha256() if verify else None
     if seek:
         file.seek(info.offset)
     length = len(target)
-    if not length:
-        pass
-    elif length <= CHUNK_BYTES:
-        received = file.readinto(target)
-        if received is None or not 0 <= received <= length:
-            raise ArchiveError("Unexpected end of archive tensor payload")
-        while received < length:
-            size = file.readinto(target[received:])
-            if size is None or not 0 < size <= length - received:
+    if length <= CHUNK_BYTES:
+        if length:
+            received = file.readinto(target)
+            if received is None or not 0 <= received <= length:
                 raise ArchiveError("Unexpected end of archive tensor payload")
-            received += size
-        if digest is not None:
-            digest.update(target)
+            while received < length:
+                size = file.readinto(target[received:])
+                if size is None or not 0 < size <= length - received:
+                    raise ArchiveError("Unexpected end of archive tensor payload")
+                received += size
+        if verify and hashlib.sha256(target).hexdigest() != info.sha256:
+            raise IntegrityError(
+                f"Tensor {info.name!r} SHA-256 verification failed"
+            )
     else:
+        digest = hashlib.sha256() if verify else None
         with memoryview(target) as view:
             for offset in range(0, length, CHUNK_BYTES):
                 stop = min(offset + CHUNK_BYTES, length)
@@ -500,10 +501,10 @@ def _read_raw_output(file, info, target, *, verify, native_order=False, seek=Tru
                         received += size
                     if digest is not None:
                         digest.update(block)
-    if digest is not None and digest.hexdigest() != info.sha256:
-        raise IntegrityError(
-            f"Tensor {info.name!r} SHA-256 verification failed"
-        )
+        if digest is not None and digest.hexdigest() != info.sha256:
+            raise IntegrityError(
+                f"Tensor {info.name!r} SHA-256 verification failed"
+            )
 
     if native_order:
         _native_byte_order(target, DTYPES[info.dtype][1])
@@ -2102,6 +2103,7 @@ class ArchiveReader(Mapping):
             numpy_view_dtypes = _NUMPY_VIEW_DTYPES
             limit = self._max_tensor_bytes
             native_order = sys.byteorder != "little"
+            empty = torch.empty
             position = None
             for name in selected:
                 info = entries[name]
@@ -2115,16 +2117,19 @@ class ArchiveReader(Mapping):
                         f"This PyTorch build does not support dtype {info.dtype!r}"
                     )
                 try:
-                    tensor = torch.empty(
-                        info.shape, dtype=dtype, device="cpu"
-                    )
+                    tensor = empty(info.shape, dtype=dtype, device="cpu")
                 except (RuntimeError, OverflowError) as error:
                     raise ArchiveError(
                         f"Cannot allocate tensor {name!r} with shape "
                         f"{info.shape}: {error}"
                     ) from error
-                if tensor.dtype in numpy_view_dtypes:
-                    raw = tensor.numpy().reshape(-1).view("B")
+                if dtype in numpy_view_dtypes:
+                    array = tensor.numpy()
+                    raw = (
+                        array.reshape(-1).view("B")
+                        if native_order or not info.nbytes
+                        else memoryview(array).cast("B")
+                    )
                 else:
                     raw = tensor.reshape(-1).view(torch.uint8).numpy()
                 if info.codec == "raw":
