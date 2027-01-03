@@ -822,7 +822,22 @@ class ArchiveWriter:
             type(tensor) in (torch.Tensor, torch.nn.Parameter)
             and tensor.device.type == "cpu"
         ):
-            dtype, shape, nbytes = _tensor_layout(name, tensor)
+            layout = _TORCH_LAYOUT_DTYPES.get(tensor.dtype)
+            if (
+                layout is not None
+                and not tensor.is_quantized
+                and not tensor.is_nested
+                and tensor.layout == torch.strided
+            ):
+                dtype, width = layout
+                shape = tuple(tensor.shape)
+                nbytes = tensor.numel() * width
+                if not 0 <= nbytes <= MAX_OFFSET:
+                    raise ArchiveError(
+                        "Tensor byte length must be a nonnegative 64-bit file integer"
+                    )
+            else:
+                dtype, shape, nbytes = _tensor_layout(name, tensor)
             if compression is None:
                 compression = self._compression
             if compression not in CODECS:
@@ -837,9 +852,11 @@ class ArchiveWriter:
                 and (sys.byteorder == "little" or DTYPES[dtype][1] == 1)
             ):
                 snapshot = _signature(tensor)
-                raw = _raw_bytes_view(
-                    tensor if not tensor.requires_grad else tensor.detach()
-                )
+                target = tensor if not tensor.requires_grad else tensor.detach()
+                try:
+                    raw = memoryview(target.numpy()).cast("B")
+                except (RuntimeError, TypeError):
+                    raw = _raw_bytes_view(target)
                 offset = file.tell()
                 try:
                     digest = hashlib.sha256(raw).hexdigest()
